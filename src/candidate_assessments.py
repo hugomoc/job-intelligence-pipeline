@@ -227,8 +227,9 @@ def completed_record_keys(connection, resume_hash):
 
 
 def register_completed_filter(connection,resume_hash):
+    from src.sql_key_filters import register_key_filter
     keys = completed_record_keys(connection,resume_hash)
-    connection.create_function('candidate_has_completed',lambda key:key in keys,[str],bool,null_handling='special')
+    register_key_filter(connection, 'candidate_has_completed', keys)
 
 
 def overlay_saved_scores(connection,resume_hash,jobs):
