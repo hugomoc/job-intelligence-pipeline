@@ -216,9 +216,9 @@ def active_attachment_record_keys(connection) -> set[str]:
 
 def register_attachment_function(connection) -> None:
     """SQL ``description_attachment_active(record_key)`` for the scoring loaders."""
+    from src.sql_key_filters import register_key_filter
     keys = active_attachment_record_keys(connection)
-    connection.create_function("description_attachment_active", lambda key: key in keys,
-                               [str], bool, null_handling="special")
+    register_key_filter(connection, "description_attachment_active", keys)
 
 
 def effective_enrichment_status_sql(column: str = "status", key: str = "record_key") -> str:

@@ -2666,10 +2666,10 @@ def automatic_statuses(connection, record_keys=None):
 
 
 def register_automatic_status_filter(connection):
+    from src.sql_key_filters import register_key_filter
     statuses = automatic_statuses(connection)
-    connection.create_function('automatic_status_is_new',
-        lambda key: statuses.get(key, 'new') == 'new', [str], bool,
-        null_handling='special')
+    register_key_filter(connection, 'automatic_status_is_new',
+                        (key for key, status in statuses.items() if status != 'new'))
 
 
 def load_candidate_jobs(
