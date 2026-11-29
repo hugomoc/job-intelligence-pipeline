@@ -193,9 +193,12 @@ def classify_missing_verified_identity(
     if not derived_key:
         return finding(CLASS_UNSAFE, "official URL is not a supported specific posting")
     from src.verified_posting_identity import (
-        is_short_workday_posting, breezy_posting_scope, hosted_tenant_posting_scope)
+        is_localized_employer_posting, is_short_workday_posting, breezy_posting_scope,
+        hosted_tenant_posting_scope)
     if (is_short_workday_posting(official_url) or breezy_posting_scope(official_url)
-            or hosted_tenant_posting_scope(official_url)):
+            or hosted_tenant_posting_scope(official_url)
+            or (allow_employer and is_localized_employer_posting(official_url)
+                and not ats_type_for_url(official_url))):
         return finding(CLASS_UNSAFE,
                        "new URL form requires fresh fetched requisition/tenant and employer verification")
 

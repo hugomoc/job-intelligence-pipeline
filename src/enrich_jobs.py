@@ -1764,9 +1764,12 @@ def process_enrichment_batch(
         for event in job.get("employer_discovery_trace", []):
             details = {"record_key": job.get("record_key"),
                        "url": (sanitize_url(event.get("url")) or "").replace("://", "[:]//")}
-            for field in ("reason", "detail", "method", "http_status", "candidates_found"):
+            for field in ("reason", "detail", "method", "http_status", "candidates_found", "root_source"):
                 if field in event:
                     details[field] = event[field]
+            for field in ("corporate_root", "corporate_url"):
+                if field in event:
+                    details[field] = (sanitize_url(event[field]) or "").replace("://", "[:]//")
             log("Employer chain diagnostic: " + json.dumps(details))
         result = processed.result
         stored_status = processed.stored_status
@@ -2000,13 +2003,25 @@ def _validate_official_identity_for_save(
         raise ValueError("Verified official posting URL is malformed") from error
     if not key:
         raise ValueError("Verified official identity requires a specific official posting URL")
-    from src.verified_posting_identity import fetched_posting_scope_valid
+    from src.verified_posting_identity import (
+        EMPLOYER_POSTING_HOST_BASIS, employer_posting_path_id, fetched_posting_scope_valid,
+    )
     from src.enrichment.employer_careers import remember_verified_careers
     proof = resolution.employer_provenance or job.get('employer_careers_provenance')
     if not proof and stored_verified_key_is_trusted(job):
         proof = remember_verified_careers(job)
-    if result.status == 'enriched' and not fetched_posting_scope_valid(url, result, proof):
-        raise ValueError('Fetched posting requisition/tenant or employer provenance is missing or conflicting')
+    if result.status == 'enriched':
+        # These employer candidates must retain their provenance. The shared
+        # validator decides which proof requires the stricter host-scope check.
+        missing_employer_proof = (resolution.official_url_source == 'employer'
+                                  and employer_posting_path_id(url) and not ats_type_for_url(url)
+                                  and not proof)
+        if missing_employer_proof or not fetched_posting_scope_valid(url, result, proof):
+            raise ValueError('Fetched posting requisition/tenant or employer provenance is missing or conflicting')
+        if proof and proof.get('basis') == EMPLOYER_POSTING_HOST_BASIS:
+            from src.enrichment.job_identity import compare_posting_evidence
+            if compare_posting_evidence(job, result)['requisition_conflict']:
+                raise ValueError('Verified employer posting conflicts with the original requisition')
 
     validations = (identity_validation, resolution.identity_validation)
     if any(validation is not None and not validation.accepted for validation in validations):
@@ -2348,6 +2363,9 @@ def description_update_is_improvement(
     if job.get("manual_description_active"):
         return bool(trusted_official and result.word_count >= 80
                     and description_has_quality_signals(result.description))
+    if trusted_official and description_state(job) == "FULL_JD" and not (
+            result.word_count >= 80 and description_has_quality_signals(result.description)):
+        return False
     if result.word_count > int(job.get("current_word_count") or 0):
         return True
     return bool(replace_incomplete and description_state(job) != "FULL_JD"

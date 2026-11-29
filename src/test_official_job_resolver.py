@@ -628,7 +628,8 @@ def test_s2_bask_employer_proof_replaces_search_copy_of_same_posting() -> None:
     assert result.official_job_url == BASK_POST
     # The chain's own evidence, unchanged: fetched brand, careers link, inventory.
     assert result.employer_provenance == {
-        "company": "bask health", "corporate_url": BASK_APEX, "careers_url": BASK_CAREERS,
+        "company": "bask health", "corporate_root": BASK_APEX, "corporate_url": BASK_APEX,
+        "root_source": "search_parent", "careers_url": BASK_CAREERS,
         "basis": "fetched_corporate_brand_and_published_careers_link",
         "platforms": [], "inventory_url": BASK_CAREERS, "posting_url": BASK_POST}
     # One effective candidate: fetched once, no artificial ambiguity.

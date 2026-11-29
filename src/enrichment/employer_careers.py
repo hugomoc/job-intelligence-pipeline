@@ -1,8 +1,8 @@
 """Bounded employer-homepage -> careers inventory discovery, without search/AI.
 
-Domain probes are leads, never provenance. Fetched corporate branding and an
-explicit careers link establish the chain; posting metadata is checked later
-by the existing resolver. Positive careers evidence is reusable, not a cached
+Domain probes are leads, never provenance. Fetched corporate branding can
+confirm the employer's own domain. An external board needs a published
+careers link and a verified inventory. The resolver checks posting metadata. Positive careers evidence is reusable, not a cached
 negative assertion about an employer. No database access or writes.
 """
 from __future__ import annotations
@@ -142,7 +142,7 @@ def parent_roots_from_careers_leads(company, leads):
     """Generate bounded, untrusted apex probes from company-token subdomains.
 
     A search hit never establishes ownership. The derived site still needs
-    independent JSON-LD corporate branding and a published careers link.
+    independent JSON-LD corporate branding before any host can be trusted.
     The parent's first label must start with the first significant company
     token (``bask`` -> ``bask.health``, ``sevita`` -> ``sevitahealth.com``).
     """
@@ -165,48 +165,65 @@ def parent_roots_from_careers_leads(company, leads):
     return roots
 
 
-def corporate_brand_matches(html, company, url):
-    """Require full normalized company branding in fetched structured data.
+_ORGANIZATION_TYPES = ('Organization', 'Corporation', 'WebSite')
 
-    A domain token, arbitrary mention in text, or a JobPosting self-assertion
-    cannot upgrade a guessed hostname into corporate provenance.
-    """
+
+def _corporate_host(url):
+    return (urlsplit(url).hostname or '').casefold().removeprefix('www.')
+
+
+def _brand_claims(html, url):
+    """Read corporate claims attached to this page, including a WebPage publisher."""
     soup = BeautifulSoup(html, 'html.parser')
-    expected = normalize_company_name(company)
-    host = urlsplit(url).hostname
+    nodes = []
     for script in soup.find_all('script', type='application/ld+json'):
         try:
-            nodes = walk_json(json.loads(script.get_text()))
-            for node in nodes:
-                if node.get('@type') not in ('Organization', 'Corporation', 'WebSite'):
-                    continue
-                if (normalize_company_name(node.get('legalName') or node.get('name')) == expected
-                        and urlsplit(str(node.get('url') or '')).hostname == host):
-                    return True
+            nodes.extend(walk_json(json.loads(script.get_text())))
         except (ValueError, TypeError):
             continue
-    return False
+    posting_claims = {id(child) for node in nodes if node.get('@type') == 'JobPosting'
+                      for child in walk_json(node)}
+    canonical = soup.find('link', rel='canonical', href=True)
+    try:
+        canonical_url = urljoin(url, canonical['href']) if canonical else ''
+    except ValueError:
+        canonical_url = ''
+    canonical_host = _corporate_host(canonical_url) if public_https_url(canonical_url) else ''
+    for node in nodes:
+        if id(node) in posting_claims:
+            continue
+        if node.get('@type') in _ORGANIZATION_TYPES:
+            yield node, node.get('url')
+        publisher = node.get('publisher')
+        page_url = node.get('url')
+        if (node.get('@type') == 'WebPage' and isinstance(publisher, dict)
+                and publisher.get('@type') in _ORGANIZATION_TYPES
+                and not publisher.get('url') and canonical_host == _corporate_host(url)
+                and isinstance(page_url, str) and public_https_url(page_url)
+                and _corporate_host(page_url) == canonical_host):
+            yield publisher, node['url']
 
 
 def corporate_brand_failure_reason(html, company, url):
-    """Diagnostic category only; acceptance stays in corporate_brand_matches."""
-    soup = BeautifulSoup(html, 'html.parser')
+    """Explain which part of the structured corporate proof is missing."""
     expected = normalize_company_name(company)
-    named = False
-    organizations = False
-    for script in soup.find_all('script', type='application/ld+json'):
-        try:
-            for node in walk_json(json.loads(script.get_text())):
-                if node.get('@type') not in ('Organization', 'Corporation', 'WebSite'):
-                    continue
-                organizations = True
-                if normalize_company_name(node.get('legalName') or node.get('name')) == expected:
-                    named = True
-        except (ValueError, TypeError):
+    organizations = named = False
+    for node, declared_url in _brand_claims(html, url):
+        organizations = True
+        if not expected or normalize_company_name(str(node.get('legalName') or node.get('name') or '')) != expected:
             continue
+        named = True
+        if (isinstance(declared_url, str) and public_https_url(declared_url)
+                and _corporate_host(declared_url) == _corporate_host(url)):
+            return None
     if not organizations:
         return 'organization_data_missing'
     return 'organization_host_mismatch' if named else 'organization_name_mismatch'
+
+
+def corporate_brand_matches(html, company, url):
+    """Require matching corporate branding bound to the independently fetched page."""
+    return corporate_brand_failure_reason(html, company, url) is None
 
 
 def platform_evidence(soup, url):
@@ -262,15 +279,16 @@ def remember_verified_careers(job):
         path = '/' + parts.path.strip('/').split('/')[0]
     elif ats_type_for_url(url) in ('breezy', 'pinpoint'):
         path = '/'
-    proof = dict(company=key, corporate_url=url,
-                 careers_url=parts._replace(path=path, query='', fragment='').geturl(),
+    proof = dict(company=key, corporate_root=url, corporate_url=url,
+                 root_source='verified_record', verified_root_key=job['verified_posting_key'],
+                 posting_url=url, careers_url=parts._replace(path=path, query='', fragment='').geturl(),
                  basis='previously_verified_employer',
                  platforms=list(filter(None, [ats_type_for_url(url)])))
     CAREERS_CACHE.setdefault(key, (time.monotonic(), proof))
     return proof
 
 
-def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=()):
+def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=(), search_postings=()):
     from src.enrichment.official_job_resolver import (
         ats_type_for_url, is_aggregator_domain, looks_like_individual_posting_url,
     )
@@ -282,6 +300,7 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
     key = normalize_company_name(company)
     if not key or not job.get('title'):
         return []
+    confirmed_brands = []
     cached = CAREERS_CACHE.get(key)
     proof = dict(cached[1]) if cached and time.monotonic() - cached[0] < CACHE_TTL_SECONDS else None
     if proof is None:
@@ -298,10 +317,16 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
             # Discard known job aggregators *before* they occupy lead slots.
             leads = [lead for lead in corporate_leads
                      if public_https_url(lead) and not excluded_corporate_lead(lead)][:2]
-            roots = list(dict.fromkeys([*leads, *corporate_roots(company)]))[:4]
-            roots.extend(root for root in parent_roots_from_careers_leads(company, leads)
-                         if root not in roots)
-            for root in roots:
+            generated = corporate_roots(company)
+            root_sources = {url: 'search_lead' for url in leads}
+            # Derive the classification from the generation path even when
+            # exactly the same root was also present in the search results.
+            root_sources.update(dict.fromkeys(generated, 'generated'))
+            roots = list(root_sources.items())[:4]
+            parents = parent_roots_from_careers_leads(
+                company, [*(candidate.url for candidate in search_postings), *leads])
+            roots.extend((root, 'search_parent') for root in parents if root not in root_sources)
+            for root, root_source in roots:
                 # Every root source (lead, guessed .com, derived parent) must
                 # pass the same guard before any request reaches the transport.
                 if is_aggregator_domain(root) or not public_https_url(root):
@@ -309,29 +334,36 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
                 response = pages.get(root)
                 if response is None:
                     continue
-                if not corporate_brand_matches(response.text, company, str(response.url)):
-                    trace.append(dict(url=str(response.url), reason='corporate_brand_unconfirmed',
-                                      detail=corporate_brand_failure_reason(
-                                          response.text, company, str(response.url))))
+                final_root = str(response.url)
+                if excluded_corporate_lead(final_root) or looks_like_individual_posting_url(final_root):
                     continue
-                trace.append(dict(url=str(response.url), reason='corporate_brand_confirmed'))
+                failure = corporate_brand_failure_reason(response.text, company, final_root)
+                if failure:
+                    trace.append(dict(url=final_root, reason='corporate_brand_unconfirmed', detail=failure))
+                    continue
+                brand = dict(company=key, corporate_root=root, root_source=root_source,
+                             corporate_url=final_root)
+                confirmed_brands.append(brand)
+                trace.append(dict(brand, url=final_root, reason='corporate_brand_confirmed'))
                 soup = BeautifulSoup(response.text, 'html.parser')
                 for a in soup.find_all('a', href=True):
                     if not re.search(r'\b(careers?|jobs?|join (?:our|the) team)\b', a.get_text(' ', strip=True), re.I):
                         continue
-                    target = urljoin(str(response.url), a['href'])
-                    if not public_https_url(target) or is_aggregator_domain(target):
+                    target = urljoin(final_root, a['href'])
+                    if (target.partition('#')[0] == final_root.partition('#')[0]
+                            or not public_https_url(target) or excluded_corporate_lead(target)):
                         continue
-                    proof = dict(company=key, corporate_url=str(response.url), careers_url=target,
+                    proof = dict(brand, careers_url=target,
                                  basis='fetched_corporate_brand_and_published_careers_link')
                     trace.append(dict(url=target, reason='published_careers_link_found'))
                     break
                 if proof:
                     break
                 trace.append(dict(url=str(response.url), reason='published_careers_link_missing'))
-    if proof is None:
-        return []
-    queue = [proof['careers_url']]
+    queue = [proof['careers_url']] if proof else []
+    published_links = set(queue)
+    published_inventories = {}
+    search_hosts = {urlsplit(candidate.url).hostname for candidate in search_postings}
     visited, candidates = set(), []
     while queue and len(visited) < 5:
         url = queue.pop(0)
@@ -344,7 +376,7 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
             continue
         final = str(response.url)
         # Careers redirects may lead to an ATS, but never an aggregator.
-        if is_aggregator_domain(final):
+        if excluded_corporate_lead(final):
             continue
         soup = BeautifulSoup(response.text, 'html.parser')
         # A published external careers link is not permission to trust an
@@ -362,6 +394,9 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
         if not branded and not backlink and not known_tenant:
             trace.append(dict(url=final, reason='careers_employer_relationship_unconfirmed'))
             continue
+        final_host = urlsplit(final).hostname
+        if url in published_links and urlsplit(url).hostname == final_host:
+            published_inventories[final_host] = (url, final)
         CAREERS_CACHE[key] = (time.monotonic(), dict(proof))
         proof['platforms'] = sorted(set(proof.get('platforms', [])) | set(platform_evidence(soup, final)))
         # Retain positive employer/platform evidence even when this title is
@@ -416,7 +451,9 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
             hosted = hosted_tenant_posting_scope(candidate.url)
             if hosted and not hosted_tenant_url_matches(final, hosted[0], hosted[1]):
                 continue
-            evidence = dict(proof, inventory_url=final, posting_url=candidate.url)
+            published, _ = published_inventories.get(final_host, (None, None))
+            evidence = dict(proof, careers_url=published or proof['careers_url'],
+                            inventory_url=final, posting_url=candidate.url)
             candidates.append(replace(candidate, source='employer', employer_provenance=evidence))
         if candidates:
             break
@@ -427,9 +464,34 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
                 continue
             label = a.get_text(' ', strip=True)
             if re.search(r'view all jobs|search jobs|open positions|job openings', label, re.I):
-                if urlsplit(target).hostname == urlsplit(final).hostname or ats_type_for_url(target):
+                target_host = urlsplit(target).hostname
+                if target_host == final_host or ats_type_for_url(target):
+                    queue.append(target)
+                elif (target_host in search_hosts and not excluded_corporate_lead(target)
+                      and (_corporate_host(final) == _corporate_host(proof['corporate_url'])
+                           or _corporate_host(final).endswith('.' + _corporate_host(proof['corporate_url'])))):
+                    # Only a verified same-domain careers page can publish
+                    # a new external board for these search candidates.
+                    published_links.add(target)
                     queue.append(target)
     if candidates:
         CAREERS_CACHE[key] = (time.monotonic(), dict(proof))
         job['employer_careers_provenance'] = proof
+    elif search_postings:
+        # Inventory remains preferred. When it did not supply a candidate, a
+        # search hit can inherit independently confirmed host scope, never a URL
+        # or identity from a competing posting.
+        from src.verified_posting_identity import EMPLOYER_POSTING_HOST_BASIS, employer_posting_host_in_scope
+        for candidate in search_postings:
+            published, inventory = published_inventories.get(urlsplit(candidate.url).hostname, (None, None))
+            for brand in (proof, *confirmed_brands):
+                if not brand:
+                    continue
+                evidence = dict(brand, basis=EMPLOYER_POSTING_HOST_BASIS, posting_url=candidate.url)
+                if brand is proof:
+                    evidence.update(careers_url=published or brand.get('careers_url'), inventory_url=inventory)
+                if employer_posting_host_in_scope(candidate.url, evidence):
+                    trace.append(dict(evidence, url=candidate.url, reason='search_posting_host_confirmed'))
+                    candidates.append(replace(candidate, source='employer', employer_provenance=evidence))
+                    break
     return list({c.url: c for c in candidates}.values())

@@ -49,6 +49,30 @@ def own_verified_row(**changes):
 
 
 class VerifiedIdentityRecoveryTests(unittest.TestCase):
+    def test_localized_employer_posting_recovery_requires_fresh_proof(self):
+        url = "https://jobs.sevitahealth.com/us/en/job/794086/Senior-Data-Engineer"
+        result = classify_missing_verified_identity(own_verified_row(
+            official_job_url=url, requested_url=url, final_url=url, official_url_source="employer"))
+        self.assertTrue(supported_specific_posting_key(url, allow_employer=True))
+        self.assertEqual(result.classification, CLASS_UNSAFE)
+        self.assertIn("requires fresh", result.reason)
+
+    def test_localized_shape_cannot_create_direct_ats_or_display_trust(self):
+        from src.actionability import trusted_key
+        from src.enrich_jobs import direct_source_url_verified_key
+        from src.repositories.recommendation_repository import trusted_display_posting_key
+        from src.ui.job_links import select_job_open_target
+
+        url = "https://jobs.sevitahealth.com/us/en/job/794086/Senior-Data-Engineer"
+        spoof = url.replace("jobs.sevitahealth.com", "greenhouse.io.example")
+        self.assertFalse(direct_source_url_verified_key(dict(source="company", apply_url=spoof)))
+        job = dict(source="glassdoor", apply_url="https://www.glassdoor.com/job/source",
+                   official_job_url=url, official_url_status="OFFICIAL_NOT_FOUND",
+                   verified_posting_key="official-url:" + url)
+        self.assertFalse(trusted_key(job))
+        self.assertIsNone(trusted_display_posting_key(job))
+        self.assertEqual(select_job_open_target(job).url, job["apply_url"])
+
     def test_own_legacy_ashby_evidence_recovers_deterministically(self):
         row = own_verified_row()
         before = deepcopy(row)

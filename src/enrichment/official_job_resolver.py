@@ -832,7 +832,7 @@ def candidate_specific_posting_key(
     if not fetched_posting_scope_valid(result.final_url or candidate.url, result, candidate.employer_provenance):
         return ''
     from src.enrich_jobs import official_status_value, stored_verified_key_is_trusted
-    allow_employer = candidate.source == "employer" or (
+    allow_employer = (candidate.source == "employer" and bool(candidate.employer_provenance)) or (
         official_status_value(job) == OFFICIAL_FOUND_VERIFIED and stored_verified_key_is_trusted(job)
     )
     if candidate.employer_provenance:
@@ -1300,14 +1300,18 @@ def resolve_official_job(
                        if not looks_like_individual_posting_url(hit.get('url', ''))
                        and not ats_type_for_url(hit.get('url', ''))
                        and not excluded_corporate_lead(hit.get('url', ''))][:2]
-    if corporate_leads and time.monotonic() < deadline:
-        for lead in discover_employer_candidates(job, client, deadline=deadline, corporate_leads=corporate_leads):
+    from src.verified_posting_identity import employer_posting_path_id
+    search_postings = [candidate for candidate in candidates
+                       if not ats_type_for_url(candidate.url) and employer_posting_path_id(candidate.url)]
+    if (corporate_leads or search_postings) and time.monotonic() < deadline:
+        for lead in discover_employer_candidates(
+                job, client, deadline=deadline, corporate_leads=corporate_leads, search_postings=search_postings):
             if lead.url not in seen_urls:
                 candidates.append(lead)
                 seen_urls.add(lead.url)
                 continue
-            # The employer chain independently reached this exact posting URL
-            # (brand -> careers link -> inventory). Swap it in for the
+            # The employer chain independently authorized this exact URL,
+            # either from inventory or confirmed host scope. Swap it in for the
             # search-only copy at the same position, so no duplicate fetch
             # occurs. Provenance comes only from the chain, never from search.
             proven = (lead.source == 'employer' and lead.employer_provenance

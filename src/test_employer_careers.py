@@ -721,5 +721,338 @@ class ArchivedPages(unittest.TestCase):
         self.check_saved_incident('sony', 'https://sonyglobal.wd1.myworkdayjobs.com/SonyGlobalCareers/job/San-Diego/Expert-Business-Intelligence-Analyst_JR-119921')
 
 
+
+_R2_FIXTURES = Path(__file__).resolve().parent.parent / 'test_fixtures/r2_employer_provenance'
+_MANTECH_HOME = 'https://www.mantech.com/'
+_MANTECH_POST = 'https://careers.mantech.com/en_US/careers/JobDetail/Lead-Cloud-Data-Platform-Engineer/67112'
+_BASK_HOME = 'https://bask.health/'
+_BASK_POST = 'https://jobs.bask.health/careers/905C5C2826'
+_SEVITA_POST = 'https://jobs.sevitahealth.com/us/en/job/794086/Senior-Data-Engineer'
+
+
+def r2_structured(node):
+    return '<script type="application/ld+json">' + json.dumps(node) + '</script>'
+
+
+def r2_posting(job, url, req, *, title=None, company=None, location=None, canonical=None):
+    # Synthetic JobPosting. R2 did not recover the protected Sevita/MANTECH bodies.
+    return (f'<link rel="canonical" href="{canonical or url}">' + r2_structured({
+        '@type': 'JobPosting', 'title': title or job['title'],
+        'hiringOrganization': {'name': company or job['company_name']},
+        'jobLocation': {'name': location or job['location']},
+        'identifier': {'value': req}, 'description': DESCRIPTION,
+    }))
+
+
+class R2SearchPostingTests(unittest.TestCase):
+    def setUp(self):
+        careers.CAREERS_CACHE.clear()
+        ATS_DISCOVERY_CACHE.clear()
+
+    def resolve(self, job, urls, pages, organic=()):
+        def send(req):
+            page = pages.get(str(req.url))
+            if isinstance(page, httpx.Response):
+                return page
+            return httpx.Response(200 if page is not None else 404, text=page or '',
+                                  headers={'content-type': 'text/html'})
+
+        def search(current, client, provider=None):
+            current['public_search_trace'] = {'organic_results': [{'url': url} for url in organic]}
+            return [resolver.OfficialJobCandidate(url, current['title'], 'search') for url in urls]
+
+        with httpx.Client(transport=httpx.MockTransport(send), follow_redirects=True) as client, patch.object(
+                resolver, 'discover_ats_candidates', return_value=[]), patch.object(
+                resolver, 'search_candidates', side_effect=search), patch.object(
+                resolver, 'fetch_dynamic_job_description', return_value=None):
+            return resolver.resolve_official_job(job, client)
+
+    def test_search_dependent_brand_only_never_grants_host_scope(self):
+        lookalike = 'https://mantech-careers.example/'
+        lookalike_post = _MANTECH_POST.replace('careers.mantech.com', 'jobs.mantech-careers.example')
+        for brand in ('publisher', 'organization', 'posting'):
+            for discovery in ('posting_parent', 'search_lead'):
+                with self.subTest(brand=brand, discovery=discovery):
+                    careers.CAREERS_CACHE.clear()
+                    job = original() | {'title': 'Lead Cloud Data Platform Engineer', 'company_name': 'MANTECH'}
+                    body = r2_posting(job, lookalike_post, '67112')
+                    if brand == 'publisher':
+                        corporate = (_R2_FIXTURES / 'mantech-corporate.html').read_text().split('</script>')[0]
+                        corporate = corporate.replace(_MANTECH_HOME, lookalike).replace(
+                            _MANTECH_HOME.rstrip('/'), lookalike.rstrip('/')) + '</script>'
+                    elif brand == 'organization':
+                        corporate = r2_structured({'@type': 'Organization', 'name': 'MANTECH', 'url': lookalike})
+                    else:
+                        corporate = body
+                    organic = [lookalike] if discovery == 'search_lead' else []
+                    result = self.resolve(job, [lookalike_post],
+                                          {lookalike: corporate, lookalike_post: body}, organic)
+                    self.assertEqual(result.status, 'OFFICIAL_NOT_FOUND')
+                    self.assertIsNone(result.employer_provenance)
+
+    def test_trusted_record_can_seed_host_scope_without_a_published_link(self):
+        previously_verified = original() | {
+            'company_name': 'MANTECH', 'official_resolved_company': 'MANTECH',
+            'official_job_url': _MANTECH_POST, 'official_url_status': 'FOUND_VERIFIED',
+            'verified_posting_key': verified_posting_key_from_url(_MANTECH_POST),
+            'verified_posting_key_source': 'official_found_verified',
+            'verified_posting_key_trust': 'trusted',
+        }
+        other = _MANTECH_POST.replace('67112', '67890')
+        job = original() | {'title': 'Lead Cloud Data Platform Engineer', 'company_name': 'MANTECH'}
+        self.assertTrue(careers.remember_verified_careers(previously_verified))
+        result = self.resolve(job, [other], {other: r2_posting(job, other, '67890')})
+        self.assertEqual(result.status, 'FOUND_VERIFIED')
+        self.assertEqual(result.official_job_url, other)
+        self.assertEqual(result.employer_provenance['root_source'], 'verified_record')
+        self.assertEqual(result.employer_provenance['corporate_root'], _MANTECH_POST)
+
+    def test_search_root_redirect_cannot_become_independent(self):
+        lead = 'https://mantech-careers.example/'
+        final = 'https://mantech.com/about'
+        job = original() | {'title': 'Lead Cloud Data Platform Engineer', 'company_name': 'MANTECH'}
+        pages = {
+            lead: httpx.Response(301, headers={'location': final}),
+            final: r2_structured({'@type': 'Organization', 'name': 'MANTECH', 'url': final}),
+            _MANTECH_POST: r2_posting(job, _MANTECH_POST, '67112'),
+        }
+        self.assertEqual(self.resolve(job, [_MANTECH_POST], pages, [lead]).status, 'OFFICIAL_NOT_FOUND')
+
+    def test_mantech_publisher_and_owned_posting_persist_trusted_key(self):
+        from src import database, enrich_jobs
+        from src.test_recommendation_repository import with_temp_review_database
+
+        job = original(record_key='r2-mantech') | {
+            'title': 'Lead Cloud Data Platform Engineer', 'company_name': 'MANTECH',
+        }
+        corporate = (_R2_FIXTURES / 'mantech-corporate.html').read_text()
+        root = 'https://mantech.com/'
+        self.assertIn(root, careers.corporate_roots(job['company_name']))
+        pages = {root: httpx.Response(301, headers={'location': _MANTECH_HOME}),
+                 _MANTECH_HOME: corporate, _MANTECH_POST: r2_posting(job, _MANTECH_POST, '67112')}
+        # A duplicate search lead cannot override real independent generation.
+        result = self.resolve(job, [_MANTECH_POST], pages, [root])
+        self.assertEqual(result.status, 'FOUND_VERIFIED', result.official_url_validation_reason)
+        self.assertEqual(result.employer_provenance['corporate_root'], root)
+        self.assertEqual(result.employer_provenance['root_source'], 'generated')
+        self.assertEqual(result.employer_provenance['corporate_url'], _MANTECH_HOME)
+        self.assertEqual(result.official_url_source, 'employer')
+
+        def persist():
+            enrich_jobs.initialize_enrichment_tables()
+            enrich_jobs.save_enrichment_attempt(job, result.description_result, official_resolution=result)
+            with database.get_connection() as db:
+                self.assertEqual(db.execute(
+                    """SELECT official_job_url, official_url_source, verified_posting_key,
+                              verified_posting_key_source, verified_posting_key_trust
+                       FROM job_enrichment_attempts WHERE record_key=?""", [job['record_key']]).fetchone(),
+                    (_MANTECH_POST, 'employer', verified_posting_key_from_url(_MANTECH_POST),
+                     'official_found_verified', 'trusted'))
+            with self.assertRaises(ValueError):
+                enrich_jobs.save_enrichment_attempt(job, result.description_result,
+                    official_resolution=replace(result, employer_provenance=None))
+            for changes in (
+                    {'posting_url': _MANTECH_POST.replace('67112', '66423')},
+                    {'root_source': None}, {'root_source': 'unknown'},
+                    {'root_source': 'search_lead'},
+                    {'corporate_root': 'https://mantech-careers.example/'},
+            ):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    evidence = dict(result.employer_provenance, **changes)
+                    enrich_jobs.save_enrichment_attempt(job, result.description_result,
+                        official_resolution=replace(result, employer_provenance=evidence))
+
+        with_temp_review_database(persist)
+
+    def test_sevita_shape_with_synthetic_independent_cross_domain_chain(self):
+        # sevita.com is a different employer. Use a synthetic corporate origin,
+        # not the protected real corporate or JobPosting response.
+        home = 'https://sevita.example/'
+        careers_page = 'https://jobs.sevitahealth.com/us/en'
+        job = original() | {'title': 'Senior Data Engineer', 'company_name': 'Sevita'}
+        corporate = r2_structured({'@type': 'Organization', 'name': 'Sevita', 'url': home})
+        navigation = home + 'careers'
+        pages = {home: corporate + '<a href="' + navigation + '">Careers</a>',
+                 navigation: '<title>Sevita Careers</title><a href="' + careers_page + '">Search Jobs</a>',
+                 careers_page: '<title>Sevita Careers</title>',
+                 _SEVITA_POST: r2_posting(job, _SEVITA_POST, '794086')}
+        result = self.resolve(job, [_SEVITA_POST], pages, [home])
+        self.assertEqual(result.status, 'FOUND_VERIFIED', result.official_url_validation_reason)
+        self.assertEqual(result.employer_provenance['careers_url'], careers_page)
+        self.assertEqual(result.employer_provenance['root_source'], 'search_lead')
+        self.assertEqual(result.employer_provenance['corporate_root'], home)
+        repeated = self.resolve(original() | job, [_SEVITA_POST], pages)
+        self.assertEqual(repeated.status, 'FOUND_VERIFIED')
+        self.assertEqual(repeated.employer_provenance['root_source'], 'search_lead')
+        self.assertEqual(result.official_job_url, _SEVITA_POST)
+        from src import enrich_jobs
+        with self.assertRaises(ValueError):
+            enrich_jobs._validate_official_identity_for_save(
+                job, result.description_result, result.identity_validation,
+                replace(result, employer_provenance=None))
+        careers.CAREERS_CACHE.clear()
+        pages[home] = corporate
+        self.assertNotEqual(self.resolve(original() | job, [_SEVITA_POST], pages, [home]).status,
+                            'FOUND_VERIFIED')
+        self.assertNotEqual(verified_posting_key_from_url(_SEVITA_POST), '')
+        self.assertEqual(verified_posting_key_from_url(careers_page + '/search'), '')
+
+    def test_bask_live_title_is_rejected_and_partial_content_cannot_replace_full(self):
+        from src import database
+        from src.enrich_jobs import update_job_description
+        from src.repositories.recommendation_repository import description_state
+        from src.test_recommendation_repository import seed_review_job, with_temp_review_database
+
+        full = ' '.join((DESCRIPTION * 3).split()[:996])
+        self.assertEqual(len(full.split()), 996)
+        job = original(record_key='r2-bask') | {
+                            'company_name': 'Bask Health', 'title': 'Analytics Engineer, Commercial Systems',
+                            'location': 'New York, NY', 'description': full,
+                            'current_word_count': 996, 'raw_description_word_count': 996,
+                            'description_quality_signals': True}
+        corporate = (_R2_FIXTURES / 'bask-corporate.html').read_text()
+        details = (_R2_FIXTURES / 'bask-posting.html').read_text()
+        # For title rejection, add a synthetic full body to the captured posting
+        # metadata so lack of content cannot mask the actual identity check.
+        details = details.replace('"@type":"JobPosting",', '"@type":"JobPosting","description":'
+                                  + json.dumps(DESCRIPTION) + ',')
+        root = 'https://baskhealth.com/'
+        self.assertEqual(careers.corporate_roots('Bask Health'), [root])
+        pages = {root: httpx.Response(301, headers={'location': _BASK_HOME}),
+                 _BASK_HOME: corporate, _BASK_POST: details}
+        result = self.resolve(job, [_BASK_POST], pages)
+        proof = next(event for event in job['employer_discovery_trace']
+                     if event.get('reason') == 'search_posting_host_confirmed')
+        self.assertEqual((proof['corporate_root'], proof['root_source'], proof['corporate_url']),
+                         (root, 'generated', _BASK_HOME))
+        self.assertNotEqual(result.status, 'FOUND_VERIFIED')
+        trace = next(item for item in job['candidate_validation_trace'] if item['url'] == _BASK_POST)
+        self.assertEqual(trace['official_url_source'], 'employer')
+        self.assertFalse(trace['accepted'])
+        self.assertEqual(trace['resolved_title'], 'Data Engineer')
+        self.assertIn('title', trace['reason'].lower())
+
+        # Synthetic 96 words exercise the quality guard without recreating
+        # the unavailable historical text.
+        partial = extract_job_description_from_html(_BASK_POST, _BASK_POST, 200,
+            r2_posting(job, _BASK_POST, '905C5C2826').replace(DESCRIPTION, 'Qualifications ' + 'SQL ' * 95))
+        self.assertEqual(partial.word_count, 96)
+        self.assertEqual(description_state(job), 'FULL_JD')
+        longer_partial = replace(partial, description='SQL ' * 1200, word_count=1200)
+
+        def persist():
+            seed_review_job(job['record_key'], job['title'], description=full)
+            self.assertFalse(update_job_description(job, partial, trusted_official=True))
+            self.assertFalse(update_job_description(job, longer_partial, trusted_official=True))
+            with database.get_connection() as db:
+                self.assertEqual(db.execute(
+                    'SELECT description FROM raw_jobs WHERE record_key=?',
+                    [job['record_key']]).fetchone(), (full,))
+
+        with_temp_review_database(persist)
+
+    def test_redirected_published_inventory_posting_verifies_and_persists(self):
+        from src import database, enrich_jobs
+        from src.test_recommendation_repository import with_temp_review_database
+
+        corporate = 'https://mantech-example.example/'
+        published = 'https://jobs.mantech-example.example/'
+        inventory = 'https://careers.mantech-example.example/'
+        posting_url = _MANTECH_POST.replace('https://careers.mantech.com/', inventory)
+        job = original(record_key='r2-redirected-inventory') | {
+            'title': 'Lead Cloud Data Platform Engineer', 'company_name': 'MANTECH',
+        }
+        pages = {
+            corporate: r2_structured({'@type': 'Organization', 'name': 'MANTECH', 'url': corporate})
+            + f'<a href="{published}">Careers</a>',
+            published: httpx.Response(301, headers={'location': inventory}),
+            inventory: f'<title>MANTECH Careers</title><a href="{posting_url}">{job["title"]}</a>',
+            posting_url: r2_posting(job, posting_url, '67112'),
+        }
+        result = self.resolve(job, [posting_url], pages, [corporate])
+        self.assertEqual(result.status, 'FOUND_VERIFIED', result.official_url_validation_reason)
+        self.assertEqual(result.official_job_url, posting_url)
+        proof = result.employer_provenance
+        self.assertEqual(proof['basis'], 'fetched_corporate_brand_and_published_careers_link')
+        self.assertEqual((proof['careers_url'], proof['inventory_url']), (published, inventory))
+
+        def persist():
+            enrich_jobs.initialize_enrichment_tables()
+            enrich_jobs.save_enrichment_attempt(job, result.description_result, official_resolution=result)
+            with database.get_connection() as db:
+                saved = db.execute(
+                    """SELECT official_job_url, official_url_status, official_url_source,
+                              verified_posting_key, verified_posting_key_source, verified_posting_key_trust
+                       FROM job_enrichment_attempts WHERE record_key=?""", [job['record_key']]).fetchone()
+            self.assertEqual(saved, (posting_url, 'FOUND_VERIFIED', 'employer',
+                                    'official-url:' + posting_url, 'official_found_verified', 'trusted'))
+
+        with_temp_review_database(persist)
+
+    def test_untrusted_hosts_generic_urls_and_posting_conflicts_stay_rejected(self):
+        corporate = (_R2_FIXTURES / 'mantech-corporate.html').read_text()
+        root = 'https://mantech.com/'
+        other = _MANTECH_POST.replace('Lead-Cloud-Data-Platform-Engineer/67112', 'Lead-Data-Engineer/66423')
+        for scenario in ('lookalike', 'aggregator', 'token', 'generic', 'different', 'canonical',
+                         'requisition', 'redirect', 'redirect_generic', 'redirect_unrelated',
+                         'title', 'company', 'location', 'self_assertion'):
+            with self.subTest(scenario=scenario):
+                careers.CAREERS_CACHE.clear()
+                job = original() | {'title': 'Lead Cloud Data Platform Engineer', 'company_name': 'MANTECH'}
+                url, req, kwargs = _MANTECH_POST, '67112', {}
+                pages = {root: httpx.Response(301, headers={'location': _MANTECH_HOME}),
+                         _MANTECH_HOME: corporate}
+                if scenario == 'lookalike':
+                    url = url.replace('mantech.com', 'mantech.com.attacker.example')
+                elif scenario == 'aggregator':
+                    url = url.replace('careers.mantech.com', 'mantech.glassdoor.com')
+                elif scenario == 'token':
+                    url = url.replace('careers.mantech.com', 'mantech-careers.example')
+                elif scenario == 'generic':
+                    url = url.rsplit('/JobDetail/', 1)[0] + '/SearchJobs'
+                elif scenario == 'different':
+                    url, req = other, '66423'
+                    job['original_requisition_id'] = '67112'
+                elif scenario == 'canonical':
+                    kwargs['canonical'] = other
+                elif scenario == 'requisition':
+                    req = '66423'
+                elif scenario.startswith('redirect'):
+                    destination, destination_id = {
+                        'redirect': (other, '66423'),
+                        'redirect_generic': ('https://careers.mantech.com/en_US/careers/SearchJobs', req),
+                        'redirect_unrelated': (url.replace('careers.mantech.com', 'unrelated.example'), req),
+                    }[scenario]
+                    pages[url] = httpx.Response(302, headers={'location': destination})
+                    pages[destination] = r2_posting(job, destination, destination_id)
+                elif scenario == 'title':
+                    kwargs['title'] = 'Dental Hygienist'
+                elif scenario == 'company':
+                    kwargs['company'] = 'Unrelated Bank'
+                elif scenario == 'location':
+                    kwargs['location'] = 'Boston, Massachusetts, United States'
+                elif scenario == 'self_assertion':
+                    pages.clear()
+                pages.setdefault(url, r2_posting(job, url, req, **kwargs)
+                                 + r2_structured({'@type': 'Organization', 'name': 'MANTECH', 'url': url}))
+                result = self.resolve(job, [url], pages)
+                self.assertNotEqual(result.status, 'FOUND_VERIFIED')
+                proof = next((event for event in job['employer_discovery_trace']
+                              if event.get('reason') == 'search_posting_host_confirmed'
+                              and event.get('url') == url), None)
+                trace = next(event for event in job['candidate_validation_trace'] if event['url'] == url)
+                self.assertFalse(trace['accepted'])
+                if scenario in {'lookalike', 'aggregator', 'token', 'generic', 'self_assertion'}:
+                    self.assertIsNone(proof)
+                    self.assertEqual(trace['official_url_source'], 'search')
+                else:
+                    self.assertIsNotNone(proof)
+                    self.assertEqual((proof['corporate_root'], proof['root_source'], proof['corporate_url']),
+                                     (root, 'generated', _MANTECH_HOME))
+                    self.assertEqual(trace['official_url_source'], 'employer')
+                    if not scenario.startswith('redirect'):
+                        self.assertEqual(trace['fetch_status'], 'enriched')
+
+
 if __name__ == '__main__':
     unittest.main()

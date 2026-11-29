@@ -366,12 +366,93 @@ HOSTED_TENANT_PROVENANCE_BASES = frozenset({
 })
 
 
+EMPLOYER_POSTING_HOST_BASIS = 'fetched_employer_posting_host'
+
+
+_PHENOM_EMPLOYER_POSTING = re.compile(r'/[a-z]{2}/[a-z]{2}/job/([0-9]+)/[^/]+/?', re.I)
+_EMPLOYER_ID_PATHS = (
+    re.compile(r'/careers/([0-9a-f]{10})/?', re.I),
+    _PHENOM_EMPLOYER_POSTING,
+    re.compile(r'/[a-z]{2}(?:[-_][a-z]{2})?/careers?/jobdetail/(?:[^/]+/)?([0-9]+)/?', re.I),
+)
+
+
+def employer_posting_path_id(url):
+    """Extract a concrete ID on the employer URL forms supported by host proof."""
+    try:
+        path = urlsplit(url).path
+    except (TypeError, ValueError):
+        return ''
+    for pattern in _EMPLOYER_ID_PATHS:
+        match = pattern.fullmatch(path)
+        if match:
+            return match[1]
+    return ''
+
+
+def is_localized_employer_posting(url):
+    """Recognize the ID-before-title employer form without granting trust."""
+    try:
+        return bool(_PHENOM_EMPLOYER_POSTING.fullmatch(urlsplit(url).path))
+    except (TypeError, ValueError):
+        return False
+
+
+def employer_posting_host_in_scope(url, proof):
+    """Require a generated/trusted root or a complete published careers chain."""
+    from src.enrichment.employer_careers import corporate_roots, excluded_corporate_lead, public_https_url
+
+    if not public_https_url(url) or excluded_corporate_lead(url) or not employer_posting_path_id(url):
+        return False
+    root = proof.get('corporate_root') or ''
+    corporate = proof.get('corporate_url') or ''
+    if not all(public_https_url(link) and not excluded_corporate_lead(link) for link in (root, corporate)):
+        return False
+    source = proof.get('root_source')
+    if source == 'generated':
+        if root not in corporate_roots(proof.get('company')):
+            return False
+    elif source == 'verified_record':
+        if (root != corporate or not proof.get('verified_root_key')
+                or proof['verified_root_key'] != verified_posting_key_from_url(root)):
+            return False
+    elif source not in ('search_lead', 'search_parent'):
+        return False
+    host = urlsplit(url).hostname
+    parent = urlsplit(corporate).hostname.removeprefix('www.')
+    if source in ('generated', 'verified_record') and (host == parent or host.endswith('.' + parent)):
+        return True
+    careers, inventory = (proof.get(field) or '' for field in ('careers_url', 'inventory_url'))
+    return all(public_https_url(link) and not excluded_corporate_lead(link)
+               and urlsplit(link).hostname == host for link in (careers, inventory))
+
+
 def fetched_posting_scope_valid(url, result, employer_provenance=None):
     """Additional fetched evidence required by the newly supported URL forms.
 
     URL-derived identifiers and discovery hints cannot license new trust.
     Existing long-form Workday keys retain their historical representation.
     """
+    proof = employer_provenance or {}
+    if (proof.get('basis') == EMPLOYER_POSTING_HOST_BASIS
+            or (is_localized_employer_posting(url) and not is_known_official_or_ats_url(url))):
+        from src.enrichment.job_identity import normalize_company_name
+        posting_url = proof.get('posting_url') or ''
+        expected_id = employer_posting_path_id(url).casefold()
+        resolved_id = str(result.resolved_job_id or '').casefold()
+        return bool(
+            expected_id and employer_posting_host_in_scope(url, proof)
+            and employer_posting_host_in_scope(posting_url, proof)
+            and result.final_url
+            and posting_urls_equivalent(posting_url, result.final_url, result.resolved_job_id)
+            and posting_urls_equivalent(url, result.final_url, result.resolved_job_id)
+            and (not result.canonical_url or posting_urls_equivalent(
+                url, result.canonical_url, result.resolved_job_id))
+            and (not resolved_id or resolved_id == expected_id)
+            and url_requisition_ids(url) <= {expected_id}
+            and proof.get('company')
+            and proof['company'] == normalize_company_name(result.resolved_company)
+        )
     host = (urlsplit(url).hostname or '').casefold()
     if (host == 'breezy.hr' or host.endswith('.breezy.hr')) and not breezy_posting_scope(url):
         return False
@@ -471,6 +552,10 @@ def is_specific_job_posting_url(value: str | None) -> bool:
 
     if "workday" in hostname or "myworkdayjobs.com" in hostname:
         return bool(re.search(r"/(?:job|jobs)/[^/]+/[^/]+(?:/|$)", path))
+
+    # Phenom-style localized employer pages put the numeric ID before the slug.
+    if _PHENOM_EMPLOYER_POSTING.fullmatch(path):
+        return True
 
     generic_paths = {
         "",
@@ -586,6 +671,9 @@ def is_known_official_or_ats_url(value: str | None) -> bool:
         return False
 
     hostname = (urlsplit(normalized_url).hostname or "").casefold()
+    if is_localized_employer_posting(normalized_url):
+        return any(hostname == domain or hostname.endswith("." + domain)
+                   for domain in KNOWN_OFFICIAL_HOST_MARKERS)
     return any(marker in hostname for marker in KNOWN_OFFICIAL_HOST_MARKERS)
 
 
