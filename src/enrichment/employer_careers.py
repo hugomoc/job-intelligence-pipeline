@@ -49,8 +49,9 @@ def public_https_url(url):
 
 class PublicPages:
     """Explicit GET/redirect budget; cached responses cost no new requests."""
-    def __init__(self, client, trace, *, limit=12, deadline=None):
+    def __init__(self, client, trace, *, limit=12, deadline=None, excluded_url=None):
         self.client, self.trace, self.limit, self.deadline = client, trace, limit, deadline
+        self.excluded_url = excluded_url
         self.attempts = 0
         self.cache = getattr(client, '_employer_public_pages', {})
         client._employer_public_pages = self.cache
@@ -61,6 +62,9 @@ class PublicPages:
         for _ in range(3):
             if not public_https_url(url):
                 self.trace.append(dict(url=url, reason='unsafe_public_url'))
+                return None
+            if self.excluded_url is not None and self.excluded_url(url):
+                self.trace.append(dict(url=url, reason='excluded_corporate_lead'))
                 return None
             if url in self.cache:
                 response = self.cache[url]
@@ -97,7 +101,18 @@ class PublicPages:
         return None
 
 
+def _company_domain_root(company):
+    host = (company or '').strip().replace('\u2024', '.').removesuffix('.')
+    if re.fullmatch(r'(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}',
+                    host, re.IGNORECASE | re.ASCII):
+        return f'https://{host.lower()}/'
+    return None
+
+
 def corporate_roots(company):
+    domain_root = _company_domain_root(company)
+    if domain_root:
+        return [domain_root] if public_https_url(domain_root) else []
     tokens = normalize_company_name(company).split()
     slugs = company_slug_candidates(company)[:1]
     # A shortened two-word brand is a probe, subject to the same fetched proof.
@@ -110,17 +125,19 @@ def corporate_roots(company):
 # These are search-result intermediaries, not an employer's corporate home.
 # Check hostname label boundaries; similarly named corporate sites remain eligible.
 NON_EMPLOYER_LEAD_DOMAINS = frozenset({
-    'indeed.com', 'talent.com', 'jobgether.com', 'tavily.com',
+    'analyticsengineeringjobs.com', 'indeed.com', 'jobgether.com',
+    'linkedin.com', 'talent.com', 'tavily.com',
 })
 
 
 def excluded_corporate_lead(url):
     from src.enrichment.official_job_resolver import is_aggregator_domain
     try:
-        host = (urlsplit(url).hostname or '').casefold()
-    except (ValueError, TypeError):
+        parsed = httpx.URL(url)
+        host = parsed.raw_host.decode('ascii').casefold().rstrip('.')
+    except (ValueError, TypeError, httpx.InvalidURL):
         return True
-    return (is_aggregator_domain(url) or any(
+    return (is_aggregator_domain(str(parsed)) or any(
         host == domain or host.endswith('.' + domain)
         for domain in NON_EMPLOYER_LEAD_DOMAINS
     ))
@@ -295,7 +312,7 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
     from src.enrichment.ats import workday, greenhouse, lever, ashby, smartrecruiters
     from src.verified_posting_identity import hosted_tenant_posting_scope, hosted_tenant_url_matches
     trace = job.setdefault('employer_discovery_trace', [])
-    pages = PublicPages(client, trace, deadline=deadline)
+    pages = PublicPages(client, trace, deadline=deadline, excluded_url=excluded_corporate_lead)
     company = str(job.get('company_name') or '')
     key = normalize_company_name(company)
     if not key or not job.get('title'):
@@ -308,7 +325,7 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
         # not borrowed from another unverified record or a search result.
         proof = remember_verified_careers(job)
         if proof is None:
-            # Up to four primary roots (search leads, then guessed .com roots)
+            # Up to four primary roots (search leads, then company-name probes)
             # plus up to two supplemental derived parents (one per lead). All
             # share this call's 12-GET PublicPages budget; redirects count.
             # The resolver makes at most two calls per job (24 counted GETs).
@@ -317,20 +334,20 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
             # Discard known job aggregators *before* they occupy lead slots.
             leads = [lead for lead in corporate_leads
                      if public_https_url(lead) and not excluded_corporate_lead(lead)][:2]
-            generated = corporate_roots(company)
-            root_sources = {url: 'search_lead' for url in leads}
-            # Derive the classification from the generation path even when
-            # exactly the same root was also present in the search results.
-            root_sources.update(dict.fromkeys(generated, 'generated'))
+            domain_hint = _company_domain_root(company)
+            root_sources = dict.fromkeys(leads, 'search_lead')
+            # A hostname supplied as the company name is a lead that still
+            # requires a published careers link and corroborating inventory.
+            root_sources.update({
+                root: 'company_domain_hint' if root == domain_hint else 'generated'
+                for root in corporate_roots(company)
+            })
             roots = list(root_sources.items())[:4]
             parents = parent_roots_from_careers_leads(
                 company, [*(candidate.url for candidate in search_postings), *leads])
             roots.extend((root, 'search_parent') for root in parents if root not in root_sources)
             for root, root_source in roots:
-                # Every root source (lead, guessed .com, derived parent) must
-                # pass the same guard before any request reaches the transport.
-                if is_aggregator_domain(root) or not public_https_url(root):
-                    continue
+                # The scoped transport checks both initial roots and redirects.
                 response = pages.get(root)
                 if response is None:
                     continue
