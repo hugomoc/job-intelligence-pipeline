@@ -504,6 +504,68 @@ class Tests(unittest.TestCase):
                     self.assertEqual(client.search_request_budget.attempted, maximum)
                     self.assertEqual(self.requests, [TAVILY_URL] if maximum else [])
 
+    def test_domain_like_company_names_probe_only_the_literal_domain(self):
+        for company, host in (
+            ('primer․io', 'primer.io'),
+            ('sweedpos․com', 'sweedpos.com'),
+            ('engineeringjobs․net', 'engineeringjobs.net'),
+            (' PRIMER.IO ', 'primer.io'),
+        ):
+            with self.subTest(company=company):
+                root = f'https://{host}/'
+                job = original() | {'company_name': company}
+                self.assertEqual(careers.corporate_roots(company), [root])
+                with self.client({root: '<title>Unconfirmed homepage</title>'}) as client:
+                    self.assertEqual(careers.discover_employer_candidates(job, client), [])
+                self.assertEqual(self.requests, [root])
+                self.assertNotIn('employer_careers_provenance', job)
+
+    def test_corporate_punctuation_still_uses_ordinary_company_slugs(self):
+        for company, root in (
+            ('Innodata Inc․', 'https://innodata.com/'),
+            ('AgileEngine, LLC․', 'https://agileengine.com/'),
+            ('Example Widget', CORP),
+        ):
+            with self.subTest(company=company):
+                self.assertEqual(careers.corporate_roots(company), [root])
+
+    def test_corporate_discovery_excludes_aggregator_and_linkedin_hosts(self):
+        leads = (
+            'https://analyticsengineeringjobs.com/',
+            'https://www.analyticsengineeringjobs.com./about',
+            'https://www.linkedin.com/company/example-widget',
+            'https://uk.linkedin.com/company/example-widget',
+            CORP,
+        )
+        for company in ('AnalyticsEngineeringJobs', 'analyticsengineeringjobs․com', 'LinkedIn'):
+            with self.subTest(company=company), self.client({}) as client:
+                job = original() | {'company_name': company}
+                careers.discover_employer_candidates(job, client, corporate_leads=leads)
+                self.assertEqual(self.requests, [CORP])
+
+    def test_corporate_discovery_keeps_hostname_lookalikes_eligible(self):
+        lookalikes = (
+            'https://myanalyticsengineeringjobs.com/',
+            'https://analyticsengineeringjobs.com.example.org/',
+            'https://mylinkedin.com/company/example-widget',
+            'https://linkedin.com.example.org/company/example-widget',
+        )
+        for url in lookalikes:
+            with self.subTest(url=url), self.client({}) as client:
+                self.assertFalse(careers.excluded_corporate_lead(url))
+                careers.discover_employer_candidates(original(), client, corporate_leads=[url])
+                self.assertEqual(self.requests[:2], [url, CORP])
+        self.assertFalse(resolver.is_aggregator_domain('https://www.linkedin.com/jobs/view/12345'))
+
+    def test_corporate_discovery_redirects_cannot_dispatch_to_intermediaries(self):
+        for target_url in ('https://analyticsengineeringjobs.com/',
+                           'https://www.linkedin.com/company/example-widget'):
+            with self.subTest(target_url=target_url), self.client({
+                CORP: httpx.Response(302, headers={'location': target_url}),
+            }) as client:
+                self.assertEqual(careers.discover_employer_candidates(original(), client), [])
+                self.assertEqual(self.requests, [CORP])
+
     def test_valid_domains_and_supported_idna_remain_usable(self):
         self.assertEqual(careers.corporate_roots('Example Widget'), [CORP])
         for url in (CORP, CAREERS, 'https://examplewidget.com:443/',
@@ -789,6 +851,44 @@ class R2SearchPostingTests(unittest.TestCase):
                                           {lookalike: corporate, lookalike_post: body}, organic)
                     self.assertEqual(result.status, 'OFFICIAL_NOT_FOUND')
                     self.assertIsNone(result.employer_provenance)
+
+    def test_literal_domain_requires_published_inventory_for_localized_posting(self):
+        from src import database, enrich_jobs
+        from src.test_recommendation_repository import with_temp_review_database
+
+        root = 'https://primer.io/'
+        inventory = root + 'careers'
+        url = root + 'en_US/careers/JobDetail/Data-Engineer/67112'
+        job = original(record_key='literal-domain') | {'company_name': 'primer․io'}
+        corporate = r2_structured({'@type': 'Organization', 'name': 'primer.io', 'url': root})
+        pages = {root: corporate, url: r2_posting(job, url, '67112', company='primer.io')}
+
+        unlinked = job.copy()
+        brand_only = self.resolve(unlinked, [url], pages, [root])
+        self.assertEqual(brand_only.status, 'OFFICIAL_NOT_FOUND')
+        self.assertIsNone(brand_only.employer_provenance)
+        self.assertTrue(any(event.get('root_source') == 'company_domain_hint'
+                            and event.get('reason') == 'corporate_brand_confirmed'
+                            for event in unlinked['employer_discovery_trace']))
+
+        pages[root] += f'<a href="{inventory}">Careers</a>'
+        pages[inventory] = f'<title>Primer.io Careers</title><a href="{url}">Data Engineer</a>'
+        result = self.resolve(job, [url], pages, [root])
+        self.assertEqual(result.status, 'FOUND_VERIFIED', result.official_url_validation_reason)
+        self.assertEqual(result.employer_provenance['root_source'], 'company_domain_hint')
+        self.assertEqual(result.employer_provenance['corporate_root'], root)
+        self.assertEqual(result.employer_provenance['inventory_url'], inventory)
+
+        def persist():
+            enrich_jobs.initialize_enrichment_tables()
+            enrich_jobs.save_enrichment_attempt(job, result.description_result, official_resolution=result)
+            with database.get_connection() as db:
+                self.assertEqual(db.execute(
+                    "SELECT verified_posting_key, verified_posting_key_trust "
+                    "FROM job_enrichment_attempts WHERE record_key=?", [job['record_key']],
+                ).fetchone(), (verified_posting_key_from_url(url), 'trusted'))
+
+        with_temp_review_database(persist)
 
     def test_trusted_record_can_seed_host_scope_without_a_published_link(self):
         previously_verified = original() | {

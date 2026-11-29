@@ -416,7 +416,7 @@ def employer_posting_host_in_scope(url, proof):
         if (root != corporate or not proof.get('verified_root_key')
                 or proof['verified_root_key'] != verified_posting_key_from_url(root)):
             return False
-    elif source not in ('search_lead', 'search_parent'):
+    elif source not in ('search_lead', 'search_parent', 'company_domain_hint'):
         return False
     host = urlsplit(url).hostname
     parent = urlsplit(corporate).hostname.removeprefix('www.')
