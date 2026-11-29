@@ -71,11 +71,20 @@ def test_audit_classifies_unproven_legacy_key() -> None:
     assert finding.classification == CLASS_LEGACY_UNVERIFIED
 
 
+def test_audit_does_not_promote_localized_employer_url_without_fetched_proof() -> None:
+    url = "https://jobs.sevitahealth.com/us/en/job/794086/Senior-Data-Engineer"
+    row = dict(verified_posting_key="official-url:" + url, official_job_url=url,
+               official_url_status=OFFICIAL_FOUND_VERIFIED, resolved_candidate_url=url,
+               previous_status="enriched", identity_confidence=1.0)
+    assert classify_row(row).classification == CLASS_LEGACY_UNVERIFIED
+
+
 def main() -> None:
     test_audit_classifies_repairable_legacy_key()
     test_audit_classifies_conflicting_legacy_key()
     test_audit_classifies_generic_url_key()
     test_audit_classifies_unproven_legacy_key()
+    test_audit_does_not_promote_localized_employer_url_without_fetched_proof()
     print("Verified posting key audit tests passed.")
 
 

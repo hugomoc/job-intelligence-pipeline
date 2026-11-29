@@ -22,6 +22,8 @@ from src.verified_posting_identity import (
     VERIFIED_KEY_TRUST_CONFLICT,
     VERIFIED_KEY_TRUST_TRUSTED,
     VERIFIED_KEY_TRUST_UNTRUSTED,
+    is_known_official_or_ats_url,
+    is_localized_employer_posting,
     is_specific_job_posting_url,
     verified_key_metadata_is_trusted,
     verified_posting_key_from_url,
@@ -100,6 +102,13 @@ def is_generic_official_url_key(key: str) -> bool:
 
 def row_evidence(row: dict[str, Any]) -> list[Evidence]:
     evidence: list[Evidence] = []
+
+    def persisted_key(url: str) -> str:
+        if is_localized_employer_posting(url) and not is_known_official_or_ats_url(url):
+            # The repair rows have no independently fetched employer proof.
+            return ""
+        return verified_posting_key_from_url(url)
+
     official_url = str(row.get("official_job_url") or "").strip()
 
     if (
@@ -107,7 +116,7 @@ def row_evidence(row: dict[str, Any]) -> list[Evidence]:
         == OFFICIAL_FOUND_VERIFIED
         and official_url
     ):
-        key = verified_posting_key_from_url(official_url)
+        key = persisted_key(official_url)
 
         if key:
             evidence.append(
@@ -130,7 +139,7 @@ def row_evidence(row: dict[str, Any]) -> list[Evidence]:
 
     resolved_url = str(row.get("resolved_candidate_url") or "").strip()
     if resolved_url and stored_candidate_identity_accepted(row):
-        key = verified_posting_key_from_url(resolved_url)
+        key = persisted_key(resolved_url)
 
         if key:
             evidence.append(
