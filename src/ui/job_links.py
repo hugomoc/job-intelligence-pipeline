@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
+from src.enrichment.ats.greenhouse import greenhouse_posting_scope
 from src.enrichment.official_job_resolver import is_aggregator_job
 from src.ui.job_visibility import has_verified_non_aggregator_official_url
+from src.verified_posting_identity import JOB_ID_QUERY_PARAMETERS
 
 
 OFFICIAL_FOUND_VERIFIED = "FOUND_VERIFIED"
+_GREENHOUSE_PUBLIC_HOSTS = {
+    "boards-api.greenhouse.io": "job-boards.greenhouse.io",
+    "boards-api.eu.greenhouse.io": "job-boards.eu.greenhouse.io",
+}
 
 
 @dataclass(frozen=True)
@@ -34,7 +42,42 @@ def identity_validation_passed(job: dict[str, Any]) -> bool:
         return False
 
 
+def public_job_navigation_url(url: str | None) -> str | None:
+    """Turn a Greenhouse API detail URL into a readable posting for navigation."""
+    if (not url or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url)
+            or re.search(r"%(?![0-9a-fA-F]{2})", url)):
+        return url
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        public_host = _GREENHOUSE_PUBLIC_HOSTS.get(host)
+        if (parts.scheme != "https" or not public_host
+                or parts.netloc.lower() not in (host, f"{host}:443")):
+            return url
+        scope = greenhouse_posting_scope(url)
+    except ValueError:
+        return url
+    if scope is None:
+        return url
+
+    _, board, job_id = scope
+    api_path = f"/v1/boards/{board}/jobs/{job_id}"
+    if not job_id.isascii() or parts.path not in (api_path, api_path + "/"):
+        return url
+    if any(name.casefold() in JOB_ID_QUERY_PARAMETERS | {"id"} and value != job_id
+           for name, value in parse_qsl(parts.query, keep_blank_values=True)):
+        return url
+
+    # API query controls and fragments do not belong to the public URL.
+    return f"https://{public_host}/{board}/jobs/{job_id}"
+
+
 def select_job_open_target(job: dict[str, Any]) -> JobOpenTarget:
+    target = _select_job_open_target(job)
+    return replace(target, url=public_job_navigation_url(target.url))
+
+
+def _select_job_open_target(job: dict[str, Any]) -> JobOpenTarget:
     official_url = str(job.get("official_job_url") or "").strip()
     official_status = str(job.get("official_url_status") or "").strip()
 
