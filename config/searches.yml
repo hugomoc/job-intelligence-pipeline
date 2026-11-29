@@ -1,6 +1,7 @@
 defaults:
   actionability:
     candidate_country: United States
+    candidate_residency: "CA, US"
     ttl_hours: 24
     batch_size: 25
   recommendation_threshold: 50

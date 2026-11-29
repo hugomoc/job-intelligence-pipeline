@@ -32,6 +32,7 @@ from src.job_title_filter import (
     EXCLUDED_TITLE_SQL_REGEX,
     classify_job_title,
 )
+from src.residency_eligibility import INELIGIBLE, configured_residency, job_residency
 from src.ui.job_visibility import (
     classify_job_review_bucket,
     filter_assessment_eligible_jobs,
@@ -714,6 +715,8 @@ def has_current_complete_ai_score(job: dict[str, Any]) -> bool:
 
 def derive_fit_priority(job: dict[str, Any]) -> FitPriority:
     """Derive the display priority without using it as a hidden filter."""
+    if job.get("residency_status") == INELIGIBLE:
+        return FitPriority("Mismatch", "Residency eligibility", job["residency_evidence"])
     if has_current_complete_ai_score(job):
         recommendation = str(job.get("recommendation") or "").casefold()
         label = AI_PRIORITY_BY_RECOMMENDATION.get(recommendation)
@@ -1846,6 +1849,7 @@ def load_all_jobs(
                 jobs.discovered_at,
                 jobs.first_discovered_at,
                 jobs.description_updated_at,
+                jobs.description AS residency_description,
                 CASE
                     WHEN jobs.description IS NOT NULL
                      AND TRIM(jobs.description) <> ''
@@ -2275,7 +2279,12 @@ def load_all_jobs(
 
     from src.actionability import settings as actionability_settings, now_utc
     actionability_config, actionability_now = actionability_settings(), now_utc()
+    candidate_residency = configured_residency()
     for job in jobs:
+        residency_description = job.pop("residency_description")
+        residency = job_residency(dict(job, description=residency_description), candidate_residency)
+        job["residency_status"] = residency.status
+        job["residency_evidence"] = residency.evidence
         job["has_current_complete_ai_assessment"] = (
             has_current_complete_ai_score(job)
         )
@@ -3034,6 +3043,8 @@ def load_candidate_jobs(
         ]
     )
 
+    candidate_residency = configured_residency()
+    jobs = [job for job in jobs if job_residency(job, candidate_residency).status != INELIGIBLE]
     return apply_admission_gate(
         jobs=jobs,
         resume_hash=resume_hash,
