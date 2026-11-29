@@ -9,6 +9,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from src.enrichment.ats.greenhouse import greenhouse_posting_scope
 from src.enrichment.official_job_resolver import is_aggregator_job
+from src.residency_eligibility import residency_restriction
 from src.ui.job_visibility import has_verified_non_aggregator_official_url
 from src.verified_posting_identity import JOB_ID_QUERY_PARAMETERS
 
@@ -74,6 +75,8 @@ def public_job_navigation_url(url: str | None) -> str | None:
 
 def select_job_open_target(job: dict[str, Any]) -> JobOpenTarget:
     target = _select_job_open_target(job)
+    if target.url and residency_restriction(job):
+        target = replace(target, label="Inspect posting")
     return replace(target, url=public_job_navigation_url(target.url))
 
 

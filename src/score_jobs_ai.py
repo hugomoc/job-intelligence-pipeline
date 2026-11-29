@@ -30,6 +30,7 @@ from src.database import (
     get_connection,
     initialize_database,
 )
+from src.residency_eligibility import INELIGIBLE, configured_residency, job_residency
 from src.resume.extractor import (
     ResumeExtractionError,
     extract_resume_file,
@@ -327,11 +328,9 @@ def load_candidate_jobs(
                 title,
                 company_name,
                 record_key
-            LIMIT ?
             """,
             [
                 minimum_rule_score,
-                limit,
             ],
         )
 
@@ -343,10 +342,9 @@ def load_candidate_jobs(
 
         rows = cursor.fetchall()
 
-    return [
-        dict(zip(columns, row))
-        for row in rows
-    ]
+    candidate_residency = configured_residency()
+    jobs = (dict(zip(columns, row)) for row in rows)
+    return [job for job in jobs if job_residency(job, candidate_residency).status != INELIGIBLE][:limit]
 
 
 def load_cached_job_score(

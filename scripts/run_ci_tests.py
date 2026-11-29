@@ -32,6 +32,7 @@ CI_TESTS = [
     "src/test_resolution_graph_equivalence.py",
     "src/test_status_performance.py",
     "src/test_actionability.py",
+    "src/test_residency_eligibility.py",
     "src/test_suspicious_view_audit.py",
     "src/test_cached_fit_audit.py",
     "src/test_audit_49_scores.py",

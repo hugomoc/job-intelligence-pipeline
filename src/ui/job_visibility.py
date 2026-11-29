@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from typing import Any
 from src.job_title_filter import classify_job_title
+from src.residency_eligibility import INELIGIBLE
 
 from src.enrichment.official_job_resolver import (
     OFFICIAL_FOUND_VERIFIED,
@@ -197,6 +198,8 @@ def classify_job_fit_bucket(
 
 def classify_job_review_bucket(job, actionability_config=None, now=None):
     """Apply current actionability only to otherwise recommended NEW jobs."""
+    if _normalized(job.get("application_status") or "new") == "new" and job.get("residency_status") == INELIGIBLE:
+        return REVIEW_BUCKET_NEEDS_REVIEW
     fit = classify_job_fit_bucket(job)
     if str(job.get("application_status") or "new").lower() != "new" or fit != REVIEW_BUCKET_RECOMMENDED:
         return fit

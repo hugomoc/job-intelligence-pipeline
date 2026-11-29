@@ -41,7 +41,11 @@ class Tests(unittest.TestCase):
  def test_wrong_requisition(self):self.assertEqual(self.check(page(ident='456')).status,'UNKNOWN')
  def test_us(self):self.assertEqual(self.check(page('United States')).status,'ACTIVE')
  def test_europe(self):self.assertEqual(self.check(page('Europe only')).status,'LOCATION_MISMATCH')
- def test_canada(self):self.assertEqual(self.check(page('Canada')).status,'LOCATION_MISMATCH')
+ def test_foreign_workplace_alone_is_not_a_residency_requirement(self):
+  self.assertEqual(self.check(page('Canada')).status,'ACTIVE')
+ def test_structured_applicant_country_is_a_residency_requirement(self):
+  html = page('Remote').replace('"jobLocation":', '"applicantLocationRequirements": {"@type": "Country", "name": "Canada"}, "jobLocation":')
+  self.assertEqual(self.check(html).status,'LOCATION_MISMATCH')
  def test_brazil(self):self.assertEqual(self.check(page('Brazil only')).status,'LOCATION_MISMATCH')
  def test_remote_unspecified(self):self.assertNotEqual(self.check(page('Remote')).status,'LOCATION_MISMATCH')
  def test_explicit_fetched_residency(self):self.assertEqual(self.check(page('Remote').replace('Responsibilities:', 'Candidates must be based in Europe. Responsibilities:')).status,'LOCATION_MISMATCH')

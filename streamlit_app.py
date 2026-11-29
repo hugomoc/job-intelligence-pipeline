@@ -14,6 +14,7 @@ from html import escape
 import streamlit as st
 
 from src.enrich_jobs import DEFAULT_ENRICHMENT_LIMIT
+from src.residency_eligibility import effective_recommendation, residency_restriction
 from src.repositories.recommendation_repository import (
     derive_fit_priority,
     load_all_jobs,
@@ -216,6 +217,7 @@ STATUS_LABELS = {
     "apply": "APPLY",
     "review": "REVIEW",
     "skip": "SKIP",
+    "residency_ineligible": "Residency ineligible",
 }
 
 APPLICATION_STATUS_LABELS = {
@@ -424,7 +426,7 @@ def remove_generic_incomplete_risks(
 def render_assessment_badges(job: dict, pipeline_label: str) -> None:
     """Render escaped, self-contained badges without changing page-wide styles."""
     score = job.get("ai_score")
-    recommendation = str(job.get("recommendation") or "").lower()
+    recommendation = effective_recommendation(job)
     background, foreground, border = {
         "apply": ("#153d2b", "#86efac", "#347455"),
         "review": ("#423313", "#fcd34d", "#806324"),
@@ -435,9 +437,10 @@ def render_assessment_badges(job: dict, pipeline_label: str) -> None:
         "display:inline-flex;align-items:center;font-weight:700;line-height:1;"
     )
     if score is None:
+        label = STATUS_LABELS.get("residency_ineligible") if recommendation == "residency_ineligible" else "Unscored"
         badges = (
             f'<span style="{style}font-size:14px;" '
-            f'title="{escape(pipeline_label, quote=True)}">Unscored</span>'
+            f'title="{escape(pipeline_label, quote=True)}">{label}</span>'
         )
     else:
         score_text = escape(f"{score}%", quote=True)
@@ -464,6 +467,7 @@ def render_job_listing(job: dict) -> None:
     pipeline_state = derive_job_pipeline_state(with_scoring_queue_membership(job, eligible_keys))
     from src.actionability import effective_status
     current_actionability = effective_status(job)
+    restriction = residency_restriction(job)
 
     with st.container(border=True):
         header, assessment, actions = st.columns([4, 2, 5], gap="small")
@@ -535,6 +539,8 @@ def render_job_listing(job: dict) -> None:
         st.caption(" · ".join(metadata))
 
         notes = []
+        if restriction:
+            st.warning(f"Residency restriction — {restriction}")
         if job.get("similar_job_previously_removed"):
             notes.append("Similar job previously removed")
         if job.get("application_status_scope") == "verified_posting":
@@ -671,7 +677,7 @@ def render_job_listing(job: dict) -> None:
         if attach_mode:
             render_attach_description(job, attach_mode)
 
-        if job.get("candidate_assessment_id"):
+        if job.get("candidate_assessment_id") and not restriction:
             with st.expander("Advanced actions"):
                 st.button(
                     "Rescore this job", key=f"rescore-{record_key}",
@@ -1352,6 +1358,7 @@ with jobs_tab:
                 "APPLY",
                 "REVIEW",
                 "SKIP",
+                "Residency ineligible",
                 "Not scored",
             ],
         )
@@ -1450,10 +1457,7 @@ with jobs_tab:
         filtered_jobs = [
             job
             for job in filtered_jobs
-            if STATUS_LABELS.get(
-                str(job.get("recommendation") or "").lower()
-            )
-            == recommendation_filter
+            if STATUS_LABELS.get(effective_recommendation(job)) == recommendation_filter
         ]
 
     if fit_priority_filter != "All":

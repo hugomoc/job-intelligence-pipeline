@@ -41,6 +41,7 @@ from src.repositories.recommendation_repository import (
     load_candidate_jobs,
     load_recommendations,
 )
+from src.residency_eligibility import INELIGIBLE, configured_residency, job_residency
 from src.scoring_diagnostics import log_scoring_failure, log_scoring_skip, exhausted_gemini_503, log_job_identity
 from src.scoring_run_repository import (
     finish_scoring_run,
@@ -592,6 +593,9 @@ def rescore_saved_job(record_key: str, resume_hash: str) -> None:
         if row is None:
             raise JobRecommendationServiceError('Job no longer exists')
         job = dict(zip(names, row))
+    residency = job_residency(job, configured_residency())
+    if residency.status == INELIGIBLE:
+        raise JobRecommendationServiceError(f"Residency restriction prevents scoring. {residency.evidence}")
     profile = load_cached_profile(resume_hash, get_model_name())
     text = load_cached_resume_text(resume_hash)
     if profile is None or text is None:

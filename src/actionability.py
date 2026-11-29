@@ -13,8 +13,9 @@ from bs4 import BeautifulSoup
 from src.config_loader import load_searches
 from src.enrichment.official_job_resolver import is_aggregator_domain
 from src.enrichment.job_description import (extract_job_description_from_html, walk_json,
-    is_job_posting_type, BLOCK_PAGE_PHRASES, create_http_client)
-from src.enrichment.job_identity import validate_job_identity, location_compatibility
+    is_job_posting_type, location_text, BLOCK_PAGE_PHRASES, create_http_client)
+from src.enrichment.job_identity import AUTHORITATIVE_LOCATION_SOURCES, validate_job_identity
+from src.residency_eligibility import INELIGIBLE, evaluate_residency, parse_residency
 from src.verified_posting_identity import (verified_posting_key_from_url, verified_key_metadata_is_trusted,
     posting_urls_equivalent, url_requisition_ids)
 
@@ -24,17 +25,24 @@ class Settings:
     country: str = 'United States'
     ttl_hours: float = 24
     batch_size: int = 25
+    residency: str = ""
     def __post_init__(self):
         if self.ttl_hours <= 0 or self.batch_size < 1:
             raise ValueError('Actionability TTL and batch size must be positive')
     @property
     def context(self):
-        return json.dumps({'country':self.country},sort_keys=True)
+        context = {'country': self.country}
+        if self.residency:
+            context['residency'] = self.residency
+        return json.dumps(context, sort_keys=True)
 
 def settings():
     defaults,_=load_searches()
     config=defaults.get('actionability',{})
-    return Settings(country=config.get('candidate_country',''),ttl_hours=float(config.get('ttl_hours',24)),batch_size=int(config.get('batch_size',25)))
+    return Settings(country=config.get('candidate_country', ''),
+                    ttl_hours=float(config.get('ttl_hours', 24)),
+                    batch_size=int(config.get('batch_size', 25)),
+                    residency=config.get('candidate_residency', ''))
 
 def now_utc(): return datetime.now(timezone.utc)
 def trusted_key(job):
@@ -62,7 +70,13 @@ def effective_status(job, config=None, now=None):
         fresh=timedelta(0)<=now-checked<=timedelta(hours=config.ttl_hours)
     except (ValueError,TypeError): fresh=False
     key=trusted_key(job)
-    valid=fresh and key and key==job.get('actionability_posting_key') and job.get('official_job_url')==job.get('actionability_official_url') and config.context==job.get('actionability_candidate_context')
+    cached_context = job.get('actionability_candidate_context')
+    # Country-only checks keep their ordinary TTL. New checks are tied to the
+    # configured residency so a state-specific result is never reused elsewhere.
+    contexts = {config.context, json.dumps({'country': config.country}, sort_keys=True)}
+    valid = (fresh and key and key == job.get('actionability_posting_key')
+             and job.get('official_job_url') == job.get('actionability_official_url')
+             and cached_context in contexts)
     return job.get('actionability_status','UNKNOWN') if valid and job.get('actionability_status') in STATUSES else 'UNKNOWN'
 
 def check_job(job, client, config=None, now=None):
@@ -130,27 +144,19 @@ def check_job(job, client, config=None, now=None):
                 if date.tzinfo is None: date=date.replace(tzinfo=timezone.utc)
                 if date<now: return result('INACTIVE','Authoritative JobPosting validThrough has expired',evidence_source='jobposting_json_ld',validThrough=expiry,**evidence)
             except ValueError: pass
-    if not config.country: return result('UNKNOWN','Candidate geography is not configured',**evidence)
-    location,reason=location_compatibility(config.country,parsed.resolved_location,parsed.resolved_location_source)
-    # Extend country coverage for candidate eligibility only, never posting identity.
-    loc=(parsed.resolved_location or '').casefold()
-    if location!='mismatch' and parsed.resolved_location_source and config.country=='United States':
-        foreign=('europe','european union','brazil','germany','france','spain','portugal','ireland','poland','netherlands','india')
-        us=any(x in loc for x in ('united states','usa','remote - us'))
-        if not us and any(x in loc for x in foreign): location,reason='mismatch','Authoritative location excludes candidate US geography'
-    # Only explicit residency requirements in the fetched posting count. General
-    # office mentions, timezone preferences and original alert text never do.
-    requirement=re.search(
-        r'(?:must (?:be based|reside|live)|required to (?:reside|live)|only (?:hire|hiring) candidates (?:based|located)) in ([^.!\n]{2,100})',
-        parsed.description, re.I)
-    if requirement and config.country=='United States':
-        scope=requirement.group(1).casefold()
-        if any(x in scope for x in ('europe','european union','canada','brazil','united kingdom','germany','france','india')) and not re.search(r'\b(united states|usa|us|worldwide|globally)\b',scope):
-            location,reason='mismatch','Explicit fetched posting residency requirement excludes candidate US geography'
-            evidence['location_requirement']=requirement.group(0)
-            evidence['location_requirement_source']='fetched_posting_explicit_residency_requirement'
-    evidence.update(location_compatibility=location,location_reason=reason)
-    if location=='mismatch': return result('LOCATION_MISMATCH',reason,**evidence)
+    candidate_residency = parse_residency(config.residency or config.country)
+    if not candidate_residency.country:
+        return result('UNKNOWN', 'Candidate geography is not configured', **evidence)
+    requirements = nodes[0].get('applicantLocationRequirements') if nodes else None
+    if isinstance(requirements, dict):
+        requirements = [requirements]
+    applicant_locations = [location_text(area) for area in requirements] if isinstance(requirements, list) else []
+    location = parsed.resolved_location if parsed.resolved_location_source in AUTHORITATIVE_LOCATION_SOURCES else None
+    residency = evaluate_residency(parsed.description, location, candidate_residency,
+                                   applicant_locations=applicant_locations)
+    evidence.update(residency_status=residency.status, residency_evidence=residency.evidence)
+    if residency.status == INELIGIBLE:
+        return result('LOCATION_MISMATCH', 'Explicit fetched residency restriction: ' + residency.evidence, **evidence)
     # Require an enabled application control, not merely an HTTP-200 JD shell.
     controls=[el for el in soup.find_all(['a','button','input','form']) if not el.has_attr('disabled') and el.get('aria-disabled')!='true']
     def usable_control(el):
