@@ -5,13 +5,43 @@ expectations below are the pre-change values captured from the unmodified code.
 import unittest
 from unittest.mock import patch
 
-from src.ui.job_links import select_job_open_target
+from src.ui.job_links import public_job_navigation_url, select_job_open_target
 
 OFFICIAL = "https://boards.greenhouse.io/acme/jobs/123"
 RESOLVED = "https://careers.acme.example/jobs/456"
 LINKEDIN = "https://www.linkedin.com/jobs/view/4400000001/"
 GLASSDOOR = "https://www.glassdoor.com/job-listing/data-engineer-acme-JV_IC1.htm"
 THIRD_PARTY = "https://www.lensa.com/job/data-engineer/789"
+STRIPE_API = "https://boards-api.greenhouse.io/v1/boards/stripe/jobs/8415333"
+STRIPE_PUBLIC = "https://job-boards.greenhouse.io/stripe/jobs/8415333"
+
+GREENHOUSE_NAVIGATION_CASES = [
+    (STRIPE_API, STRIPE_PUBLIC),
+    ("https://boards-api.greenhouse.io/v1/boards/acme-us/jobs/456",
+     "https://job-boards.greenhouse.io/acme-us/jobs/456"),
+    ("https://boards-api.eu.greenhouse.io/v1/boards/acme_eu/jobs/987",
+     "https://job-boards.eu.greenhouse.io/acme_eu/jobs/987"),
+    (STRIPE_API + "?content=true&utm_source=mail", STRIPE_PUBLIC),
+    (STRIPE_API + "?gh_jid=8415333&jobId=8415333", STRIPE_PUBLIC),
+    (STRIPE_API + "?gh_jid=1", STRIPE_API + "?gh_jid=1"),
+    (STRIPE_API + "?gh_jid=8415333&jobId=1", STRIPE_API + "?gh_jid=8415333&jobId=1"),
+    (STRIPE_API + "?id=", STRIPE_API + "?id="),
+    *[(url, url) for url in (
+        STRIPE_PUBLIC,
+        RESOLVED,
+        "https://boards-api.greenhouse.io/v1/boards/stripe/jobs?content=true",
+        STRIPE_API.replace("greenhouse.io", "greenhouse.io.example"),
+        STRIPE_API.replace("https:", "http:"),
+        STRIPE_API.replace(".io/", ".io:invalid/"),
+        STRIPE_API.replace(".io/", ".io:444/"),
+        STRIPE_API.replace("://", "://@"),
+        STRIPE_API.replace("/v1/", "//v1/"),
+        STRIPE_API.replace("8415333", "not-an-id"),
+        STRIPE_API + "?content=%zz",
+        None,
+        "",
+    )],
+]
 
 VERIFIED_ACTIVE_NOTE = "Verified official employer/ATS posting."
 UNCONFIRMED_NOTE = "Current actionability is unconfirmed."
@@ -94,6 +124,47 @@ def target_for(job_fields, actionability):
 
 
 class JobOpenTargetMatrix(unittest.TestCase):
+    def test_stripe_official_button_opens_public_page_without_mutating_job(self):
+        from src.verified_posting_identity import verified_posting_key_from_url
+
+        stripe = verified(source="glassdoor", apply_url=GLASSDOOR, official_job_url=STRIPE_API,
+                          verified_posting_key="greenhouse:8415333",
+                          verified_posting_key_source="official_found_verified",
+                          verified_posting_key_trust="trusted")
+        original = stripe.copy()
+        target = select_job_open_target(stripe)
+        self.assertEqual((target.label, target.url, target.note),
+                         ("Open official job", STRIPE_PUBLIC, UNCONFIRMED_NOTE))
+        self.assertEqual(stripe, original)
+        self.assertEqual(verified_posting_key_from_url(target.url), stripe["verified_posting_key"])
+
+    def test_greenhouse_public_navigation_url_table(self):
+        for url, expected in GREENHOUSE_NAVIGATION_CASES:
+            with self.subTest(url=url):
+                self.assertEqual(public_job_navigation_url(url), expected)
+
+    def test_normalizes_only_the_destination_the_existing_policy_selected(self):
+        cases = [
+            (verified(official_job_url=STRIPE_API), "ACTIVE", "Open official job",
+             STRIPE_PUBLIC, VERIFIED_ACTIVE_NOTE),
+            (verified(official_job_url=STRIPE_API), "INACTIVE", "Inspect posting (inactive)",
+             STRIPE_PUBLIC, NOT_ACTIONABLE_NOTE),
+            (matched(resolved_candidate_url=STRIPE_API, official_url_status="OFFICIAL_NOT_FOUND"), None,
+             "Open matched posting (not verified)", STRIPE_PUBLIC, MATCHED_NOTE),
+            (matched(resolved_candidate_url=STRIPE_API, official_url_status="FOUND_VERIFIED"), None,
+             "Open verified job", STRIPE_PUBLIC, MATCHED_NOTE),
+            (job(apply_url=STRIPE_API), None, "Open job", STRIPE_PUBLIC, DEFAULT_NOTE),
+            (job(apply_url=STRIPE_API, official_url_status="OFFICIAL_NOT_FOUND"), None,
+             "Open source page", STRIPE_PUBLIC, "Official job link status: OFFICIAL_NOT_FOUND."),
+            (matched(source="glassdoor", apply_url=GLASSDOOR, resolved_candidate_url=STRIPE_API,
+                     official_url_status="OFFICIAL_NOT_FOUND"), None,
+             "Open original source listing — unverified", GLASSDOOR, AGGREGATOR_NOTE),
+        ]
+        for variant, state, label, url, note in cases:
+            with self.subTest(variant=variant, state=state):
+                target = target_for(variant, state)
+                self.assertEqual((target.label, target.url, target.note), (label, url, note))
+
     def test_every_link_state_label_destination_and_note(self):
         for state, actionability, variants, label, url, note in CASES:
             with self.subTest(state=state):
