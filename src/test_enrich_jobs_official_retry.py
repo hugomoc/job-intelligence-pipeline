@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from src import database
 from src import enrich_jobs
+from src.enrichment import employer_careers, official_job_resolver
 from src.enrich_jobs import (
     DEFAULT_ENRICHMENT_LIMIT,
     EnrichmentProcessingResult,
@@ -28,6 +29,7 @@ from src.enrichment.official_job_resolver import (
     OFFICIAL_FOUND_VERIFIED,
     OFFICIAL_NOT_FOUND,
     OFFICIAL_BLOCKED,
+    OfficialJobCandidate,
     OfficialJobResolutionResult,
     should_attempt_official_resolution,
 )
@@ -857,82 +859,112 @@ def test_unknown_source_missing_description_can_use_official_resolution() -> Non
     with_temp_database(scenario)
 
 
-def test_linkedin_incomplete_direct_fetch_uses_official_fallback() -> None:
-    original_fetch = enrich_jobs.fetch_job_description
-    original_resolve = enrich_jobs.resolve_official_job
+def linkedin_related_jobs_response(title: str, company: str) -> httpx.Response:
+    html = job_posting_html(title=title, company=company, description="").replace(
+        "<body></body>",
+        "<body><main><section class='related-jobs'><h2>Unrelated Product Manager</h2>"
+        f"<p>{DESCRIPTION} {DESCRIPTION}</p></section></main></body>",
+    )
+    return httpx.Response(200, headers={"content-type": "text/html"}, text=html)
 
+
+def test_linkedin_incomplete_direct_fetch_uses_official_fallback() -> None:
     def scenario() -> None:
+        title = "Senior Data Engineer - Analytics"
+        company = "Machinify"
+        source_url = "https://www.linkedin.com/jobs/view/4469362702/"
+        ats_url = "https://boards.greenhouse.io/machinify/jobs/123"
         insert_raw_job(
-            "linkedin-fallback",
-            source="linkedin",
-            title="Senior Data Engineer - Analytics",
-            company_name="Machinify",
-            apply_url="https://www.linkedin.com/jobs/view/4469362702/",
+            "linkedin-fallback", source="linkedin", title=title, company_name=company, apply_url=source_url,
         )
         job = selected_jobs()[0]
+        routes = {
+            source_url: linkedin_related_jobs_response(title, company),
+            ats_url: httpx.Response(200, headers={"content-type": "text/html"},
+                                    text=job_posting_html(title=title, company=company)),
+        }
+        with (
+            mock_client(routes) as client,
+            patch.object(employer_careers, "discover_employer_candidates", return_value=[]),
+            patch.object(official_job_resolver, "discover_ats_candidates",
+                         return_value=[OfficialJobCandidate(url=ats_url, label=title, source="greenhouse")]),
+        ):
+            summary = process_enrichment_batch([job], client)
+        assert summary.descriptions_updated == 1
+        with database.get_connection() as connection:
+            assert connection.execute("SELECT description FROM raw_jobs").fetchone() == (DESCRIPTION,)
+            assert connection.execute(
+                "SELECT official_job_url, official_url_status FROM job_enrichment_attempts"
+            ).fetchone() == (ats_url, OFFICIAL_FOUND_VERIFIED)
 
-        def fake_fetch(*args, **kwargs):
-            return JobDescriptionResult(
-                requested_url=job["apply_url"],
-                final_url=job["apply_url"],
-                status="no_description",
-                http_status=200,
-                extraction_method="html_selector",
-                description="",
-                word_count=0,
-                error_message="No sufficiently complete job description was found.",
-            )
+    with_temp_database(scenario)
 
-        def fake_resolve(job: dict, client: httpx.Client):
-            description_result = JobDescriptionResult(
-                requested_url=GREENHOUSE_MONZO_URL,
-                final_url=GREENHOUSE_MONZO_URL,
-                status="enriched",
-                http_status=200,
-                extraction_method="json_ld",
-                description=DESCRIPTION,
-                word_count=len(DESCRIPTION.split()),
-                error_message=None,
-                resolved_title="Senior Data Engineer - Analytics",
-                resolved_company="Machinify",
-                resolved_location="Remote",
-            )
-            identity_validation = JobIdentityValidation(
-                accepted=True,
-                confidence=1.0,
-                title_similarity=1.0,
-                company_similarity=1.0,
-                occupation_match=True,
-                reason="accepted",
-            )
 
-            return OfficialJobResolutionResult(
-                status=OFFICIAL_FOUND_VERIFIED,
-                official_job_url=GREENHOUSE_MONZO_URL,
-                official_url_source="greenhouse",
-                official_url_resolved_at=datetime.now(timezone.utc),
-                official_url_confidence=1.0,
-                official_url_validation_reason="identity accepted",
-                resolved_title="Senior Data Engineer - Analytics",
-                resolved_company="Machinify",
-                resolved_location="Remote",
-                description_result=description_result,
-                identity_validation=identity_validation,
-            )
+def test_linkedin_unowned_html_retains_existing_description_when_fallback_fails() -> None:
+    def scenario() -> None:
+        job = dict(record_key="linkedin-existing", source="linkedin", title="Staff Data Engineer",
+                   company_name="Example Co", location="Remote",
+                   apply_url="https://www.linkedin.com/jobs/view/4469362702/",
+                   current_word_count=len(DESCRIPTION.split()), needs_description_enrichment=True)
+        insert_raw_job(
+            job["record_key"], source=job["source"], title=job["title"], company_name=job["company_name"],
+            apply_url=job["apply_url"], description=DESCRIPTION,
+        )
+        routes = {job["apply_url"]: linkedin_related_jobs_response(job["title"], job["company_name"])}
+        with (
+            mock_client(routes) as client,
+            patch.object(employer_careers, "discover_employer_candidates", return_value=[]),
+            patch.object(official_job_resolver, "discover_ats_candidates", return_value=[]),
+            patch.object(official_job_resolver, "search_candidates", return_value=[]) as search,
+        ):
+            summary = process_enrichment_batch([job], client)
+        search.assert_called_once()
+        assert summary.descriptions_updated == 0
+        with database.get_connection() as connection:
+            assert connection.execute(
+                "SELECT description, description_updated_at FROM raw_jobs"
+            ).fetchone() == (DESCRIPTION, None)
+            assert connection.execute(
+                "SELECT status, official_url_status FROM job_enrichment_attempts"
+            ).fetchone() == ("no_description", OFFICIAL_NOT_FOUND)
 
-        enrich_jobs.fetch_job_description = fake_fetch
-        enrich_jobs.resolve_official_job = fake_resolve
+    with_temp_database(scenario)
 
-        try:
-            with httpx.Client() as client:
-                result = process_enrichment_job(job, client)
-        finally:
-            enrich_jobs.fetch_job_description = original_fetch
-            enrich_jobs.resolve_official_job = original_resolve
 
-        assert result.updated is True
-        assert result.official_resolution is not None
-        assert result.official_resolution.status == OFFICIAL_FOUND_VERIFIED
+def test_linkedin_unowned_html_uses_verified_employer_fallback() -> None:
+    from src.test_official_job_resolver import BASK_CAREERS, BASK_POST, bask_site
+
+    def scenario() -> None:
+        title, company = "Data Engineer", "Bask Health"
+        source_url = "https://www.linkedin.com/jobs/view/4469362702/"
+        insert_raw_job(
+            "linkedin-employer", source="linkedin", title=title, company_name=company, apply_url=source_url,
+        )
+        job = selected_jobs()[0]
+        pages = bask_site()
+        routes = {url: httpx.Response(200, headers={"content-type": "text/html"}, text=page)
+                  for url, page in pages.items()}
+        routes[source_url] = linkedin_related_jobs_response(title, company)
+
+        def search(searched_job, client):
+            searched_job["public_search_trace"] = {"organic_results": [{"url": BASK_CAREERS}]}
+            return []
+
+        with (
+            mock_client(routes) as client,
+            patch.dict(employer_careers.CAREERS_CACHE, clear=True),
+            patch.object(official_job_resolver, "discover_ats_candidates", return_value=[]),
+            patch.object(official_job_resolver, "search_candidates", side_effect=search),
+        ):
+            summary = process_enrichment_batch([job], client)
+        assert summary.descriptions_updated == 1
+        with database.get_connection() as connection:
+            assert connection.execute(
+                "SELECT official_job_url, official_url_status, official_url_source FROM job_enrichment_attempts"
+            ).fetchone() == (BASK_POST, OFFICIAL_FOUND_VERIFIED, "employer")
+            saved_description, = connection.execute("SELECT description FROM raw_jobs").fetchone()
+            assert "stakeholder-ready data products" in saved_description
+            assert "Unrelated Product Manager" not in saved_description
 
     with_temp_database(scenario)
 
@@ -2257,6 +2289,8 @@ def main() -> None:
     test_indeed_incomplete_description_is_selected_for_official_resolution()
     test_unknown_source_missing_description_can_use_official_resolution()
     test_linkedin_incomplete_direct_fetch_uses_official_fallback()
+    test_linkedin_unowned_html_retains_existing_description_when_fallback_fails()
+    test_linkedin_unowned_html_uses_verified_employer_fallback()
     test_direct_greenhouse_valid_description_skips_official_search()
     test_failed_official_resolution_cooldown_applies_to_linkedin()
     test_same_duplicate_from_multiple_sources_is_selected_once()
