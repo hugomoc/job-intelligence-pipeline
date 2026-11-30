@@ -1,11 +1,51 @@
 """Independent posting metadata extraction regression tests (offline)."""
 import json
 import unittest
-from src.enrichment.job_description import extract_job_description_from_html
+
+import httpx
+
+from src.enrichment.job_description import (
+    extract_job_description_from_html,
+    fetch_job_description,
+    linkedin_posting_id,
+)
 from src.enrichment.job_identity import validate_job_identity
 
 G='https://job-boards.greenhouse.io/myfitnesspal/jobs/8191556'
 W='https://dynata.wd108.myworkdayjobs.com/en-US/careers/job/Senior-Data-Engineer_REQ13768-2'
+LINKEDIN_URL = "https://www.linkedin.com/jobs/view/4478490210/"
+LINKEDIN_REQUIREMENTS = (
+    "Build and maintain analytics models that help product and operations teams "
+    "understand adoption, conversion, and service quality. Partner with stakeholders "
+    "to define reliable metrics, document assumptions, and improve automated data checks."
+)
+LINKEDIN_QUALIFICATIONS = (
+    "Experience with SQL, dbt, and Python is required. Candidates must explain "
+    "how they validate data freshness, investigate discrepancies, and communicate "
+    "tradeoffs. Familiarity with cloud warehouses and version control is preferred."
+)
+LINKEDIN_TARGET_HTML = (
+    f"<h2>Requirements</h2><p>{LINKEDIN_REQUIREMENTS}</p>"
+    f"<h2>Qualifications</h2><p>{LINKEDIN_QUALIFICATIONS}</p>"
+)
+LINKEDIN_TARGET_TEXT = "\n".join((
+    "Requirements", LINKEDIN_REQUIREMENTS, "Qualifications", LINKEDIN_QUALIFICATIONS,
+))
+LINKEDIN_RELATED_HTML = (
+    "<section class='related-jobs'><article class='base-search-card'>"
+    "<h2>Unrelated Senior Sales Manager</h2><div class='show-more-less-html__markup'>"
+    "<p>Requirements: Lead enterprise sales and expand regional accounts.</p>"
+    f"<p>{LINKEDIN_REQUIREMENTS}</p><p>{LINKEDIN_QUALIFICATIONS}</p>"
+    "</div></article></section>"
+)
+
+
+def linkedin_job_posting(**fields):
+    posting = {
+        "@type": "JobPosting", "title": "Senior Analytics Engineer",
+        "hiringOrganization": {"name": "Wake Forest University"}, **fields,
+    }
+    return f"<script type='application/ld+json'>{json.dumps(posting)}</script>"
 
 def result(url, page):
     return extract_job_description_from_html(url,url,200,page)
@@ -85,6 +125,106 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(parsed.resolved_company, "Wake Forest University")
         self.assertEqual(parsed.status, "enriched")
 
+    def test_linkedin_structured_description_takes_precedence(self):
+        page = linkedin_job_posting(description=LINKEDIN_TARGET_HTML) + (
+            "<main><div class='description__text'>"
+            f"<p>Alternate HTML description.</p>{LINKEDIN_RELATED_HTML}"
+            "</div></main>"
+        )
+        parsed = result(LINKEDIN_URL, page)
+        self.assertEqual(parsed.status, "enriched")
+        self.assertEqual(parsed.extraction_method, "json_ld")
+        self.assertEqual(parsed.description, LINKEDIN_TARGET_TEXT)
+
+    def test_linkedin_html_fallback_keeps_only_the_posting_description(self):
+        page = (
+            "<main><nav>Feed, connections, and messaging</nav>"
+            "<span class='posted-time-ago__text'>3 hours ago</span>"
+            "<span class='num-applicants__caption'>137 applicants</span>"
+            "<div class='description__text'>"
+            f"<div class='show-more-less-html__markup'>{LINKEDIN_TARGET_HTML}</div>"
+            f"{LINKEDIN_RELATED_HTML}</div></main>"
+        )
+        metadata_variants = {
+            "structured metadata without description": linkedin_job_posting(),
+            "visible top card": (
+                "<h1 class='top-card-layout__title'>Senior Analytics Engineer</h1>"
+                "<a class='topcard__org-name-link'>Wake Forest University</a>"
+            ),
+        }
+        for metadata_kind, metadata_html in metadata_variants.items():
+            with self.subTest(metadata=metadata_kind):
+                parsed = result(LINKEDIN_URL, metadata_html + page)
+                self.assertEqual(parsed.status, "enriched")
+                self.assertEqual(parsed.extraction_method, "html_selector")
+                self.assertEqual(parsed.description, LINKEDIN_TARGET_TEXT)
+
+    def test_linkedin_tracked_posting_paths_extract_owned_description_and_identity(self):
+        comm_url = LINKEDIN_URL.replace("/jobs/", "/comm/jobs/")
+        page = (
+            f"<link rel='canonical' href='{LINKEDIN_URL}'>"
+            "<h1 class='top-card-layout__title'>Senior Analytics Engineer</h1>"
+            "<a class='topcard__org-name-link'>Wake Forest University</a>"
+            f"<div class='show-more-less-html__markup'>{LINKEDIN_TARGET_HTML}</div>"
+        )
+        for url in (LINKEDIN_URL, LINKEDIN_URL + "?trackingId=offline", comm_url + "?trackingId=offline"):
+            with self.subTest(url=url):
+                parsed = result(url, page)
+                self.assertEqual(linkedin_posting_id(url), "4478490210")
+                self.assertEqual(parsed.status, "enriched")
+                self.assertEqual(parsed.description, LINKEDIN_TARGET_TEXT)
+                self.assertEqual(parsed.resolved_company, "Wake Forest University")
+
+    def test_linkedin_comm_redirects_require_the_same_posting_id(self):
+        comm_url = LINKEDIN_URL.replace("/jobs/", "/comm/jobs/") + "?trackingId=offline"
+        page = f"<div class='show-more-less-html__markup'>{LINKEDIN_TARGET_HTML}</div>"
+        for original, final in ((LINKEDIN_URL, comm_url), (comm_url, LINKEDIN_URL)):
+            for same_id in (True, False):
+                destination = final if same_id else final.replace("4478490210", "4478490211")
+
+                def respond(request):
+                    if str(request.url) == original:
+                        return httpx.Response(302, headers={"Location": destination})
+                    self.assertEqual(str(request.url), destination)
+                    return httpx.Response(200, headers={"Content-Type": "text/html"}, text=page)
+
+                with self.subTest(original=original, same_id=same_id), httpx.Client(
+                    transport=httpx.MockTransport(respond), follow_redirects=True,
+                ) as client:
+                    parsed = fetch_job_description(original, client)
+                    self.assertEqual(parsed.status, "enriched" if same_id else "no_description")
+                    self.assertEqual(parsed.description, LINKEDIN_TARGET_TEXT if same_id else "")
+
+    def test_linkedin_posting_id_rejects_unrelated_urls(self):
+        for url in (
+            "https://www.linkedin.com/comm/jobs/search/?trackingId=offline",
+            "https://www.linkedin.com/comm/jobs/view/not-a-posting/",
+            "https://www.linkedin.com/other/jobs/view/4478490210/",
+            "https://linkedin.com.example.org/comm/jobs/view/4478490210/",
+        ):
+            with self.subTest(url=url):
+                self.assertIsNone(linkedin_posting_id(url))
+
+    def test_linkedin_job_details_wrapper_excludes_nested_platform_content(self):
+        page = linkedin_job_posting() + (
+            "<main><div id='job-details'>"
+            "<div class='posted-time-ago__text'>Reposted 2 days ago</div>"
+            "<div class='num-applicants__caption'>137 applicants</div>"
+            f"{LINKEDIN_TARGET_HTML}{LINKEDIN_RELATED_HTML}</div></main>"
+        )
+        parsed = result(LINKEDIN_URL, page)
+        self.assertEqual(parsed.status, "enriched")
+        self.assertEqual(parsed.description, LINKEDIN_TARGET_TEXT)
+
+    def test_linkedin_metadata_and_related_cards_cannot_supply_a_description(self):
+        page = linkedin_job_posting() + (
+            f"<main><aside>More jobs</aside>{LINKEDIN_RELATED_HTML}</main>"
+        )
+        parsed = result(LINKEDIN_URL, page)
+        self.assertEqual(parsed.status, "no_description")
+        self.assertEqual(parsed.description, "")
+        self.assertEqual(parsed.resolved_title, "Senior Analytics Engineer")
+
     def test_linkedin_missing_posting_description_rejects_generic_main(self):
         url = "https://www.linkedin.com/jobs/view/4478490210/"
         page = (
@@ -123,6 +263,7 @@ class MetadataTests(unittest.TestCase):
             + "</div></main>"
         )
         parsed = result(url, html)
+        self.assertEqual(parsed.status, "no_description")
         self.assertIsNone(parsed.resolved_title)
         self.assertIsNone(parsed.resolved_company)
 

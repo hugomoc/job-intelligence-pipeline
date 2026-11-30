@@ -60,12 +60,21 @@ BLOCK_PAGE_PHRASES = (
 )
 
 
+LINKEDIN_POSTING_PATH = re.compile(r"/(?:comm/)?jobs/view/(?:[A-Za-z0-9_-]+-)?(\d+)/?")
+
 LINKEDIN_POSTING_DESCRIPTION_SELECTORS = (
     ".show-more-less-html__markup",
     ".description__text",
     ".jobs-description__content",
     "#job-details",
     "[data-test-id='job-details-description']",
+)
+
+LINKEDIN_NON_DESCRIPTION_SELECTOR = (
+    ".related-jobs, .similar-jobs, .jobs-similar-jobs, "
+    ".base-search-card, .job-search-card, .job-card-container, "
+    ".posted-time-ago__text, .num-applicants__caption, "
+    ".jobs-unified-top-card__posted-date, .jobs-unified-top-card__applicant-count"
 )
 
 DESCRIPTION_SELECTORS = (
@@ -459,7 +468,7 @@ def linkedin_posting_id(url: str | None) -> str | None:
     host = (parsed.hostname or "").casefold()
     if host != "linkedin.com" and not host.endswith(".linkedin.com"):
         return None
-    match = re.fullmatch(r"/jobs/view/(?:[A-Za-z0-9_-]+-)?(\d+)/?", parsed.path)
+    match = LINKEDIN_POSTING_PATH.fullmatch(parsed.path)
     return match.group(1) if match else None
 
 
@@ -672,6 +681,25 @@ def extract_selector_description(
     )
 
 
+def extract_linkedin_selector_description(
+    soup: BeautifulSoup, url: str, canonical_url: str | None,
+) -> str:
+    """Read the most specific posting description without surrounding page content."""
+    posting_id = linkedin_posting_id(url)
+    if posting_id is None or (canonical_url and linkedin_posting_id(canonical_url) != posting_id):
+        return ""
+
+    for element in soup.select(LINKEDIN_NON_DESCRIPTION_SELECTOR):
+        if element.parent is not None:
+            element.decompose()
+
+    for selector in LINKEDIN_POSTING_DESCRIPTION_SELECTORS:
+        if soup.select_one(selector) is not None:
+            # An outer wrapper cannot make an incomplete inner description complete.
+            return extract_selector_description(soup, (selector,))
+    return ""
+
+
 # Interstitials that ordinary browser rendering can satisfy (no human check).
 JAVASCRIPT_REQUIRED_PHRASES = frozenset({"enable javascript and cookies"})
 
@@ -726,16 +754,17 @@ def extract_job_description_from_html(
         html_text,
         "html.parser",
     )
-    metadata = extract_ats_metadata(soup, final_url or requested_url)
+    page_url = final_url or requested_url
+    metadata = extract_ats_metadata(soup, page_url)
     from src.enrichment.ats.breezy import posting_data
-    breezy = posting_data(soup, final_url or requested_url)
+    breezy = posting_data(soup, page_url)
     if breezy:
         # Select only public posting fields; never retain form/session tokens.
         metadata = {**metadata, **{k: breezy[k] for k in ('title', 'company', 'location', 'job_id')}}
         metadata.update({k + '_source': 'breezy_embedded_position'
                          for k in ('title', 'company', 'location', 'job_id')})
     canonical = soup.find('link', rel='canonical', href=True)
-    canonical_url = urljoin(final_url or requested_url, canonical['href']) if canonical else None
+    canonical_url = urljoin(page_url, canonical['href']) if canonical else None
 
     if appears_to_be_block_page(soup):
         return JobDescriptionResult(
@@ -776,18 +805,11 @@ def extract_job_description_from_html(
         count_words(description)
         < MINIMUM_USEFUL_DESCRIPTION_WORDS
     ):
-        # When LinkedIn lacks JobPosting JSON-LD and identity comes from
-        # a visible top card, its article/main may include unrelated jobs.
-        # Only accept an explicitly posting-owned description container.
-        selectors = (
-            LINKEDIN_POSTING_DESCRIPTION_SELECTORS
-            if metadata.get("title_source") == "linkedin_posting_top_card"
-            or metadata.get("company_source") == "linkedin_posting_top_card"
-            else DESCRIPTION_SELECTORS
-        )
-        selector_description = (
-            extract_selector_description(soup, selectors)
-        )
+        host = urlparse(page_url).hostname or ""
+        if host == "linkedin.com" or host.endswith(".linkedin.com"):
+            selector_description = extract_linkedin_selector_description(soup, page_url, canonical_url)
+        else:
+            selector_description = extract_selector_description(soup)
 
         if (
             count_words(selector_description)
@@ -903,8 +925,8 @@ def is_unsafe_linkedin_posting_redirect(
 
     # A redirect to a different LinkedIn job ID cannot establish that the
     # fetched description still represents the original exact posting.
-    original_id = re.fullmatch(r"/jobs/view/(\d+)/?", requested.path)
-    resolved_id = re.fullmatch(r"/jobs/view/(\d+)/?", final.path)
+    original_id = LINKEDIN_POSTING_PATH.fullmatch(requested.path)
+    resolved_id = LINKEDIN_POSTING_PATH.fullmatch(final.path)
     if original_id and resolved_id and original_id.group(1) != resolved_id.group(1):
         return True
     return False
