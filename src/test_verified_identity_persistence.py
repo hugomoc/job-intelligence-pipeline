@@ -10,9 +10,11 @@ from unittest.mock import patch
 import duckdb
 
 from src import database, enrich_jobs as enrichment
+from src.description_quality import MINIMUM_FULL_DESCRIPTION_WORDS, assess_description_quality
 from src.enrichment.job_description import JobDescriptionResult
 from src.enrichment.job_identity import validate_job_identity
 from src.enrichment.official_job_resolver import OfficialJobResolutionResult
+from src.test_enrich_jobs_official_retry import DESCRIPTION, insert_raw_job
 from src.verified_posting_identity import verified_posting_key_from_url
 
 
@@ -353,6 +355,140 @@ class VerifiedIdentityPersistenceTests(unittest.TestCase):
         self.assertEqual(self.saved(), before_attempt)
         self.assertEqual(summary.descriptions_updated, 0)
         self.assertEqual(summary.persistence_error, 1)
+
+    def test_source_summary_counts_committed_recoveries_improvements_and_verifications(self):
+        recovery = dict(posting(), source="glassdoor", description=DESCRIPTION)
+        improvement = dict(posting(), record_key="improvement", source="lensa", description="Stale alert")
+        rejected = dict(posting(), record_key="rejected", source="glassdoor")
+        unchanged = dict(posting(), record_key="unchanged", source="lensa")
+        insert_raw_job("optro", source="glassdoor", description="Short alert")
+        insert_raw_job("improvement", source="lensa", description=DESCRIPTION)
+        insert_raw_job("rejected", source="glassdoor", description="Unchanged alert")
+        insert_raw_job("unchanged", source="lensa", description=DESCRIPTION)
+
+        improved_description = DESCRIPTION + " Required experience includes data governance and Python."
+        result = replace(fetched(), description=improved_description,
+                         word_count=len(improved_description.split()))
+        accepted = replace(self.batch_result(recovery), result=result, updated=True,
+                           pending_description=result)
+        without_official = replace(accepted, official_resolution=None)
+        invalid = replace(accepted, official_resolution=replace(
+            verified_resolution(), official_job_url=GREENHOUSE_URL,
+        ))
+        retrieved_only = replace(without_official, stored_status="not_improved",
+                                 identity_validation=accepted_validation(),
+                                 updated=False, pending_description=None)
+        with patch.object(enrichment, "process_enrichment_job",
+                          side_effect=[accepted, without_official, invalid, retrieved_only]):
+            summary = enrichment.process_enrichment_batch(
+                [recovery, improvement, rejected, unchanged], client=object(),
+            )
+
+        self.assertEqual(summary.source_outcomes, {
+            "glassdoor": dict(jobs_processed=2, descriptions_updated=1,
+                              newly_recovered_complete=1, newly_verified=1),
+            "lensa": dict(jobs_processed=2, descriptions_updated=1,
+                          newly_recovered_complete=0, newly_verified=0),
+        })
+        self.assertEqual((summary.jobs_processed, summary.descriptions_updated, summary.persistence_error),
+                         (4, 2, 1))
+        for field in ("jobs_processed", "descriptions_updated"):
+            self.assertEqual(sum(counts[field] for counts in summary.source_outcomes.values()),
+                             getattr(summary, field))
+        with database.get_connection() as connection:
+            self.assertEqual(dict(connection.execute(
+                "SELECT record_key, description FROM raw_jobs"
+            ).fetchall()), {
+                "optro": improved_description, "improvement": improved_description,
+                "rejected": "Unchanged alert", "unchanged": DESCRIPTION,
+            })
+            verified = connection.execute(
+                "SELECT record_key FROM job_enrichment_attempts WHERE official_url_status='FOUND_VERIFIED'"
+            ).fetchall()
+            self.assertEqual(verified, [("optro",)])
+            matched = connection.execute(
+                "SELECT identity_confidence, official_url_status FROM job_enrichment_attempts "
+                "WHERE record_key='unchanged'"
+            ).fetchone()
+            self.assertIsNotNone(matched[0])
+            self.assertIsNone(matched[1])
+        self.assertEqual(sum(counts["newly_recovered_complete"] for counts in summary.source_outcomes.values()), 1)
+        self.assertEqual(sum(counts["newly_verified"] for counts in summary.source_outcomes.values()), len(verified))
+        self.assertIn("Source recovery outcomes for glassdoor | processed 2 | descriptions updated 1 "
+                      "| newly complete 1 | newly verified 1", summary.log_lines)
+
+    def test_saved_short_and_listing_descriptions_do_not_count_as_newly_complete(self):
+        short = "Responsibilities include building and maintaining our analytics models."
+        listing = "Search results\nFilter by location\n" + DESCRIPTION
+        short_quality = assess_description_quality(short)
+        listing_quality = assess_description_quality(listing)
+        self.assertTrue(short_quality.strong_sections)
+        self.assertLess(short_quality.word_count, MINIMUM_FULL_DESCRIPTION_WORDS)
+        self.assertTrue(listing_quality.strong_sections)
+        self.assertGreaterEqual(listing_quality.word_count, MINIMUM_FULL_DESCRIPTION_WORDS)
+        self.assertFalse(short_quality.full_jd)
+        self.assertFalse(listing_quality.full_jd)
+        for key, description in (("short", short), ("listing", listing)):
+            with self.subTest(key=key):
+                job = dict(posting(), record_key=key)
+                insert_raw_job(key, source=job["source"], description="Short alert")
+                result = replace(fetched(), description=description, word_count=len(description.split()))
+                pending = replace(self.batch_result(job), result=result, official_resolution=None,
+                                  updated=True, pending_description=result)
+                with patch.object(enrichment, "process_enrichment_job", return_value=pending):
+                    summary = enrichment.process_enrichment_batch([job], client=object())
+                self.assertEqual(summary.descriptions_updated, 1)
+                self.assertEqual(summary.source_outcomes[job["source"]]["newly_recovered_complete"], 0)
+                with database.get_connection() as connection:
+                    self.assertEqual(connection.execute(
+                        "SELECT description FROM raw_jobs WHERE record_key = ?", [key],
+                    ).fetchone(), (description,))
+
+    def test_builtin_block_counts_official_verification_without_fetching_a_description(self):
+        job = dict(posting(), record_key="block", source="builtin", company_name="Block",
+                   apply_url="https://builtin.com/job/staff-analytics-engineer/123",
+                   description=DESCRIPTION, needs_description_enrichment=False,
+                   needs_official_resolution=True, requires_trusted_posting_key=True)
+        insert_raw_job(
+            job["record_key"], source=job["source"], title=job["title"], company_name=job["company_name"],
+            location=job["location"], description=job["description"], apply_url=job["apply_url"],
+        )
+        resolution = replace(verified_resolution("https://job-boards.greenhouse.io/block/jobs/5473605008"),
+                             official_url_source="greenhouse", resolved_company="Block",
+                             identity_validation=None)
+        with (
+            patch.object(enrichment, "resolve_official_job", return_value=resolution) as resolve,
+            patch.object(enrichment, "fetch_job_description") as fetch,
+        ):
+            summary = enrichment.process_enrichment_batch([job], client=object())
+        resolve.assert_called_once()
+        fetch.assert_not_called()
+        self.assertEqual(summary.source_outcomes["builtin"], dict(
+            jobs_processed=1, descriptions_updated=0, newly_recovered_complete=0, newly_verified=1,
+        ))
+        self.assertEqual(summary.persistence_error, 0)
+        with database.get_connection() as connection:
+            self.assertEqual(connection.execute(
+                "SELECT description, description_updated_at FROM raw_jobs WHERE record_key='block'"
+            ).fetchone(), (DESCRIPTION, None))
+            self.assertEqual(connection.execute(
+                "SELECT status, official_url_status FROM job_enrichment_attempts WHERE record_key='block'"
+            ).fetchone(), ("official_resolution_only", "FOUND_VERIFIED"))
+
+    def test_repeat_verification_counts_once_even_with_a_stale_unverified_job(self):
+        job = dict(posting(), official_url_status=None)
+        insert_raw_job(job["record_key"], source=job["source"])
+        pending = self.batch_result(job)
+        with patch.object(enrichment, "process_enrichment_job", return_value=pending):
+            summary = enrichment.process_enrichment_batch(
+                [job, dict(job, official_url_status="FOUND_VERIFIED"), job], client=object(),
+            )
+        self.assertEqual(summary.persistence_error, 0)
+        self.assertEqual(summary.jobs_processed, 3)
+        self.assertEqual(summary.source_outcomes[job["source"]], dict(
+            jobs_processed=3, descriptions_updated=0, newly_recovered_complete=0, newly_verified=1,
+        ))
+        self.assertEqual(len(self.saved()), 1)
 
     def test_db_constraint_rolls_back_attempt_and_pending_description(self):
         enrichment.save_enrichment_attempt(posting(), fetched(),

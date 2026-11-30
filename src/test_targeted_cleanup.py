@@ -43,7 +43,7 @@ def test_daily_first_attempt_precedes_old_retries():
     observed=[]
     summary=SimpleNamespace(jobs_processed=1,descriptions_updated=0,
         totals=dict(enriched=0,blocked=1,no_description=0,fetch_error=0,invalid_url=0,not_improved=0),
-        stopped_for_time_budget=False,elapsed_seconds=0,log_lines=())
+        stopped_for_time_budget=False,elapsed_seconds=0,log_lines=(),source_outcomes={})
     def process(**kw):observed.extend(kw['jobs']);return summary
     with patch.object(daily,'load_jobs_to_enrich',return_value=[old,fresh]), \
          patch.object(daily,'load_verified_reuse_candidates',return_value=[]), \

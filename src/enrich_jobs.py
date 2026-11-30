@@ -15,7 +15,7 @@ import argparse
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -23,6 +23,7 @@ from src.database import (
     get_connection,
     initialize_database,
 )
+from src.description_quality import assess_description_quality
 from src.enrichment.job_description import (
     JobDescriptionResult,
     count_words,
@@ -143,6 +144,14 @@ def verified_official_description(official_resolution, identity_validation) -> b
 
 
 @dataclass(frozen=True)
+class EnrichmentSaveOutcome:
+    status: str
+    description_updated: bool
+    newly_recovered_complete: bool
+    newly_verified: bool
+
+
+@dataclass(frozen=True)
 class EnrichmentBatchSummary:
     jobs_selected: int
     jobs_processed: int
@@ -152,6 +161,7 @@ class EnrichmentBatchSummary:
     elapsed_seconds: float
     log_lines: tuple[str, ...]
     persistence_error: int = 0
+    source_outcomes: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1700,6 +1710,7 @@ def process_enrichment_batch(
     totals = default_enrichment_totals()
     updated_count = 0
     processed_count = 0
+    source_outcomes: dict[str, dict[str, int]] = {}
     stopped_for_time_budget = False
     started_at = time.monotonic()
     log_lines: list[str] = []
@@ -1795,8 +1806,13 @@ def process_enrichment_batch(
                 log_identity_diagnostics(log, job, trace.get("final_url") or trace.get("url"),
                                          trace.get("official_url_source"), trace["reason"])
 
+        source = str(job.get("source") or "unknown")
+        outcomes = source_outcomes.setdefault(source, dict(
+            jobs_processed=0, descriptions_updated=0, newly_recovered_complete=0, newly_verified=0,
+        ))
+        outcomes["jobs_processed"] += 1
         try:
-            save_enrichment_attempt(
+            saved = save_enrichment_attempt(
                 job=job,
                 result=result,
                 status=stored_status,
@@ -1823,13 +1839,18 @@ def process_enrichment_batch(
                 f"[record_key={job.get('record_key')}]: {type(error).__name__}: {error}"
             )
         else:
-            if processed.updated:
-                updated_count += 1
+            updated = bool(saved and saved.description_updated)
+            if saved:
+                stored_status = saved.status
+                outcomes["descriptions_updated"] += updated
+                outcomes["newly_recovered_complete"] += saved.newly_recovered_complete
+                outcomes["newly_verified"] += saved.newly_verified
+            updated_count += updated
             totals[stored_status] = totals.get(stored_status, 0) + 1
             log(
                 f"Status: {stored_status}; "
                 f"words: {result.word_count}; "
-                f"updated: {'yes' if processed.updated else 'no'}"
+                f"updated: {'yes' if updated else 'no'}"
             )
         processed_count += 1
 
@@ -1843,6 +1864,12 @@ def process_enrichment_batch(
         ):
             time.sleep(delay_seconds)
 
+    for source, counts in sorted(source_outcomes.items()):
+        log(f"Source recovery outcomes for {source} "
+            f"| processed {counts['jobs_processed']} "
+            f"| descriptions updated {counts['descriptions_updated']} "
+            f"| newly complete {counts['newly_recovered_complete']} "
+            f"| newly verified {counts['newly_verified']}")
     return EnrichmentBatchSummary(
         jobs_selected=len(jobs),
         jobs_processed=processed_count,
@@ -1852,6 +1879,7 @@ def process_enrichment_batch(
         elapsed_seconds=time.monotonic() - started_at,
         log_lines=tuple(log_lines),
         persistence_error=totals["persistence_error"],
+        source_outcomes=source_outcomes,
     )
 
 
@@ -2084,7 +2112,7 @@ def save_enrichment_attempt(
     official_resolution: OfficialJobResolutionResult | None = None,
     description_update: JobDescriptionResult | None = None,
     description_update_trusted: bool = False,
-) -> None:
+) -> EnrichmentSaveOutcome:
     identity_validation = _validate_official_identity_for_save(
         job, result, identity_validation, official_resolution,
     )
@@ -2164,12 +2192,18 @@ def save_enrichment_attempt(
     from src.description_attachment import (
         ensure_attachment_table, supersede_attachment, unverified_write_guard_sql,
     )
+    description_updated = newly_recovered_complete = False
     with get_connection() as connection:
         if description_update is not None:
             ensure_attachment_table(connection)
         connection.execute("BEGIN TRANSACTION")
         try:
-            connection.execute(
+            previous_official = connection.execute(
+                "SELECT official_url_status FROM job_enrichment_attempts WHERE record_key = ?",
+                [job["record_key"]],
+            ).fetchone()
+            previous_official_status = previous_official[0] if previous_official else None
+            persisted_official_status = connection.execute(
                 """
                 INSERT OR REPLACE INTO job_enrichment_attempts (
                     record_key,
@@ -2221,6 +2255,7 @@ def save_enrichment_attempt(
                     ?,
                     CURRENT_TIMESTAMP
                 )
+                RETURNING official_url_status
                 """,
                 [
                     job["record_key"],
@@ -2313,34 +2348,42 @@ def save_enrichment_attempt(
                     reused_description,
                     previous_attempt_count + 1,
                 ],
-            )
+            ).fetchone()[0]
 
             if description_update is not None:
+                previous_description = connection.execute(
+                    "SELECT description FROM raw_jobs WHERE record_key = ?", [job["record_key"]],
+                ).fetchone()
                 # Final write recheck: an active user paste is replaced only by
                 # an identity-verified official description, even when this job
                 # dict was loaded before the paste was saved.
-                changed = connection.execute(
+                saved_description = connection.execute(
                     f"""
                     UPDATE raw_jobs SET
                         description = ?,
                         description_updated_at = CURRENT_TIMESTAMP
                     WHERE record_key = ?
                       AND {unverified_write_guard_sql()}
-                    RETURNING record_key
+                    RETURNING description
                     """,
                     [description_update.description, job["record_key"],
                      bool(description_update_trusted)],
-                ).fetchall()
-                if changed and description_update_trusted:
-                    supersede_attachment(connection, job["record_key"])
-                elif not changed:
-                    exists = connection.execute(
-                        "SELECT count(*) FROM raw_jobs WHERE record_key = ?",
-                        [job["record_key"]]).fetchone()[0]
-                    if not exists:
+                ).fetchone()
+                if saved_description is not None:
+                    description_updated = previous_description[0] != saved_description[0]
+                    newly_recovered_complete = (
+                        description_updated
+                        and not assess_description_quality(previous_description[0]).full_jd
+                        and assess_description_quality(saved_description[0]).full_jd
+                    )
+                    if description_update_trusted:
+                        supersede_attachment(connection, job["record_key"])
+                else:
+                    if previous_description is None:
                         raise ValueError("Cannot persist description for missing record")
                     # The paste was kept: record the true outcome, not a
                     # fabricated successful description update.
+                    final_status = "not_improved"
                     connection.execute(
                         """UPDATE job_enrichment_attempts SET status = 'not_improved',
                                error_message = ? WHERE record_key = ?""",
@@ -2349,6 +2392,16 @@ def save_enrichment_attempt(
         except Exception:
             connection.execute("ROLLBACK")
             raise
+
+    return EnrichmentSaveOutcome(
+        status=final_status,
+        description_updated=description_updated,
+        newly_recovered_complete=newly_recovered_complete,
+        newly_verified=(
+            persisted_official_status == OFFICIAL_FOUND_VERIFIED
+            and official_status_value({"official_url_status": previous_official_status}) != OFFICIAL_FOUND_VERIFIED
+        ),
+    )
 
 
 def description_update_is_improvement(

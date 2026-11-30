@@ -10,7 +10,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from src.targeted_enrichment import plan_daily_enrichment, plan_recent_hidden_recovery
 from src.drain_enrichment_backlog import RateLimitGuard
@@ -114,6 +114,7 @@ class EnrichmentSummary:
     search_request_limit: int = 0
     search_circuit: dict | None = None
     recovery_record_keys: tuple[str, ...] | None = None
+    source_outcomes: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -392,6 +393,7 @@ def run_description_enrichment(
             search_request_limit=budget.maximum,
             search_circuit=circuit_statistics,
             recovery_record_keys=queue_summary.get("recovery_record_keys"),
+            source_outcomes=batch_summary.source_outcomes,
         )
 
     except Exception as error:

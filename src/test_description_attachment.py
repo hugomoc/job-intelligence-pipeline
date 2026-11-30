@@ -380,8 +380,12 @@ class EnrichmentPrecedence(unittest.TestCase):
             self.assertFalse(enrich_jobs.update_job_description(stale, longer))
             self.assertEqual(description("target"), pasted)
             # Deferred batch write path, stale dict.
-            enrich_jobs.save_enrichment_attempt(job=stale, result=longer, status="enriched",
-                                                description_update=longer)
+            outcome = enrich_jobs.save_enrichment_attempt(
+                job=stale, result=longer, status="enriched", description_update=longer,
+            )
+            self.assertEqual(outcome.status, "not_improved")
+            self.assertFalse(outcome.description_updated)
+            self.assertFalse(outcome.newly_recovered_complete)
             self.assertEqual(description("target"), pasted)
             attempt = row("job_enrichment_attempts", "target")[0]
             self.assertEqual((attempt["status"], attempt["error_message"]),
