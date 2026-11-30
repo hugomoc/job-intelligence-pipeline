@@ -117,6 +117,28 @@ EXCLUDED_TITLE_PATTERNS: tuple[TitlePattern, ...] = (
     TitlePattern(r"\badobe\s+experience\s+platform\b", "adobe experience platform", "title focuses on Adobe Experience Platform", 20),
 )
 
+# Clear non-target families observed reaching full scoring through the
+# general POSSIBLE_MATCH fallback. Keep this gate scoped to scoring.
+_SCORING_EXCLUSIONS: tuple[TitlePattern, ...] = (
+    TitlePattern(
+        r"^(?:svp|senior vice president) (?:customer relationship management|revenue operations)$",
+        "nontechnical executive", "primary role is CRM or revenue operations leadership", 20,
+    ),
+    TitlePattern(
+        r"^global resource management leader professional services$",
+        "staffing operations", "primary role is professional-services resource management", 20,
+    ),
+    TitlePattern(
+        r"\bworkforce management analyst\b",
+        "workforce management", "primary role is workforce operations", 20,
+    ),
+    TitlePattern(
+        r"\b(?:sage 300|sharepoint|power platform|power applications|ansible|service\s*now)\b.*\bdeveloper\b"
+        r"|\bweb developer\b",
+        "non-target application development", "primary role is web, application, or IT tooling development", 20,
+    ),
+)
+
 STRONG_TITLE_PATTERNS: tuple[TitlePattern, ...] = (
     TitlePattern(r"\bdata\s+engineer\b", "data engineer", "Data Engineer is a primary target job family", 95),
     TitlePattern(r"\banalytics\s+engineer\b", "analytics engineer", "Analytics Engineer is a primary target job family", 95),
@@ -324,3 +346,15 @@ def excluded_job_title_reason(title: str | None) -> str | None:
 
 def is_excluded_job_title(title: str | None) -> bool:
     return classify_job_title(title).category == FILTERED_OUT
+
+
+def classify_scoring_title(title: str | None) -> TitleClassification:
+    """Apply the existing title policy and narrow fallback exclusions for scoring."""
+    classification = classify_job_title(title)
+    if classification.matched_pattern:
+        return classification
+    match = _match_first(classification.normalized_title, _SCORING_EXCLUSIONS)
+    if match:
+        return TitleClassification(FILTERED_OUT, match.score, match.reason,
+                                   match.matched_pattern, classification.normalized_title)
+    return classification

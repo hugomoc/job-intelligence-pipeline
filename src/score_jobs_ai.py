@@ -30,6 +30,7 @@ from src.database import (
     get_connection,
     initialize_database,
 )
+from src.job_title_filter import FILTERED_OUT, classify_scoring_title
 from src.residency_eligibility import INELIGIBLE, configured_residency, job_residency
 from src.resume.extractor import (
     ResumeExtractionError,
@@ -344,7 +345,8 @@ def load_candidate_jobs(
 
     candidate_residency = configured_residency()
     jobs = (dict(zip(columns, row)) for row in rows)
-    return [job for job in jobs if job_residency(job, candidate_residency).status != INELIGIBLE][:limit]
+    return [job for job in jobs if classify_scoring_title(job["title"]).category != FILTERED_OUT
+            and job_residency(job, candidate_residency).status != INELIGIBLE][:limit]
 
 
 def load_cached_job_score(

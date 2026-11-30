@@ -29,7 +29,7 @@ from src.description_quality import (
 )
 from src.job_admission import evaluate_job_admission, prepare_resume_admission_signals
 from src.job_title_filter import (
-    EXCLUDED_TITLE_SQL_REGEX,
+    EXCLUDED_TITLE_SQL_REGEX, FILTERED_OUT, classify_scoring_title,
     classify_job_title,
 )
 from src.residency_eligibility import INELIGIBLE, configured_residency, job_residency
@@ -3044,7 +3044,8 @@ def load_candidate_jobs(
     )
 
     candidate_residency = configured_residency()
-    jobs = [job for job in jobs if job_residency(job, candidate_residency).status != INELIGIBLE]
+    jobs = [job for job in jobs if classify_scoring_title(job["title"]).category != FILTERED_OUT
+            and job_residency(job, candidate_residency).status != INELIGIBLE]
     return apply_admission_gate(
         jobs=jobs,
         resume_hash=resume_hash,

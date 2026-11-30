@@ -3,6 +3,7 @@ from src.job_title_filter import (
     POSSIBLE_MATCH,
     STRONG_MATCH,
     classify_job_title,
+    classify_scoring_title,
     normalize_job_title,
 )
 
@@ -120,6 +121,67 @@ def test_false_substring_matches() -> None:
     ).matched_pattern == "business intelligence engineer"
 
 
+def test_scoring_title_policy_keeps_non_scoring_classification() -> None:
+    exclusions = (
+        "SVP, Customer Relationship Management",
+        "SVP, Revenue Operations",
+        "Global Resource Management Leader, Professional Services",
+        "Senior Workforce Management Analyst",
+        "Senior Sage 300 Developer",
+        "SharePoint / Power Platform Developer",
+        "Ansible Developer",
+        "Senior ServiceNow Developer",
+        "Web Developer | Active Secret clearance",
+    )
+    for title in exclusions:
+        assert classify_scoring_title(title).category == FILTERED_OUT, title
+        assert classify_job_title(title).category == POSSIBLE_MATCH, title
+    for title in (*STRONG_TITLES, *POSSIBLE_TITLES,
+                  "Lead Data Analytics Engineer", "Staff Data Engineer",
+                  "Senior Analyst/Developer", "Data Engineer, Power Platform"):
+        assert classify_scoring_title(title) == classify_job_title(title), title
+
+
+def test_scoring_queues_filter_titles_and_keep_rule_zero_and_residency() -> None:
+    from src import database, score_jobs_ai
+    from src.repositories import recommendation_repository as repository
+    from src.test_candidate_assessments import JD, NEW, migrate
+    from src.test_recommendation_repository import seed_job, with_temp_review_database
+
+    def seed(key, title, rule_score, description=JD):
+        seed_job(key, description, title, source="linkedin")
+        with database.get_connection() as connection:
+            connection.execute(
+                "UPDATE raw_jobs SET source_job_id=? WHERE record_key=?",
+                [str(int.from_bytes(key.encode("utf-8"))), key],
+            )
+            connection.execute("UPDATE job_matches SET match_score=? WHERE record_key=?", [rule_score, key])
+
+    def run():
+        migrate(keys=())
+        exclusions = (
+            "SVP, Customer Relationship Management",
+            "SVP, Revenue Operations",
+            "Global Resource Management Leader, Professional Services",
+            "Senior ServiceNow Developer",
+        )
+        retained = ("Lead Data Analytics Engineer", "Staff Data Engineer", "Business Intelligence Engineer",
+                    "Senior Analyst/Developer", "Data Engineer, Power Platform")
+        for index, title in enumerate(exclusions):
+            seed(f"excluded-{index}", title, 60)
+        for index, title in enumerate(retained):
+            seed(f"retained-{index}", title, 0)
+        seed("geo-blocked", "Senior Data Engineer", 90, "California residents cannot apply.\n" + JD)
+        expected = {f"retained-{i}" for i in range(len(retained))}
+        current = repository.load_candidate_jobs(NEW, "model", 100, 0, reuse_any_model=True)
+        assert {job["record_key"] for job in current} == expected
+        assert {job["record_key"] for job in score_jobs_ai.load_candidate_jobs(100, 0)} == expected
+        assert repository.load_candidate_jobs(NEW, "model", 1, 0, reuse_any_model=True)[0] == current[0]
+        assert score_jobs_ai.load_candidate_jobs(1, 0)[0]["record_key"] in expected
+
+    with_temp_review_database(run)
+
+
 def main() -> None:
     test_normalization()
     test_strong_titles()
@@ -127,6 +189,8 @@ def main() -> None:
     test_filtered_titles()
     test_primary_role_precedence()
     test_false_substring_matches()
+    test_scoring_title_policy_keeps_non_scoring_classification()
+    test_scoring_queues_filter_titles_and_keep_rule_zero_and_residency()
     print("Job title filter tests passed.")
 
 
