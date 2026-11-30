@@ -248,10 +248,13 @@ def test_daily_service_default_selects_history_and_bounds_actual_requests():
          patch.object(service, 'create_http_client') as factory:
         client = httpx.Client(transport=httpx.MockTransport(lambda r: (_ for _ in ()).throw(AssertionError('No network'))))
         factory.return_value = client
+        outcomes = {'lensa': dict(jobs_processed=2, descriptions_updated=0,
+                                 newly_recovered_complete=0, newly_verified=1)}
         process.return_value = enrich_jobs.EnrichmentBatchSummary(2, 2, 0,
-            enrich_jobs.default_enrichment_totals(), False, 0, ())
+            enrich_jobs.default_enrichment_totals(), False, 0, (), source_outcomes=outcomes)
         summary = service.run_description_enrichment(limit=2, resume_hash='resume', search_request_limit=3)
         assert summary.jobs_selected == summary.jobs_processed == 2
+        assert summary.source_outcomes == outcomes
         assert summary.queue_statistics['eligible_deferred_retries'] == 1
         assert process.call_args.kwargs['client'].search_request_budget.maximum == 3
         assert loader.call_args.kwargs['inventory_only'] is True

@@ -1056,6 +1056,14 @@ if enrich_descriptions_clicked or (run_daily_clicked and ingestion_succeeded):
                 f"{enrichment_result.needs_official_resolution}"
             )
             st.write(f"Descriptions updated: {enrichment_result.descriptions_updated}")
+            if enrichment_result.source_outcomes:
+                st.dataframe([
+                    {"Source": source, "Processed": counts["jobs_processed"],
+                     "Descriptions updated": counts["descriptions_updated"],
+                     "Newly complete": counts["newly_recovered_complete"],
+                     "Newly verified": counts["newly_verified"]}
+                    for source, counts in sorted(enrichment_result.source_outcomes.items())
+                ], hide_index=True)
             st.write(f"Pages blocked: {enrichment_result.blocked}")
             st.write(f"No description found: {enrichment_result.no_description}")
             st.write(f"Fetch errors: {enrichment_result.fetch_error}")
