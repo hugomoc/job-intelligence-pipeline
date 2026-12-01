@@ -139,6 +139,44 @@ _SCORING_EXCLUSIONS: tuple[TitlePattern, ...] = (
     ),
 )
 
+# Further fallback-only scoring exclusions. They never apply when the title
+# names a data, analytics or BI role (see _DATA_ROLE_GUARD).
+#
+# Non-target platform terms (system/platform names, never employers or vendors):
+#   ckan - open-source open-data portal platform
+#   mmis - Medicaid/Materials Management Information System
+# Vendor or product brands such as EUNA (Euna Budget) are deliberately not listed.
+_NON_TARGET_PLATFORM_TERMS: tuple[str, ...] = ("ckan", "mmis")
+# .NET is detected on the raw title: normalization turns ".NET" into the
+# ordinary word "net" ("Net Zero Developer"). Accepted spellings are ".NET"
+# with no space (.NET, ASP.NET, VB.NET, C#/.NET, Stack.Net), a free-standing
+# ". NET" whose dot is not attached to a word (so "Sr. Net Zero" is not
+# .NET), "dot net" and "dotnet". A letter may not follow "net", so
+# ".Network" and ".NetSuite" do not match.
+_DOTNET_RAW = re.compile(
+    r"\.net(?![a-z])|(?<![a-z0-9])\.\s+net(?![a-z])|\bdot[\s-]?net(?![a-z])",
+    re.IGNORECASE,
+)
+_DEVELOPER = r"(?:developer|programmer)"
+_DOTNET_DEVELOPER = TitlePattern(
+    rf"\b{_DEVELOPER}\b",
+    "dotnet developer", "primary role is .NET application development", 20,
+)
+_DATA_ROLE_GUARD = (
+    r"\b(?:data|analytics|business intelligence|etl|elt|warehouse|warehousing"
+    r"|pyspark|spark|snowflake|looker|reporting)\b"
+)
+_REFINED_SCORING_EXCLUSIONS: tuple[TitlePattern, ...] = (
+    TitlePattern(
+        rf"\b(?:{'|'.join(_NON_TARGET_PLATFORM_TERMS)})\b.*\b{_DEVELOPER}\b",
+        "non-target platform developer", "primary role is development on a non-target platform", 20,
+    ),
+    TitlePattern(
+        r"\bstrategic accounts?\b.*\bstrategist\b",
+        "account strategist", "primary role is strategic account sales or account management", 20,
+    ),
+)
+
 STRONG_TITLE_PATTERNS: tuple[TitlePattern, ...] = (
     TitlePattern(r"\bdata\s+engineer\b", "data engineer", "Data Engineer is a primary target job family", 95),
     TitlePattern(r"\banalytics\s+engineer\b", "analytics engineer", "Analytics Engineer is a primary target job family", 95),
@@ -353,8 +391,14 @@ def classify_scoring_title(title: str | None) -> TitleClassification:
     classification = classify_job_title(title)
     if classification.matched_pattern:
         return classification
-    match = _match_first(classification.normalized_title, _SCORING_EXCLUSIONS)
+    normalized_title = classification.normalized_title
+    match = _match_first(normalized_title, _SCORING_EXCLUSIONS)
+    if not match and not re.search(_DATA_ROLE_GUARD, normalized_title):
+        if _DOTNET_RAW.search(title or ""):
+            match = _match_first(normalized_title, (_DOTNET_DEVELOPER,))
+        if not match:
+            match = _match_first(normalized_title, _REFINED_SCORING_EXCLUSIONS)
     if match:
         return TitleClassification(FILTERED_OUT, match.score, match.reason,
-                                   match.matched_pattern, classification.normalized_title)
+                                   match.matched_pattern, normalized_title)
     return classification
