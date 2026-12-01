@@ -18,6 +18,7 @@ from src.ai.resume_matcher import (
     ResumeMatcherError,
     score_resume_against_job,
 )
+from src.ai.scoring_input_fingerprint import RECEIPT_KEY
 from src.ai.resume_profiler import (
     ResumeProfile,
     ResumeProfilerError,
@@ -472,6 +473,9 @@ def save_job_score(
                 'description_word_count','description_complete','model_name','prompt_version']
             score = dict(zip(names, values))
             score['scored_at'] = datetime.now(timezone.utc).isoformat()
+            receipt = getattr(match, 'input_receipt', None)
+            if receipt:
+                score[RECEIPT_KEY] = dict(receipt)
             connection.execute('BEGIN TRANSACTION')
             try:
                 result = persist_score(connection, resume_hash, score)

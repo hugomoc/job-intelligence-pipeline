@@ -24,6 +24,7 @@ CI_TESTS = [
     "src/test_connection_scoped_filters.py",
     "src/test_candidate_assessments.py",
     "src/test_scoring_diagnostics.py",
+    "src/test_scoring_input_fingerprint.py",
     "src/test_eval_metrics.py",
     "src/test_evidence_checks.py",
     "src/test_v9_evidence.py",
