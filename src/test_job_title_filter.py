@@ -182,6 +182,166 @@ def test_scoring_queues_filter_titles_and_keep_rule_zero_and_residency() -> None
     with_temp_review_database(run)
 
 
+# Scoring-gate classifications captured on unmodified main b7cbacc before the
+# P4 change: (category, matched_pattern). These must never change.
+PRESERVED_SCORING_BASELINE = {
+    "BI Developer": ("STRONG_MATCH", "business intelligence developer"),
+    "BI Engineer": ("STRONG_MATCH", "business intelligence engineer"),
+    "SQL Developer": ("POSSIBLE_MATCH", None),
+    "SQL Programmer": ("POSSIBLE_MATCH", None),
+    "SQL Server Developer": ("POSSIBLE_MATCH", None),
+    "ETL Developer": ("POSSIBLE_MATCH", None),
+    "Looker Developer": ("STRONG_MATCH", "looker"),
+    "PySpark Developer": ("POSSIBLE_MATCH", None),
+    "Data Engineer": ("STRONG_MATCH", "data engineer"),
+    "Senior Data Engineer": ("STRONG_MATCH", "data engineer"),
+    "Data Platform Engineer": ("POSSIBLE_MATCH", "data platform"),
+    "Data Warehouse Engineer": ("STRONG_MATCH", "data warehouse engineer"),
+    "Data Warehouse Developer": ("POSSIBLE_MATCH", None),
+    "Snowflake Developer": ("STRONG_MATCH", "snowflake engineer"),
+    "Analytics Engineer": ("STRONG_MATCH", "analytics engineer"),
+    "Senior Analytics Engineer": ("STRONG_MATCH", "analytics engineer"),
+    "Database Developer": ("POSSIBLE_MATCH", None),
+    "Data Strategist": ("POSSIBLE_MATCH", None),
+    "Analytics Strategist": ("POSSIBLE_MATCH", None),
+}
+
+DOTNET_DEVELOPER_TITLES = (
+    ".NET/SQL Programmer",
+    "SQL/.NET Developer",
+    "C#/.NET Developer",
+    ".NET Developer",
+    ".net developer",
+    "Senior .NET Developer",
+    "Sr. .Net / SQL Programmer",
+    ".NET/SQL Database Programmer",
+    ".NET-SQL Developer",
+    "C# .NET Developer",
+    "Programmer - .NET",
+    "Developer, .NET",
+    "VB.NET Programmer",
+    "Dotnet Developer",
+    "Sr.Dot Net Developer",
+)
+
+PLATFORM_DEVELOPER_TITLES = (
+    "CKAN Developer",
+    "CKAN developer",
+    "Senior CKAN Developer",
+    "MMIS Developer",
+    "Sr. MMIS Developer",
+)
+
+SALES_ACCOUNT_STRATEGIST_TITLES = (
+    "Strategic Account Technology Strategist",
+    "Strategic Account Technology - Strategist",
+    "Strategic Accounts Strategist",
+)
+
+
+# Explicit .NET technology spellings, detected on the raw title.
+EXPLICIT_DOTNET_TITLES = (
+    ".NET Developer",
+    ".NET/SQL Programmer",
+    "SQL/.NET Developer",
+    "ASP.NET Developer",
+    "VB.NET Developer",
+    "C#/.NET Developer",
+    "Full Stack.Net Developer",
+    "CSLA.Net Developer",
+    "Dotnet Developer",
+    "Sr.Dot Net Developer",
+    "Facets Developer (Facets Extension, Azure, PL SQL, C#, . NET, SQ)",
+)
+
+# Ordinary "net" and lookalike words; scoring classification captured on
+# unmodified main b7cbacc: (category, matched_pattern). These must not change.
+NET_LOOKALIKE_SCORING_BASELINE = {
+    "Net Zero Developer": ("POSSIBLE_MATCH", None),
+    "Net-Zero Programmer": ("POSSIBLE_MATCH", None),
+    "Net Revenue Developer": ("POSSIBLE_MATCH", None),
+    "Sr. Net Zero Developer": ("POSSIBLE_MATCH", None),
+    "NetSuite Developer": ("POSSIBLE_MATCH", None),
+    "Network Developer": ("POSSIBLE_MATCH", None),
+    "Internet Developer": ("POSSIBLE_MATCH", None),
+    "Sr.Network Developer": ("POSSIBLE_MATCH", None),
+    "Sr.NetSuite Developer": ("POSSIBLE_MATCH", None),
+    ".Network Developer": ("POSSIBLE_MATCH", None),
+    ".NetSuite Developer": ("POSSIBLE_MATCH", None),
+    "SQL Programmer": ("POSSIBLE_MATCH", None),
+    "SQL Server Developer": ("POSSIBLE_MATCH", None),
+    ".NET ETL Developer": ("POSSIBLE_MATCH", None),
+    "Data Warehouse Developer – .NET": ("POSSIBLE_MATCH", None),
+}
+
+
+def test_ordinary_net_titles_are_not_treated_as_dotnet() -> None:
+    for title in ("Net Zero Developer", "Net-Zero Programmer", "Net Revenue Developer",
+                  "Sr. Net Zero Developer"):
+        result = classify_scoring_title(title)
+        assert (result.category, result.matched_pattern) == NET_LOOKALIKE_SCORING_BASELINE[title], title
+
+
+def test_net_lookalike_titles_keep_main_scoring_classification() -> None:
+    for title, (category, pattern) in NET_LOOKALIKE_SCORING_BASELINE.items():
+        result = classify_scoring_title(title)
+        assert (result.category, result.matched_pattern) == (category, pattern), title
+
+
+def test_explicit_dotnet_spellings_remain_excluded() -> None:
+    for title in EXPLICIT_DOTNET_TITLES:
+        result = classify_scoring_title(title)
+        assert (result.category, result.matched_pattern) == (FILTERED_OUT, "dotnet developer"), title
+        assert classify_job_title(title).category == POSSIBLE_MATCH, title
+
+
+def test_preserve_list_scoring_classification_unchanged_from_main() -> None:
+    for title, (category, pattern) in PRESERVED_SCORING_BASELINE.items():
+        result = classify_scoring_title(title)
+        assert (result.category, result.matched_pattern) == (category, pattern), title
+        assert result.category != FILTERED_OUT, title
+
+
+def test_scoring_gate_excludes_dotnet_programmer_and_developer_titles() -> None:
+    for title in DOTNET_DEVELOPER_TITLES:
+        assert classify_scoring_title(title).category == FILTERED_OUT, title
+        assert classify_job_title(title).category == POSSIBLE_MATCH, title
+
+
+def test_scoring_gate_excludes_non_target_platform_developers() -> None:
+    for title in PLATFORM_DEVELOPER_TITLES:
+        assert classify_scoring_title(title).category == FILTERED_OUT, title
+        assert classify_job_title(title).category == POSSIBLE_MATCH, title
+
+
+def test_scoring_gate_excludes_strategic_account_strategists_only() -> None:
+    for title in SALES_ACCOUNT_STRATEGIST_TITLES:
+        assert classify_scoring_title(title).category == FILTERED_OUT, title
+        assert classify_job_title(title).category == POSSIBLE_MATCH, title
+    for title in ("Data Strategist", "Analytics Strategist", "Senior Data Strategist",
+                  "Data and Analytics Strategist", "Technology Strategist",
+                  "Strategic Account Data Strategist"):
+        assert classify_scoring_title(title).category != FILTERED_OUT, title
+
+
+def test_new_scoring_exclusions_do_not_override_target_or_generic_titles() -> None:
+    # .NET alone, SQL alone, generic database/programmer titles, data-role
+    # titles that mention .NET or a platform keep their classification.
+    for title in ("SQL Programmer", "SQL Developer", "Database Developer", "Programmer Analyst",
+                  ".NET Data Engineer", "BI Developer (.NET)", "Data Engineer - CKAN",
+                  "Data Analyst developer Neo4j MongoDb CKAN SOLR DKAN Socrata",
+                  "Network Developer", "Data Warehouse Developer - .NET Migration",
+                  ".NET ETL Developer", "PySpark / .NET Developer", "MMIS Data Warehouse Developer"):
+        assert classify_scoring_title(title) == classify_job_title(title), title
+        assert classify_scoring_title(title).category != FILTERED_OUT, title
+
+
+def test_vendor_product_titles_are_left_unhandled() -> None:
+    # EUNA is a vendor/product brand (Euna Budget), not a platform term.
+    for title in ("EUNA Developer", "EUNA Budget Senior Developer"):
+        assert classify_scoring_title(title).category == POSSIBLE_MATCH, title
+
+
 def main() -> None:
     test_normalization()
     test_strong_titles()
@@ -191,6 +351,15 @@ def main() -> None:
     test_false_substring_matches()
     test_scoring_title_policy_keeps_non_scoring_classification()
     test_scoring_queues_filter_titles_and_keep_rule_zero_and_residency()
+    test_preserve_list_scoring_classification_unchanged_from_main()
+    test_scoring_gate_excludes_dotnet_programmer_and_developer_titles()
+    test_scoring_gate_excludes_non_target_platform_developers()
+    test_scoring_gate_excludes_strategic_account_strategists_only()
+    test_new_scoring_exclusions_do_not_override_target_or_generic_titles()
+    test_vendor_product_titles_are_left_unhandled()
+    test_ordinary_net_titles_are_not_treated_as_dotnet()
+    test_net_lookalike_titles_keep_main_scoring_classification()
+    test_explicit_dotnet_spellings_remain_excluded()
     print("Job title filter tests passed.")
 
 
