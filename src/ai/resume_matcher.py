@@ -61,7 +61,7 @@ import re
 import time
 
 from bs4 import BeautifulSoup
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from google.genai import types
@@ -77,6 +77,7 @@ from src.ai.resume_profiler import (
 
 
 from src.description_quality import MINIMUM_FULL_DESCRIPTION_WORDS, assess_description_quality
+from src.ai.scoring_input_fingerprint import build_receipt, effective_input_sha256
 
 
 
@@ -305,6 +306,11 @@ class ResumeJobMatch:
 
     analysis: JobMatchAnalysis
 
+    # Scoring-input receipt of the accepted provider request (see
+    # src/ai/scoring_input_fingerprint.py); None when not produced by a
+    # provider call.
+    input_receipt: dict[str, str] | None = None
+
 
 class ResumeMatcherError(Exception):
     """Raised when an AI provider cannot evaluate a job."""
@@ -356,20 +362,10 @@ def get_description_information(
     )
 
 
-def build_score_only_prompt(
-    resume_profile: ResumeProfile,
-    job: dict[str, Any],
-    description: str,
-    resume_text: str | None = None,
-) -> str:
-    """Build the v8 production prompt that returns only a fit score."""
-    evidence_text = (
-        redact_personal_information(resume_text).strip()
-        if resume_text
-        else resume_profile.model_dump_json(indent=2)
-    )
-
-    return f"""
+# v8 score-only prompt before job/resume substitution. Rendered with
+# str.format, so "{{" and "}}" are literal braces. Its SHA-256 is the
+# receipt's prompt_template_sha256.
+SCORE_ONLY_PROMPT_TEMPLATE = """
 Evaluate how strongly this candidate's ACTUAL RESUME matches this JOB
 DESCRIPTION.
 
@@ -481,10 +477,10 @@ JOB
 ============================================================
 
 Company:
-{job.get("company_name")}
+{company_name}
 
 Title:
-{job.get("title")}
+{title}
 
 Full job description:
 
@@ -496,6 +492,27 @@ ACTUAL RESUME
 
 {evidence_text}
 """
+
+
+def build_score_only_prompt(
+    resume_profile: ResumeProfile,
+    job: dict[str, Any],
+    description: str,
+    resume_text: str | None = None,
+) -> str:
+    """Build the v8 production prompt that returns only a fit score."""
+    evidence_text = (
+        redact_personal_information(resume_text).strip()
+        if resume_text
+        else resume_profile.model_dump_json(indent=2)
+    )
+
+    return SCORE_ONLY_PROMPT_TEMPLATE.format(
+        company_name=job.get("company_name"),
+        title=job.get("title"),
+        description=description,
+        evidence_text=evidence_text,
+    )
 
 
 def build_job_match_prompt(
@@ -2234,19 +2251,39 @@ def _request_gemini_score(
     client: Any,
     model_name: str,
     prompt: str,
+    request_record: list[str] | None = None,
 ) -> Any:
-    """Call Gemini for a score-only response with transient retries."""
+    """Call Gemini for a score-only response with transient retries.
+
+    When ``request_record`` is given, the effective-input fingerprint of each
+    request that returns a response is appended to it.
+    """
+    # Application-level request as plain data; the SDK receives these values.
+    # response_schema is sent as the FitScore class and fingerprinted as its
+    # JSON schema.
+    request = {
+        "model": model_name,
+        "contents": prompt,
+        "config": {
+            "response_mime_type": "application/json",
+            "response_schema": FitScore.model_json_schema(),
+            "temperature": 0.1,
+        },
+    }
     for attempt in range(3):
         try:
-            return client.models.generate_content(
-                model=model_name,
-                contents=prompt,
+            response = client.models.generate_content(
+                model=request["model"],
+                contents=request["contents"],
                 config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
+                    response_mime_type=request["config"]["response_mime_type"],
                     response_schema=FitScore,
-                    temperature=0.1,
+                    temperature=request["config"]["temperature"],
                 ),
             )
+            if request_record is not None:
+                request_record.append(effective_input_sha256("gemini", request))
+            return response
         except Exception as error:
             if (
                 attempt < 2
@@ -2273,6 +2310,7 @@ def _valid_gemini_score(
     client: Any,
     model_name: str,
     prompt: str,
+    request_record: list[str] | None = None,
 ) -> FitScore:
     """Retry once if Gemini returns malformed score-only output."""
     last_error: ResumeMatcherError | None = None
@@ -2282,6 +2320,7 @@ def _valid_gemini_score(
             client=client,
             model_name=model_name,
             prompt=prompt,
+            request_record=request_record,
         )
 
         try:
@@ -2300,37 +2339,47 @@ def _request_openai_score(
     client: Any,
     model_name: str,
     prompt: str,
+    request_record: list[str] | None = None,
 ) -> str | None:
-    """Call OpenAI for a score-only response with transient retries."""
+    """Call OpenAI for a score-only response with transient retries.
+
+    When ``request_record`` is given, the effective-input fingerprint of each
+    request that returns a response is appended to it.
+    """
+    # Application-level request as plain data; passed to the SDK unchanged.
+    request = {
+        "model": model_name,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Evaluate the complete resume against the complete "
+                    "job description. Return only the requested "
+                    "fit_score. Do all reasoning internally."
+                ),
+            },
+            {
+                "role": "user",
+                "content": prompt,
+            },
+        ],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "score_only",
+                "schema": get_openai_score_schema(),
+                "strict": True,
+            },
+        },
+        "temperature": 0.1,
+    }
     for attempt in range(3):
         try:
-            response = client.chat.completions.create(
-                model=model_name,
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "Evaluate the complete resume against the complete "
-                            "job description. Return only the requested "
-                            "fit_score. Do all reasoning internally."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": prompt,
-                    },
-                ],
-                response_format={
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": "score_only",
-                        "schema": get_openai_score_schema(),
-                        "strict": True,
-                    },
-                },
-                temperature=0.1,
-            )
-            return response.choices[0].message.content
+            response = client.chat.completions.create(**request)
+            content = response.choices[0].message.content
+            if request_record is not None:
+                request_record.append(effective_input_sha256("openai", request))
+            return content
 
         except Exception as error:
             if (
@@ -2358,6 +2407,7 @@ def _valid_openai_score(
     client: Any,
     model_name: str,
     prompt: str,
+    request_record: list[str] | None = None,
 ) -> FitScore:
     """Retry once if OpenAI returns malformed score-only output."""
     last_error: ResumeMatcherError | None = None
@@ -2367,6 +2417,7 @@ def _valid_openai_score(
             client=client,
             model_name=model_name,
             prompt=prompt,
+            request_record=request_record,
         )
 
         try:
@@ -2652,17 +2703,19 @@ def score_resume_against_job(
 
     client = get_gemini_client()
 
+    sent: list[str] = []
     score_result = _valid_gemini_score(
         client=client,
         model_name=selected_model,
         prompt=prompt,
+        request_record=sent,
     )
 
     analysis = fit_score_to_job_match_analysis(
         score_result
     )
 
-    return build_resume_job_match(
+    match = build_resume_job_match(
         resume_profile=resume_profile,
         job=job,
         model_name=selected_model,
@@ -2670,6 +2723,11 @@ def score_resume_against_job(
         description_word_count=description_word_count,
         description_complete=description_complete,
     )
+    # sent[-1] is the request whose response was parsed and accepted.
+    return replace(match, input_receipt=build_receipt(
+        provider="gemini", model=selected_model, effective_sha256=sent[-1],
+        description=description, template=SCORE_ONLY_PROMPT_TEMPLATE,
+    ))
 
 
 def score_resume_against_job_openai(
@@ -2725,17 +2783,19 @@ def score_resume_against_job_openai(
         api_key=api_key
     )
 
+    sent: list[str] = []
     score_result = _valid_openai_score(
         client=client,
         model_name=selected_model,
         prompt=prompt,
+        request_record=sent,
     )
 
     analysis = fit_score_to_job_match_analysis(
         score_result
     )
 
-    return build_resume_job_match(
+    match = build_resume_job_match(
         resume_profile=resume_profile,
         job=job,
         model_name=selected_model,
@@ -2743,4 +2803,9 @@ def score_resume_against_job_openai(
         description_word_count=description_word_count,
         description_complete=description_complete,
     )
+    # sent[-1] is the request whose response was parsed and accepted.
+    return replace(match, input_receipt=build_receipt(
+        provider="openai", model=selected_model, effective_sha256=sent[-1],
+        description=description, template=SCORE_ONLY_PROMPT_TEMPLATE,
+    ))
 
