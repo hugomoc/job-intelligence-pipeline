@@ -189,9 +189,40 @@ def _corporate_host(url):
     return (urlsplit(url).hostname or '').casefold().removeprefix('www.')
 
 
-def _brand_claims(html, url):
-    """Read corporate claims attached to this page, including a WebPage publisher."""
-    soup = BeautifulSoup(html, 'html.parser')
+_ALIAS_PROPERTIES = ('name', 'legalName', 'alternateName')
+_SCHEMA_PREFIXES = ('https://schema.org/', 'http://schema.org/', 'schema:')
+# Explicit organization relationships (approved policy 7D). Related
+# organizations do not conflict with each other; they never become aliases
+# or share recruitment authority.
+_RELATION_PROPERTIES = ('parentOrganization', 'subOrganization', 'brand')
+
+
+class _Groups:
+    """Union-find over explicitly related organization claims."""
+    def __init__(self):
+        self.parent = {}
+
+    def find(self, key):
+        self.parent.setdefault(key, key)
+        while self.parent[key] != key:
+            self.parent[key] = self.parent[self.parent[key]]
+            key = self.parent[key]
+        return key
+
+    def union(self, left, right):
+        self.parent[self.find(left)] = self.find(right)
+
+
+def _as_list(value):
+    return value if isinstance(value, list) else [value]
+
+
+def _jsonld_claims(soup, url, groups):
+    """JSON-LD organization claims attached to this page (unchanged P1c-1 selection).
+
+    Relationship edges: a node nested under, or referenced by @id from, another
+    node's parentOrganization / subOrganization / brand.
+    """
     nodes = []
     for script in soup.find_all('script', type='application/ld+json'):
         try:
@@ -200,6 +231,21 @@ def _brand_claims(html, url):
             continue
     posting_claims = {id(child) for node in nodes if node.get('@type') == 'JobPosting'
                       for child in walk_json(node)}
+    by_id = {}
+    for node in nodes:
+        if isinstance(node.get('@id'), str) and len(node) > 1:
+            by_id.setdefault(node['@id'], node)
+
+    def key(node):
+        ref = node.get('@id')
+        return ('jsonld', ref) if isinstance(ref, str) and ref in by_id else ('jsonld-obj', id(node))
+    for node in nodes:
+        for prop in _RELATION_PROPERTIES:
+            for target in _as_list(node.get(prop)):
+                if isinstance(target, dict):
+                    groups.union(key(node), key(target))
+                elif isinstance(target, str) and target in by_id:
+                    groups.union(key(node), ('jsonld', target))
     canonical = soup.find('link', rel='canonical', href=True)
     try:
         canonical_url = urljoin(url, canonical['href']) if canonical else ''
@@ -210,7 +256,7 @@ def _brand_claims(html, url):
         if id(node) in posting_claims:
             continue
         if node.get('@type') in _ORGANIZATION_TYPES:
-            yield node, node.get('url')
+            yield node, node.get('url'), 'A_jsonld', key(node)
         publisher = node.get('publisher')
         page_url = node.get('url')
         if (node.get('@type') == 'WebPage' and isinstance(publisher, dict)
@@ -218,29 +264,171 @@ def _brand_claims(html, url):
                 and not publisher.get('url') and canonical_host == _corporate_host(url)
                 and isinstance(page_url, str) and public_https_url(page_url)
                 and _corporate_host(page_url) == canonical_host):
-            yield publisher, node['url']
+            yield publisher, node['url'], 'A_jsonld', key(publisher)
+
+
+def _schema_type(value):
+    """'Organization' from an itemtype/typeof value in the schema.org vocabulary, else ''."""
+    for token in str(value or '').split():
+        for prefix in _SCHEMA_PREFIXES:
+            if token.startswith(prefix):
+                return token[len(prefix):].strip('/')
+    return ''
+
+
+def _property_value(element, base):
+    for attribute in ('content', 'href', 'src', 'resource'):
+        if element.get(attribute):
+            value = element[attribute]
+            return urljoin(base, value) if attribute in ('href', 'src', 'resource') else value
+    return element.get_text(' ', strip=True)
+
+
+def _structured_items(soup, url, item_attribute, property_attribute, encoding, groups):
+    """Top-level Microdata/RDFa Organization items and their OWN properties.
+
+    Nested items (a JobPosting's hiringOrganization, a partner, a sponsor) are
+    other entities' claims, not the page owner's, and are skipped. Two top-level
+    items are related when one's parentOrganization / subOrganization / brand
+    property references the other's itemid (Microdata) or resource/about (RDFa).
+    """
+    identifier_attributes = ('itemid',) if item_attribute == 'itemscope' else ('resource', 'about')
+    items = []
+    for element in soup.find_all(attrs={item_attribute: True}):
+        if item_attribute == 'itemscope':
+            kind = _schema_type(element.get('itemtype'))
+        else:
+            vocab = next((e.get('vocab') for e in [element, *element.parents]
+                          if getattr(e, 'get', None) and e.get('vocab')), '')
+            raw = str(element.get('typeof') or '')
+            kind = _schema_type(raw) or (raw.split()[0] if raw and _schema_type(vocab + 'X') else '')
+        if kind not in _ORGANIZATION_TYPES:
+            continue
+        if any(getattr(parent, 'get', None) and parent.get(item_attribute) is not None
+               for parent in element.parents):
+            continue   # not a top-level item
+        node, relations = {'@type': kind}, []
+        for prop in element.find_all(attrs={property_attribute: True}):
+            owner = next((p for p in prop.parents if p.get(item_attribute) is not None), None)
+            if owner is not element or (prop.get(item_attribute) is not None):
+                continue   # property of a nested item, or a nested item itself
+            name = prop[property_attribute].split()[0]
+            name = name.split(':', 1)[1] if name.startswith('schema:') else name
+            value = _property_value(prop, url)
+            if name == 'alternateName':
+                node.setdefault('alternateName', []).append(value)
+            elif name in ('name', 'legalName', 'url') and name not in node:
+                node[name] = value
+            elif name in _RELATION_PROPERTIES:
+                relations.append(value)
+        identifiers = {urljoin(url, element[a]) for a in identifier_attributes if element.get(a)}
+        items.append((element, node, relations, identifiers))
+    by_identifier = {ident: id(element) for element, _, _, identifiers in items for ident in identifiers}
+    for element, _, relations, _ in items:
+        for target in relations:
+            if target in by_identifier:
+                groups.union((encoding, id(element)), (encoding, by_identifier[target]))
+    for element, node, _, _ in items:
+        yield node, node.get('url'), encoding, (encoding, id(element))
+
+
+def _brand_claims(html, url, encodings=('A_jsonld', 'A_microdata', 'A_rdfa'), groups=None):
+    """Read corporate claims attached to this page in the approved encodings."""
+    soup = BeautifulSoup(html, 'html.parser')
+    groups = groups if groups is not None else _Groups()
+    if 'A_jsonld' in encodings:
+        yield from _jsonld_claims(soup, url, groups)
+    if 'A_microdata' in encodings:
+        yield from _structured_items(soup, url, 'itemscope', 'itemprop', 'A_microdata', groups)
+    if 'A_rdfa' in encodings:
+        yield from _structured_items(soup, url, 'typeof', 'property', 'A_rdfa', groups)
+
+
+def _claim_names(node):
+    names = []
+    for prop in _ALIAS_PROPERTIES:
+        values = node.get(prop)
+        for value in (values if isinstance(values, list) else [values]):
+            if isinstance(value, str) and value.strip():
+                names.append((prop, value.strip()))
+    return names
+
+
+def corporate_brand_evidence(html, company, url, encodings=('A_jsonld', 'A_microdata', 'A_rdfa')):
+    """(failure_reason, evidence) for structured corporate identity of ``url``'s host.
+
+    Accepted: an organization claim (JSON-LD, top-level Microdata or RDFa) whose
+    normalized name or legalName EQUALS the alert employer and whose declared
+    url host EQUALS the fetched host. Rejected: no claim, a name or host
+    mismatch, or an UNRELATED host-bound organization under another name.
+    Organizations explicitly linked to the matched one by parentOrganization /
+    subOrganization / brand (nesting or resolved references) are related, not
+    conflicting; they never become aliases. The evidence carries the basis and
+    the names the matched organization itself asserts.
+    """
+    expected = normalize_company_name(company)
+    host = _corporate_host(url)
+    organizations = named = False
+    match = None
+    groups = _Groups()
+    claims = list(_brand_claims(html, url, encodings, groups))
+    bound_others = []
+    for node, declared_url, encoding, claim_key in claims:
+        organizations = True
+        bound = (isinstance(declared_url, str) and public_https_url(declared_url)
+                 and _corporate_host(declared_url) == host)
+        identity = {normalize_company_name(str(node.get(p) or '')) for p in ('name', 'legalName')} - {''}
+        if not expected or expected not in identity:
+            if bound and node.get('@type') != 'WebSite':
+                bound_others.append(claim_key)
+            continue
+        named = True
+        if bound and match is None:
+            match = (node, encoding, claim_key)
+    if match is None:
+        if not organizations:
+            return 'organization_data_missing', None
+        return ('organization_host_mismatch' if named else 'organization_name_mismatch'), None
+    node, encoding, match_key = match
+    if any(groups.find(other) != groups.find(match_key) for other in bound_others):
+        return 'organization_conflict', None
+    aliases = [{'key': normalize_company_name(value), 'property': prop, 'display': value}
+               for prop, value in _claim_names(node)]
+    return None, {'corporate_basis': encoding, 'organization_name': node.get('name') or node.get('legalName'),
+                  'organization_aliases': aliases}
 
 
 def corporate_brand_failure_reason(html, company, url):
     """Explain which part of the structured corporate proof is missing."""
-    expected = normalize_company_name(company)
-    organizations = named = False
-    for node, declared_url in _brand_claims(html, url):
-        organizations = True
-        if not expected or normalize_company_name(str(node.get('legalName') or node.get('name') or '')) != expected:
-            continue
-        named = True
-        if (isinstance(declared_url, str) and public_https_url(declared_url)
-                and _corporate_host(declared_url) == _corporate_host(url)):
-            return None
-    if not organizations:
-        return 'organization_data_missing'
-    return 'organization_host_mismatch' if named else 'organization_name_mismatch'
+    return corporate_brand_evidence(html, company, url)[0]
 
 
 def corporate_brand_matches(html, company, url):
     """Require matching corporate branding bound to the independently fetched page."""
     return corporate_brand_failure_reason(html, company, url) is None
+
+
+# Same-host page linked from the root that may carry the organization's JSON-LD.
+_ORGANIZATION_PAGE_PATH = re.compile(
+    r'^/(?:[a-z]{2}(?:-[a-z]{2})?/)?(?:about(?:-us)?|company|who-we-are|our-company|legal|imprint|impressum)/?$',
+    re.I)
+
+
+def organization_page_link(html, root_url):
+    """The FIRST same-host About/Company/legal link in document order, or None.
+
+    Deterministic and bounded: one candidate per root, path-based selection,
+    exact same host as the fetched root, https only. No crawling.
+    """
+    soup = BeautifulSoup(html, 'html.parser')
+    host = (urlsplit(root_url).hostname or '').casefold()
+    for anchor in soup.find_all('a', href=True):
+        target = urljoin(root_url, anchor['href']).partition('#')[0]
+        parts = urlsplit(target)
+        if (public_https_url(target) and (parts.hostname or '').casefold() == host
+                and not parts.query and _ORGANIZATION_PAGE_PATH.match(parts.path or '')):
+            return target
+    return None
 
 
 def platform_evidence(soup, url):
@@ -322,9 +510,45 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
     if not key or not job.get('title'):
         return []
     confirmed_brands = []
+    from src import employer_ownership_registry as registry
+    from src.verified_posting_identity import INDEPENDENT_ROOT_SOURCES, recruitment_scope
+    now = registry.now_utc()
+    snapshot = job.get('employer_registry_snapshot') or {}
+    snapshot_entries = [e for e in snapshot.get('entries', []) if e.get('employer_key') == key]
+    # One single-use observation per discovery call: the ONLY admission source.
+    observation_id = registry.open_observation(key, company, snapshot)
+    job.setdefault('employer_registry_observations', []).append(observation_id)
+    admissions = []   # this call's fresh admissions (also recorded in the observation)
+    context = snapshot.get('context') or registry.authority_context_empty()
     cached = CAREERS_CACHE.get(key)
     proof = dict(cached[1]) if cached and time.monotonic() - cached[0] < CACHE_TTL_SECONDS else None
+    if proof is not None and (
+            registry.corporate_host(proof.get('corporate_url')) in context['quarantined_hosts']
+            or (key, registry.corporate_host(proof.get('corporate_url'))) in context['blocked_roots']
+            or any(e.get('validity_state') == registry.CONTRADICTED
+                   and e.get('relationship_kind') == registry.KIND_RECRUITMENT
+                   and registry.proof_covers_relationship(
+                       proof, e['corporate_host'], (e['scope_provider'], e['scope_id']))
+                   for e in snapshot_entries)
+            or any(registry.scope_identity(proof.get(field)) in context['quarantined_scopes']
+                   for field in ('careers_url', 'published_destination') if proof.get(field))):
+        # An in-process proof may not outlive contradicted registry evidence.
+        CAREERS_CACHE.pop(key, None)
+        trace.append(dict(url=proof.get('corporate_url'), reason='cached_proof_dropped_registry_contradiction'))
+        proof = None
+    # P1c-2: an authoritative registry entry (valid, current policy, unexpired)
+    # authorizes its EXACT recorded scope without refetching the corporate chain.
+    registry_proofs = {}
     if proof is None:
+        for entry in snapshot_entries:
+            if (entry.get('relationship_kind') == registry.KIND_RECRUITMENT
+                    and registry.snapshot_authority(entry, snapshot, now)):
+                registry_proofs[(entry['scope_provider'], entry['scope_id'])] = registry.registry_proof(entry)
+        if registry_proofs:
+            trace.append(dict(reason='registry_ownership_reused', scopes=sorted(registry_proofs)))
+    fresh_brand = None   # corporate admission evidence of the brand that produced a fresh proof
+    root_outcomes = {}
+    if proof is None and not registry_proofs:
         # Existing trusted employer evidence may seed careers discovery. It is
         # not borrowed from another unverified record or a search result.
         proof = remember_verified_careers(job)
@@ -347,6 +571,11 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
                 for root in corporate_roots(company)
             })
             roots = list(root_sources.items())[:4]
+            # Expired or superseded registry entries only GUIDE: their (already
+            # generated) independent root is probed first. No new root, no authority.
+            guided = [e.get('corporate_root') for e in snapshot_entries
+                      if not registry.snapshot_authority(e, snapshot, now)]
+            roots.sort(key=lambda item: 0 if item[0] in guided else 1)
             parents = parent_roots_from_careers_leads(
                 company, [*(candidate.url for candidate in search_postings), *leads])
             roots.extend((root, 'search_parent') for root in parents if root not in root_sources)
@@ -354,18 +583,57 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
                 # The scoped transport checks both initial roots and redirects.
                 response = pages.get(root)
                 if response is None:
+                    root_outcomes[root] = 'unavailable'
                     continue
                 final_root = str(response.url)
                 if excluded_corporate_lead(final_root) or looks_like_individual_posting_url(final_root):
+                    root_outcomes[root] = 'unqualified_final_root'
                     continue
-                failure = corporate_brand_failure_reason(response.text, company, final_root)
+                failure, organization = corporate_brand_evidence(response.text, company, final_root)
+                organization_page = None
+                if failure == 'organization_data_missing':
+                    # Approved alternative (C): JSON-LD on ONE same-host About/
+                    # Company/legal page linked from the root. One extra GET at
+                    # most (plus redirects), inside the same PublicPages budget.
+                    link = organization_page_link(response.text, final_root)
+                    page = pages.get(link) if link else None
+                    if page is not None and (page.url.host or '').casefold() == (
+                            urlsplit(final_root).hostname or '').casefold():
+                        linked_failure, organization = corporate_brand_evidence(
+                            page.text, company, final_root, encodings=('A_jsonld',))
+                        if linked_failure is None:
+                            failure, organization_page = None, str(page.url)
+                            organization = dict(organization, corporate_basis='A_linked_page_jsonld')
+                        else:
+                            trace.append(dict(url=str(page.url), reason='organization_page_unconfirmed',
+                                              detail=linked_failure))
+                            if linked_failure in _CONTRADICTING_ROOT_OUTCOMES:
+                                # A contradiction found on the linked page is not
+                                # downgraded to the root's 'data missing'.
+                                failure = linked_failure
+                    elif link:
+                        trace.append(dict(url=link, reason='organization_page_unavailable_or_cross_host'))
                 if failure:
+                    # Capture revalidation at the probe, before a later request
+                    # or batch save can reorder this observation.
+                    for outcome in _registry_revalidation_outcomes(
+                            key, snapshot_entries, {root: failure}, (), now, snapshot):
+                        registry.record_revalidation(observation_id, outcome)
                     trace.append(dict(url=final_root, reason='corporate_brand_unconfirmed', detail=failure))
                     continue
+                root_outcomes[root] = 'confirmed'
                 brand = dict(company=key, corporate_root=root, root_source=root_source,
                              corporate_url=final_root)
                 confirmed_brands.append(brand)
                 trace.append(dict(brand, url=final_root, reason='corporate_brand_confirmed'))
+                brand_admission = None
+                if root_source in INDEPENDENT_ROOT_SOURCES:
+                    # Fresh A evidence on an independent root: corporate identity
+                    # (and the organization's own asserted names) may be admitted.
+                    brand_admission = dict(brand, **organization, kind=registry.KIND_CORPORATE_ROOT,
+                                           company_name=company, organization_page_url=organization_page)
+                    admissions.append(brand_admission)
+                    registry.record_admission(observation_id, brand_admission)
                 soup = BeautifulSoup(response.text, 'html.parser')
                 for a in soup.find_all('a', href=True):
                     if not re.search(r'\b(careers?|jobs?|join (?:our|the) team)\b', a.get_text(' ', strip=True), re.I):
@@ -376,12 +644,14 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
                         continue
                     proof = dict(brand, careers_url=target,
                                  basis='fetched_corporate_brand_and_published_careers_link')
+                    fresh_brand = brand_admission
                     trace.append(dict(url=target, reason='published_careers_link_found'))
                     break
                 if proof:
                     break
                 trace.append(dict(url=str(response.url), reason='published_careers_link_missing'))
-    queue = [proof['careers_url']] if proof else []
+    queue = [proof['careers_url']] if proof else [
+        p['published_destination'] for p in registry_proofs.values() if p.get('published_destination')]
     published_links = set(queue)
     published_inventories = {}
     # recruitment scope -> fetched destination of a published careers link
@@ -402,35 +672,51 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
         # Careers redirects may lead to an ATS, but never an aggregator.
         if excluded_corporate_lead(final):
             continue
+        from src.verified_posting_identity import recruitment_scope
+        current = proof
+        if registry_proofs:
+            # Registry authority covers its exact recorded scope only.
+            current = registry_proofs.get(recruitment_scope(final))
+            if current is None:
+                trace.append(dict(url=final, reason='registry_scope_not_covering'))
+                continue
         soup = BeautifulSoup(response.text, 'html.parser')
         # A published external careers link is not permission to trust an
         # arbitrary redirected landing page. Require employer branding or a
         # link back to the corporate site in that fetched inventory.
-        corporate_host = urlsplit(proof['corporate_url']).hostname
+        corporate_host = urlsplit(current['corporate_url']).hostname
         branded = key in normalize_company_name(soup.title.get_text() if soup.title else '')
         backlink = any(urlsplit(urljoin(final, a['href'])).hostname == corporate_host
                        for a in soup.find_all('a', href=True))
         def site_path(value):
             path = urlsplit(value).path.strip('/').split('/')
             return path[1:] if path and re.fullmatch(r'[a-z]{2}-[a-z]{2}', path[0], re.I) else path
-        known_tenant = (ats_type_for_url(final) and urlsplit(final).hostname == urlsplit(proof['careers_url']).hostname
-                        and site_path(final)[:1] == site_path(proof['careers_url'])[:1])
-        if not branded and not backlink and not known_tenant:
+        known_tenant = (ats_type_for_url(final) and urlsplit(final).hostname == urlsplit(current['careers_url']).hostname
+                        and site_path(final)[:1] == site_path(current['careers_url'])[:1])
+        # A registry-covered destination's relationship IS the recorded B chain.
+        if not registry_proofs and not branded and not backlink and not known_tenant:
             trace.append(dict(url=final, reason='careers_employer_relationship_unconfirmed'))
             continue
         final_host = urlsplit(final).hostname
         if url in published_links and urlsplit(url).hostname == final_host:
             published_inventories[final_host] = (url, final)
-        from src.verified_posting_identity import recruitment_scope
         if url in published_links:
             published_destinations.setdefault(recruitment_scope(final), final)
-        on_corporate_site = (_corporate_host(final) == _corporate_host(proof['corporate_url'])
-                             or _corporate_host(final).endswith('.' + _corporate_host(proof['corporate_url'])))
-        cache_attested_careers(key, proof)
-        proof['platforms'] = sorted(set(proof.get('platforms', [])) | set(platform_evidence(soup, final)))
+            if fresh_brand is not None and current is proof:
+                # Fresh A -> B/C: the published link (or its redirect chain) from
+                # the confirmed independent root reached this exact destination.
+                recruitment_admission = dict(fresh_brand, kind=registry.KIND_RECRUITMENT,
+                                             basis='fetched_corporate_brand_and_published_careers_link',
+                                             careers_url=url, published_destination=final)
+                admissions.append(recruitment_admission)
+                registry.record_admission(observation_id, recruitment_admission)
+        on_corporate_site = (_corporate_host(final) == _corporate_host(current['corporate_url'])
+                             or _corporate_host(final).endswith('.' + _corporate_host(current['corporate_url'])))
+        cache_attested_careers(key, current)
+        current['platforms'] = sorted(set(current.get('platforms', [])) | set(platform_evidence(soup, final)))
         # Retain positive employer/platform evidence even when this title is
         # absent. It is not a cached negative assertion about job inventory.
-        cache_attested_careers(key, proof)
+        cache_attested_careers(key, current)
         found = anchors_from_html(response.text, final, 'employer', company)
         provider = ats_type_for_url(final)
         # Reuse existing tenant payload parsers rather than a second JD parser.
@@ -481,13 +767,13 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
             if hosted and not hosted_tenant_url_matches(final, hosted[0], hosted[1]):
                 continue
             published, _ = published_inventories.get(final_host, (None, None))
-            evidence = dict(proof, careers_url=published or proof['careers_url'],
+            evidence = dict(current, careers_url=published or current['careers_url'],
                             inventory_url=final, posting_url=candidate.url)
             # The end of a published careers link's redirect chain, when it is
             # this inventory's recruitment scope. A tenant reached only through
             # another board's links has none and is not attested.
             destination = published_destinations.get(recruitment_scope(final))
-            if destination and destination != evidence['careers_url']:
+            if destination and destination != evidence['careers_url'] and not registry_proofs:
                 evidence['published_destination'] = destination
             # P1c-1: an ATS-hosted posting is employer-sourced only when this chain
             # attests ownership of its exact tenant (independent root). Otherwise
@@ -517,10 +803,10 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
                     # a new external board for these search candidates.
                     published_links.add(target)
                     queue.append(target)
-    if candidates:
+    if candidates and proof is not None:
         cache_attested_careers(key, proof)
         job['employer_careers_provenance'] = proof
-    elif search_postings:
+    elif search_postings and not candidates:
         # Inventory remains preferred. When it did not supply a candidate, a
         # search hit can inherit independently confirmed host scope, never a URL
         # or identity from a competing posting.
@@ -537,4 +823,44 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
                     trace.append(dict(evidence, url=candidate.url, reason='search_posting_host_confirmed'))
                     candidates.append(replace(candidate, source='employer', employer_provenance=evidence))
                     break
+    for outcome in _registry_revalidation_outcomes(key, snapshot_entries, root_outcomes, admissions, now, snapshot):
+        registry.record_revalidation(observation_id, outcome)
     return list({c.url: c for c in candidates}.values())
+
+
+_CONTRADICTING_ROOT_OUTCOMES = frozenset({
+    'organization_name_mismatch', 'organization_host_mismatch', 'organization_conflict'})
+
+
+def _registry_revalidation_outcomes(key, entries, root_outcomes, admissions, now, snapshot=None):
+    """Classify probed roots and their registry relationships.
+
+    Only entries whose root was actually probed are classified. A success is
+    recorded by the fresh admission itself. Contradiction: the root now names
+    another organization, binds another host, or its published careers link now
+    leads to a different recruitment scope. Anything else (unavailable, data
+    missing, budget, link missing) is a failed/transient revalidation that never
+    extends or restores validity.
+    """
+    from src import employer_ownership_registry as registry
+    outcomes = []
+    for entry in entries:
+        observed = root_outcomes.get(entry.get('corporate_root'))
+        if observed is None or entry.get('status_reason') == registry.QUARANTINE_REASON:
+            continue
+        base = dict(entry_id=entry['entry_id'], employer_key=key)
+        if observed in _CONTRADICTING_ROOT_OUTCOMES:
+            outcomes.append(dict(base, outcome=registry.OUTCOME_CONTRADICTION, reason=observed))
+        elif registry.snapshot_authority(entry, snapshot or {}, now) or entry.get('validity_state') != registry.VALID:
+            continue
+        elif observed != 'confirmed':
+            outcomes.append(dict(base, outcome=registry.OUTCOME_TRANSIENT, reason=observed))
+        elif entry.get('relationship_kind') == registry.KIND_RECRUITMENT:
+            fresh = {registry.scope_identity(a.get('published_destination')) for a in admissions
+                     if a.get('kind') == registry.KIND_RECRUITMENT
+                     and registry.corporate_host(a.get('corporate_url')) == entry.get('corporate_host')}
+            if (entry.get('scope_provider'), entry.get('scope_id')) in fresh:
+                continue   # refreshed by the fresh admission
+            outcomes.append(dict(base, outcome=registry.OUTCOME_CONTRADICTION if fresh else registry.OUTCOME_TRANSIENT,
+                                 reason='published_destination_changed' if fresh else 'published_destination_unconfirmed'))
+    return outcomes

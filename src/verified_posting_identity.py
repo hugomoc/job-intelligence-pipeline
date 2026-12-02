@@ -369,7 +369,11 @@ def hosted_tenant_url_matches(url: str | None, platform: str, tenant: str) -> bo
 # attested chain. Reciprocal links from a posting-declared website and proofs
 # reconstructed from stored records are discovery evidence only.
 OWNERSHIP_CHAIN_BASIS = 'fetched_corporate_brand_and_published_careers_link'
-HOSTED_TENANT_PROVENANCE_BASES = frozenset({OWNERSHIP_CHAIN_BASIS})
+# P1c-2: an authoritative entry of the persistent ownership registry, i.e. an
+# A -> B/C chain proven earlier and still valid. Never cached in process; the
+# save boundary re-reads the stored entry (src/employer_ownership_registry.py).
+REGISTRY_BASIS = 'employer_ownership_registry_entry'
+HOSTED_TENANT_PROVENANCE_BASES = frozenset({OWNERSHIP_CHAIN_BASIS, REGISTRY_BASIS})
 
 
 EMPLOYER_POSTING_HOST_BASIS = 'fetched_employer_posting_host'
@@ -460,13 +464,15 @@ def employer_ownership_attested(proof, url):
     and posting-declared websites never qualify.
     """
     proof = proof or {}
-    if proof.get('basis') not in (OWNERSHIP_CHAIN_BASIS, EMPLOYER_POSTING_HOST_BASIS):
+    if proof.get('basis') not in (OWNERSHIP_CHAIN_BASIS, EMPLOYER_POSTING_HOST_BASIS, REGISTRY_BASIS):
         return False
     if proof.get('root_source') not in INDEPENDENT_ROOT_SOURCES or not proof.get('company'):
         return False
     scope = recruitment_scope(url)
     if not scope[1]:
         return False
+    if proof.get('basis') == REGISTRY_BASIS:
+        return registry_claim_covers(proof, url)
     if proof.get('basis') == EMPLOYER_POSTING_HOST_BASIS:
         return not is_ats_hosted_posting(url) and employer_posting_host_in_scope(url, proof)
     # Only the published careers link or the end of its redirect chain
@@ -489,14 +495,54 @@ def same_specific_posting(left, right):
     return bool(left_key and left_key == right_key and scope[1] and scope == recruitment_scope(right))
 
 
+def registry_claim_covers(proof, url):
+    """Structural claim of a registry-derived proof: exact recorded scope, unexpired, current policy.
+
+    Selection-time only. The save boundary re-reads the stored entry itself
+    (enrich_jobs.ownership_validated_for_save); a claim is never authority.
+    """
+    from datetime import datetime
+    from src import employer_ownership_registry as registry
+    scope = registry.scope_identity(url)
+    try:
+        expires = datetime.fromisoformat(str(proof.get('registry_expires_at')))
+    except (TypeError, ValueError):
+        return False
+    return bool(scope and list(scope) == list(proof.get('registry_scope') or [])
+                and proof.get('registry_policy_version') == registry.POLICY_VERSION
+                and registry.now_utc() < expires and proof.get('registry_entry_id'))
+
+
+def ownership_claim_supports(proof, url, company):
+    """SELECTION-TIME structural check of an ownership claim (chain or registry).
+
+    Never save-time authority: the save boundary validates a registry claim
+    against the persisted entry and a chain against its admitted registry entry
+    (enrich_jobs.ownership_registry_entry_for_save).
+    """
+    if (proof or {}).get('basis') == REGISTRY_BASIS:
+        return _ownership_proof_binds(proof, url, company)
+    return ownership_chain_supports(proof, url, company)
+
+
 def ownership_chain_supports(proof, url, company):
-    """Save-time recheck of an in-process A -> B/C chain for this exact posting.
+    """Structural check of an in-process A -> B/C CHAIN for this exact posting.
+
+    Registry-derived proofs are not chains: they are rejected here and must be
+    validated against the persisted registry entry.
 
     The chain must belong to this employer (exact normalized name; a generated
     or domain-hint root derived from that name), its published destination must
     cover the posting's recruitment scope, and the posting it was attached to
     must be this same specific posting.
     """
+    proof = proof or {}
+    if proof.get('basis') not in (OWNERSHIP_CHAIN_BASIS, EMPLOYER_POSTING_HOST_BASIS):
+        return False
+    return _ownership_proof_binds(proof, url, company)
+
+
+def _ownership_proof_binds(proof, url, company):
     from src.enrichment.job_identity import normalize_company_name
     from src.enrichment.employer_careers import corporate_roots
     proof = proof or {}
@@ -513,12 +559,17 @@ def ownership_chain_supports(proof, url, company):
                                  and posting_urls_equivalent(posting, url))))
 
 
-def ats_company_agrees(alert_company, result):
-    """Exact normalized agreement with the company reported by the ATS itself."""
+def ats_company_agrees(alert_company, result, aliases=()):
+    """Exact normalized agreement with the company reported by the ATS itself.
+
+    ``aliases`` are alias keys independently established for the alert's
+    employer (registry, P1c-2): names asserted by the same controlling
+    organization on its confirmed corporate host. Never fuzzy similarity.
+    """
     from src.enrichment.job_identity import normalize_company_name
     expected = normalize_company_name(alert_company)
     reported = normalize_company_name(getattr(result, 'resolved_company', None))
-    return bool(expected and reported and expected == reported
+    return bool(expected and reported and (expected == reported or reported in set(aliases or ()))
                 and not getattr(result, 'company_evidence_conflict', False)
                 and getattr(result, 'resolved_company_source', None) in ATS_COMPANY_EVIDENCE_SOURCES)
 

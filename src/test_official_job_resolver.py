@@ -247,6 +247,8 @@ def test_source_apply_url_is_preserved_when_official_url_is_stored() -> None:
                 ownership_attestation="chain",
             )
 
+            from src.test_enrich_jobs_official_retry import admit_chain_to_registry
+            admit_chain_to_registry(SEISMIC_OWNERSHIP_PROOF, "Seismic")   # P1c-2 4C
             save_enrichment_attempt(
                 job=lensa_job(),
                 result=result,

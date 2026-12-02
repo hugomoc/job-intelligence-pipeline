@@ -188,7 +188,7 @@ def validate_description_update(job, update, official_resolution, identity_valid
     if description_update_covered(update, official_resolution):
         return bool(requested_trusted
                     and verified_official_description(official_resolution, identity_validation))
-    if is_ats_hosted_posting(update.final_url) and not ats_company_agrees(job.get("company_name"), update):
+    if is_ats_hosted_posting(update.final_url) and not registry_company_agrees(job, update):
         # Every unverified recovery path (direct ATS source, embedded
         # destination, aggregator/known-candidate redirect, search) must carry
         # the ATS-reported company in exact agreement before a description is kept.
@@ -379,8 +379,17 @@ def initialize_enrichment_tables() -> None:
             ALTER TABLE job_enrichment_attempts
             ADD COLUMN IF NOT EXISTS reused_description BOOLEAN
             """,
+            # P1c-2: durable link from an ownership-grade verification to the
+            # registry entry that authorized it (required for ownership transfer).
+            """
+            ALTER TABLE job_enrichment_attempts
+            ADD COLUMN IF NOT EXISTS ownership_registry_entry_id VARCHAR
+            """,
         ):
             connection.execute(statement)
+        # P1c-2: persistent employer ownership registry (additive, idempotent).
+        from src.employer_ownership_registry import ensure_tables as ensure_registry_tables
+        ensure_registry_tables(connection)
 
 
 def requires_identity_validation(
@@ -455,33 +464,74 @@ def trusted_identity_proof(job, result):
 
 
 def ownership_record_supports(record, job, url):
-    """A stored ownership-grade verification of this employer's same specific posting."""
+    """A stored ownership-grade verification that may TRANSFER ownership to ``job`` now."""
+    return ownership_record_entry(record, job, url) is not None
+
+
+def ownership_record_entry(record, job, url, *, connection=None):
+    """Registry entry id backing an ownership transfer from a persisted record, else None.
+
+    The record must be an ownership-grade verification of this employer's same
+    specific posting AND carry a durable link to a registry entry that is
+    authoritative NOW (valid, current policy, unexpired, not quarantined, root
+    not contradicted) for this employer and the posting's exact scope. A label,
+    status or timestamp alone never transfers ownership: unlinked records (for
+    example P1c-1 chain verifications) keep their own verification only.
+    """
     record = record or {}
     key = ownership_grade_verified_key(record)
     expected = normalize_company_name(job.get("company_name"))
     # The record's employer is the company its verification resolved; its own
     # alert name is used only when no resolved company was stored.
     employer = normalize_company_name(record.get("official_resolved_company") or record.get("company_name") or "")
-    return bool(key and key == verified_posting_key_from_url(url)
-                and expected and employer == expected
-                and same_specific_posting(str(record.get("official_job_url") or ""), url))
+    if not (key and key == verified_posting_key_from_url(url)
+            and expected and employer == expected
+            and same_specific_posting(str(record.get("official_job_url") or ""), url)):
+        return None
+    from src import employer_ownership_registry as registry
+    entry = registry.authoritative_entry(record.get("ownership_registry_entry_id"), connection=connection)
+    scope = registry.scope_identity(url)
+    if not (entry and entry.get("relationship_kind") == registry.KIND_RECRUITMENT
+            and entry.get("employer_key") == expected and scope is not None
+            and (entry.get("scope_provider"), entry.get("scope_id")) == scope):
+        return None
+    return entry["entry_id"]
 
 
-def load_ownership_record(record_key):
+OWNERSHIP_LINK_COLUMN = "ownership_registry_entry_id"
+
+
+def _ownership_link_column_present(connection) -> bool:
+    return bool(connection.execute(
+        "SELECT count(*) FROM information_schema.columns WHERE table_name = 'job_enrichment_attempts' "
+        "AND column_name = ?", [OWNERSHIP_LINK_COLUMN]).fetchone()[0])
+
+
+def _ensure_ownership_link_column(connection) -> None:
+    """Additive and idempotent: databases created before P1c-2 gain the column on first save."""
+    connection.execute(f"ALTER TABLE job_enrichment_attempts ADD COLUMN IF NOT EXISTS {OWNERSHIP_LINK_COLUMN} VARCHAR")
+
+
+def load_ownership_record(record_key, *, connection=None):
     """Read the persisted record itself; caller-supplied dictionaries are not evidence."""
     if not record_key:
         return None
-    with get_connection() as connection:
+    from contextlib import nullcontext
+    with (get_connection() if connection is None else nullcontext(connection)) as connection:
+        # Databases without the link column have no linked verifications.
+        link = ("attempts." + OWNERSHIP_LINK_COLUMN if _ownership_link_column_present(connection)
+                else "NULL AS " + OWNERSHIP_LINK_COLUMN)
         present = {row[0] for row in connection.execute(
             "SELECT table_name FROM information_schema.tables "
             "WHERE table_name IN ('raw_jobs', 'job_enrichment_attempts')").fetchall()}
         if present != {"raw_jobs", "job_enrichment_attempts"}:
             return None   # no persisted record can exist (fresh or partial schema)
         cursor = connection.execute(
-            """
+            f"""
             SELECT jobs.company_name, attempts.verified_posting_key, attempts.official_job_url,
                    attempts.official_url_status, attempts.official_resolved_company,
                    attempts.verified_posting_key_source, attempts.verified_posting_key_trust,
+                   {link},
                    attempts.verified_posting_key_verified_at, attempts.verified_posting_key_confidence,
                    attempts.official_url_source, attempts.official_resolved_title,
                    attempts.official_url_validation_reason
@@ -508,33 +558,153 @@ def persisted_same_posting_verification(record, url):
                 and same_specific_posting(stored_url, url))
 
 
-def prior_persisted_verification(job, url):
+def prior_persisted_verification(job, url, *, connection=None):
     """The record's own persisted verification of this same posting, else None.
 
     Read from the database: verification fields in the caller's job dictionary
     (possibly stale or fabricated) never establish or preserve a verification.
     """
-    record = load_ownership_record(job.get("record_key"))
+    record = load_ownership_record(job.get("record_key"), connection=connection)
     return record if persisted_same_posting_verification(record, url) else None
 
 
 def ownership_validated_for_save(job, resolution):
-    """Re-check an ownership claim against its actual evidence at save time.
+    """True only when ownership_registry_entry_for_save finds current registry authority."""
+    return ownership_registry_entry_for_save(job, resolution) is not None
 
-    'chain': the in-process chain belongs to this employer and covers this exact
-    posting. 'persisted_record': the referenced stored record is ownership-grade
-    for this employer's same specific posting. Nothing else yields ownership.
-    """
-    if resolution is None or resolution.status != OFFICIAL_FOUND_VERIFIED or not resolution.official_job_url:
+
+def registry_derived_proof(proof) -> bool:
+    from src.verified_posting_identity import REGISTRY_BASIS
+    proof = proof or {}
+    return proof.get("basis") == REGISTRY_BASIS or any(
+        field in proof for field in ("registry_entry_id", "registry_scope",
+                                     "registry_expires_at", "registry_policy_version"))
+
+
+def verification_requires_registry(job, resolution) -> bool:
+    """Require authority for ATS verification and registry-dependent claims on any host."""
+    if resolution is None or resolution.status != OFFICIAL_FOUND_VERIFIED:
         return False
+    proof = resolution.employer_provenance or job.get("employer_careers_provenance")
+    return (is_ats_hosted_posting(resolution.official_job_url)
+            or getattr(resolution, "ownership_attestation", None) in {"registry", "persisted_record"}
+            or registry_derived_proof(proof))
+
+
+def ownership_registry_entry_for_save(job, resolution, *, connection=None):
+    """The authoritative registry entry backing an ownership claim at save time, else None.
+
+    Every ownership-grade save requires a CURRENT persisted registry entry
+    (valid, current policy, unexpired, not quarantined, root not contradicted)
+    for this employer and the posting's exact recruitment scope:
+
+    - fresh chain (in-process A -> B/C): its relationship must have been
+      admitted by discovery (persisted before this save);
+    - registry claim: the referenced entry itself;
+    - persisted record: the entry the record is durably linked to.
+
+    The evidence BASIS decides the requirement; an attestation label cannot
+    swap the rules (a registry proof labelled 'chain' is still validated
+    against the stored entry). Caller-supplied ids, scopes, expiries and
+    labels are never authority.
+    """
+    from src import employer_ownership_registry as registry
+    if resolution is None or resolution.status != OFFICIAL_FOUND_VERIFIED or not resolution.official_job_url:
+        return None
     url = resolution.official_job_url
+    company = job.get("company_name")
     attestation = getattr(resolution, "ownership_attestation", None)
-    if attestation == "chain":
-        return ownership_chain_supports(resolution.employer_provenance, url, job.get("company_name"))
-    if attestation == "persisted_record":
-        record = load_ownership_record(getattr(resolution, "ownership_record_key", None))
-        return ownership_record_supports(record, job, url)
-    return False
+    proof = resolution.employer_provenance or {}
+    if attestation == "registry" or registry_derived_proof(proof or job.get("employer_careers_provenance")):
+        entry = registry.authoritative_entry(proof.get("registry_entry_id"), connection=connection)
+    elif attestation == "persisted_record":
+        owner = load_ownership_record(getattr(resolution, "ownership_record_key", None), connection=connection)
+        return ownership_record_entry(owner, job, url, connection=connection)
+    elif attestation and ownership_chain_supports(proof, url, company):
+        entry = registry.authoritative_entry(registry.recruitment_entry_id(
+            normalize_company_name(company), proof.get("corporate_url"), url), connection=connection)
+    else:
+        return None
+    return entry["entry_id"] if registry_entry_supports(entry, proof, url, company) else None
+
+
+def registry_entry_supports(entry, proof, url, company) -> bool:
+    """The PERSISTED registry entry authorizes this employer's ownership of this exact posting.
+
+    Authoritative (valid, current policy, unexpired), a recruitment relationship
+    of this exact employer from an independent root derived from its name,
+    covering the posting's exact recruitment scope, and the claim was attached to
+    this same specific posting. Posting identity is still checked separately.
+    """
+    from src import employer_ownership_registry as registry
+    from src.enrichment.employer_careers import corporate_roots
+    from src.verified_posting_identity import INDEPENDENT_ROOT_SOURCES
+    scope = registry.scope_identity(url)
+    posting = str((proof or {}).get("posting_url") or "")
+    return bool(entry and registry.is_authoritative(entry)
+                and entry.get("relationship_kind") == registry.KIND_RECRUITMENT
+                and entry.get("employer_key") == normalize_company_name(company)
+                and entry.get("root_source") in INDEPENDENT_ROOT_SOURCES
+                and entry.get("corporate_root") in corporate_roots(company)
+                and scope is not None and (entry.get("scope_provider"), entry.get("scope_id")) == scope
+                and posting and same_specific_posting(posting, url))
+
+
+def reconcile_resolution_with_registry(job, resolution):
+    """Enforce current authority on a selected registry-dependent FOUND_VERIFIED.
+
+    Selection used structural claims and a snapshot. After discovery's
+    observations are persisted, ownership must still be backed by a current
+    registry entry (fresh chains must have been admitted; quarantined or
+    contradicted relationships grant nothing). Otherwise the result becomes a
+    matched-but-unverified posting when every matched-posting requirement holds
+    (posting identity, tenant scope, exact or alias company), else nothing.
+    """
+    if not verification_requires_registry(job, resolution):
+        return resolution
+    proof = resolution.employer_provenance or job.get("employer_careers_provenance")
+    if not getattr(resolution, "ownership_attestation", None) and not registry_derived_proof(proof):
+        return resolution
+    if (ownership_validated_for_save(job, resolution)
+            or (persisted_same_posting_verification(job, resolution.official_job_url)
+                and prior_persisted_verification(job, resolution.official_job_url))):
+        return resolution
+    from dataclasses import replace as _with
+    reason = "; employer ownership not backed by current registry evidence"
+    job.setdefault("employer_discovery_trace", []).append(
+        dict(url=resolution.official_job_url, reason="ownership_registry_authority_unavailable"))
+    matched = _with(resolution, status=OFFICIAL_MATCHED_UNVERIFIED, official_job_url=None,
+                    ownership_attestation=None, employer_provenance=None,
+                    official_url_validation_reason=str(resolution.official_url_validation_reason or "") + reason)
+    fetched = resolution.description_result
+    if fetched is not None:
+        try:
+            _validate_matched_posting_for_save(job, fetched, resolution.identity_validation, matched)
+            return matched
+        except ValueError:
+            pass
+    return _with(matched, status=OFFICIAL_NOT_FOUND, description_result=None)
+
+
+def registry_alias_keys(job, resolved_company) -> set[str]:
+    """Authoritative aliases of the job's employer, re-read from the registry, only
+    when the resolved company is not already an exact match (no read otherwise)."""
+    expected = normalize_company_name(job.get("company_name"))
+    reported = normalize_company_name(resolved_company or "")
+    if not expected or not reported or expected == reported:
+        return set()
+    from src import employer_ownership_registry as registry
+    return registry.authoritative_aliases(expected)
+
+
+def registry_company_agrees(job, result) -> bool:
+    """Exact ATS-reported company, or an alias independently established for this
+    employer and read from the registry itself (never from the caller)."""
+    if ats_company_agrees(job.get("company_name"), result):
+        return True
+    from src import employer_ownership_registry as registry
+    aliases = registry.authoritative_aliases(normalize_company_name(job.get("company_name")))
+    return bool(aliases) and ats_company_agrees(job.get("company_name"), result, aliases)
 
 
 def validate_enrichment_identity(
@@ -581,6 +751,7 @@ def validate_enrichment_identity(
         )
 
     return validate_job_identity(
+        company_aliases=registry_alias_keys(job, result.resolved_company),
         original_title=job.get("title"),
         original_company=job.get("company_name"),
         resolved_title=result.resolved_title,
@@ -714,8 +885,10 @@ def load_verified_reuse_candidates(
 ) -> list[dict[str, Any]]:
     """Load verified historical postings that can seed safe local reuse."""
     with get_connection() as connection:
+        link = ("attempts." + OWNERSHIP_LINK_COLUMN if _ownership_link_column_present(connection)
+                else "NULL AS " + OWNERSHIP_LINK_COLUMN)
         cursor = connection.execute(
-            """
+            f"""
             SELECT
                 jobs.record_key,
                 jobs.source,
@@ -739,7 +912,8 @@ def load_verified_reuse_candidates(
                 attempts.verified_posting_key_source,
                 attempts.verified_posting_key_verified_at,
                 attempts.verified_posting_key_confidence,
-                attempts.verified_posting_key_trust
+                attempts.verified_posting_key_trust,
+                {link}
             FROM raw_jobs AS jobs
             INNER JOIN job_enrichment_attempts AS attempts
                 ON jobs.record_key = attempts.record_key
@@ -2320,12 +2494,12 @@ def _validate_official_identity_for_save(
         raise ValueError("Verified official posting URL is malformed") from error
     if not key:
         raise ValueError("Verified official identity requires a specific official posting URL")
-    if is_ats_hosted_posting(url):
+    if verification_requires_registry(job, resolution):
         # Forward-only: a stored verification may re-save its OWN posting
         # (history is preserved, never upgraded); it cannot vouch for another.
         if not ownership_validated_for_save(job, resolution) and not stored_trusted_same_posting():
             raise OwnershipEvidenceError(
-                "Employer ownership of this ATS-hosted posting is not independently attested; "
+                "Employer ownership of this posting is not backed by current registry authority; "
                 "FOUND_VERIFIED cannot be persisted")
     from src.verified_posting_identity import (
         EMPLOYER_POSTING_HOST_BASIS, employer_posting_path_id, fetched_posting_scope_valid,
@@ -2377,6 +2551,7 @@ def _validate_official_identity_for_save(
     # Recompute only from resolved posting metadata, never discovery hints or
     # the original employer/title substituted for missing resolved fields.
     validation = validate_job_identity(
+        company_aliases=registry_alias_keys(job, resolution.resolved_company),
         original_title=job.get("title"),
         original_company=job.get("company_name"),
         original_location=job.get("location"),
@@ -2414,7 +2589,7 @@ def _validate_matched_posting_for_save(
     if (not is_ats_hosted_posting(url) or not supported_specific_posting_key(url)
             or not fetched_posting_scope_valid(url, fetched, None)):
         raise ValueError("A matched posting requires a specific ATS-hosted posting URL")
-    if not ats_company_agrees(job.get("company_name"), fetched):
+    if not registry_company_agrees(job, fetched):
         raise ValueError("A matched posting requires exact agreement with the ATS-reported company")
     validations = [v for v in (identity_validation, resolution.identity_validation) if v is not None]
     if not validations or any(not v.accepted for v in validations):
@@ -2451,13 +2626,15 @@ def save_enrichment_attempt(
     found_verified = bool(official_resolution and official_resolution.status == OFFICIAL_FOUND_VERIFIED)
     # A transient failure (no fetched identity this time) only preserves; it
     # never writes or upgrades an ownership label.
-    ownership_validated = (identity_validation is not None
-                           and ownership_validated_for_save(job, official_resolution))
+    ownership_entry_id = (ownership_registry_entry_for_save(job, official_resolution)
+                          if identity_validation is not None else None)
+    ownership_validated = ownership_entry_id is not None
+    ownership_link = ownership_entry_id
     # Preservation basis: FOUND_VERIFIED through a transient failure, or on an
-    # ATS-hosted posting without validated ownership. Only the record's own
+    # registry-dependent posting without validated ownership. Only the record's own
     # persisted verification of this same posting may be preserved.
     preservation = bool(found_verified and (identity_validation is None or (
-        not ownership_validated and is_ats_hosted_posting(official_resolution.official_job_url))))
+        not ownership_validated and verification_requires_registry(job, official_resolution))))
     preserved_record = (prior_persisted_verification(job, official_resolution.official_job_url)
                         if preservation else None)
     if preservation and preserved_record is None:
@@ -2563,6 +2740,7 @@ def save_enrichment_attempt(
             ensure_attachment_table(connection)
         connection.execute("BEGIN TRANSACTION")
         try:
+            _ensure_ownership_link_column(connection)
             previous_official = connection.execute(
                 """SELECT official_url_status, official_job_url, official_url_source,
                           official_url_resolved_at, official_url_confidence,
@@ -2573,7 +2751,8 @@ def save_enrichment_attempt(
                           verified_posting_key_trust,
                           final_url, resolved_candidate_title, resolved_candidate_company,
                           resolved_candidate_location, identity_confidence, title_similarity,
-                          company_similarity, identity_validation_reason, description_source
+                          company_similarity, identity_validation_reason, description_source,
+                          ownership_registry_entry_id
                    FROM job_enrichment_attempts WHERE record_key = ?""",
                 [job["record_key"]],
             ).fetchone()
@@ -2586,6 +2765,7 @@ def save_enrichment_attempt(
                 # Read in this transaction, so a concurrent verification wins.
                 official_values = [previous_official[1], previous_official[0], *previous_official[2:9]]
                 key_values = list(previous_official[9:14])
+                ownership_link = previous_official[23]
             elif preservation:
                 # Re-check the prior state INSIDE the transaction: only the
                 # record's own persisted verification of this same posting is
@@ -2599,6 +2779,9 @@ def save_enrichment_attempt(
                     raise OwnershipEvidenceError("The persisted verification changed before this save")
                 official_values = [previous_official[1], previous_official[0], *previous_official[2:9]]
                 key_values = list(previous_official[9:14])
+                # Historical same-record preservation keeps its own link; it
+                # never renews or creates ownership evidence.
+                ownership_link = previous_official[23]
             elif (official_status_value({"official_url_status": previous_official_status})
                     == OFFICIAL_MATCHED_UNVERIFIED
                     and (official_resolution is None
@@ -2615,6 +2798,14 @@ def save_enrichment_attempt(
                 key_values = list(previous_official[9:14])
                 attempt_evidence = list(previous_official[14:22])
                 description_source = previous_official[22]
+                ownership_link = previous_official[23]
+            if ownership_entry_id is not None:
+                # Re-check registry authority INSIDE the write transaction: an
+                # entry that expired, was contradicted or quarantined since
+                # selection cannot authorize this ownership label.
+                if ownership_registry_entry_for_save(
+                        job, official_resolution, connection=connection) != ownership_entry_id:
+                    raise OwnershipEvidenceError("Registry ownership evidence is no longer authoritative")
             persisted_official_status = connection.execute(
                 """
                 INSERT OR REPLACE INTO job_enrichment_attempts (
@@ -2655,6 +2846,7 @@ def save_enrichment_attempt(
                     matched_prior_source,
                     reused_description,
                     attempt_count,
+                    ownership_registry_entry_id,
                     last_attempted_at
                 )
                 VALUES (
@@ -2664,7 +2856,7 @@ def save_enrichment_attempt(
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?,
-                    ?,
+                    ?, ?,
                     CURRENT_TIMESTAMP
                 )
                 RETURNING official_url_status
@@ -2689,6 +2881,8 @@ def save_enrichment_attempt(
                     job.get("matched_prior_source"),
                     reused_description,
                     previous_attempt_count + 1,
+                    # Linkage only accompanies an ownership-grade label actually written.
+                    ownership_link if key_values[1] == VERIFIED_KEY_SOURCE_EMPLOYER_OWNERSHIP else None,
                 ],
             ).fetchone()[0]
 
@@ -2779,6 +2973,7 @@ def update_job_description(
     *,
     replace_incomplete: bool = False,
     trusted_official: bool = False,
+    registry_resolution: OfficialJobResolutionResult | None = None,
 ) -> bool:
     if not description_update_is_improvement(job, result, replace_incomplete=replace_incomplete,
                                              trusted_official=trusted_official):
@@ -2792,6 +2987,13 @@ def update_job_description(
         ensure_attachment_table(connection)
         connection.execute("BEGIN TRANSACTION")
         try:
+            if verification_requires_registry(job, registry_resolution):
+                url = registry_resolution.official_job_url
+                if (not ownership_registry_entry_for_save(job, registry_resolution, connection=connection)
+                        and not (persisted_same_posting_verification(job, url)
+                                 and prior_persisted_verification(job, url, connection=connection))):
+                    connection.execute("ROLLBACK")
+                    return False
             # Recheck provenance at the write: a stale job dict (for example a
             # long-running drain) must not overwrite a newer user paste.
             changed = connection.execute(
@@ -2950,7 +3152,7 @@ def _source_redirect_match(job, source_result, identity_validation, reason):
     from src.verified_posting_identity import ats_company_agrees, is_ats_hosted_posting
     url = source_result.final_url or ""
     if not (is_ats_hosted_posting(url) and supported_specific_posting_key(url)
-            and ats_company_agrees(job.get("company_name"), source_result)):
+            and registry_company_agrees(job, source_result)):
         return None
     return OfficialJobResolutionResult(
         status=OFFICIAL_MATCHED_UNVERIFIED,
@@ -3136,6 +3338,16 @@ def process_enrichment_job(
         # trusted_official: an identity-verified (FOUND_VERIFIED) official
         # description; only it may replace an active user-pasted description.
         nonlocal pending_description, pending_description_trusted
+        try:
+            if (resolution is not None
+                    and resolution.status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}
+                    and (not defer_description_write or verification_requires_registry(job, resolution))):
+                validation = _validate_official_identity_for_save(job, candidate, validation, resolution)
+            if not defer_description_write:
+                trusted_official = validate_description_update(job, candidate, resolution, validation,
+                                                               trusted_official)
+        except ValueError:
+            return False
         if defer_description_write:
             if not description_update_is_improvement(job, candidate, trusted_official=trusted_official):
                 return False
@@ -3144,16 +3356,9 @@ def process_enrichment_job(
                 pending_description = candidate
                 pending_description_trusted = trusted_official
             return True
-        # Immediate writes enforce the same boundary as a deferred save BEFORE
-        # writing: the official/matched guard and the description's own evidence.
-        try:
-            if resolution is not None and resolution.status in {
-                    OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}:
-                validation = _validate_official_identity_for_save(job, candidate, validation, resolution)
-            trusted_official = validate_description_update(job, candidate, resolution, validation,
-                                                           trusted_official)
-        except ValueError:
-            return False
+        if verification_requires_registry(job, resolution):
+            return update_job_description(job, candidate, trusted_official=trusted_official,
+                                          registry_resolution=resolution)
         return update_job_description(job, candidate, trusted_official=trusted_official)
 
     if needs_description and result.status == "enriched":
@@ -3169,7 +3374,7 @@ def process_enrichment_job(
                 f"{identity_validation.reason}"
             )
         elif (is_ats_hosted_posting(result.final_url)
-              and not ats_company_agrees(job.get("company_name"), result)):
+              and not registry_company_agrees(job, result)):
             # The source link reached an ATS posting whose ownership is not
             # established: the same exact-company rule as every other recovery
             # path applies BEFORE anything is staged. A missing company is
@@ -3231,6 +3436,11 @@ def process_enrichment_job(
     ):
         options = {"search_circuit": search_circuit} if search_circuit is not None else {}
         resolution_started = time.monotonic()
+        from src import employer_ownership_registry as registry
+        # P1c-2: read-only registry snapshot for discovery/selection (claims and
+        # guidance only; the save boundary re-reads the registry itself).
+        job["employer_registry_snapshot"] = registry.employer_snapshot(
+            normalize_company_name(job.get("company_name")))
         try:
             official_resolution = resolve_official_job(
                 job=job, client=client, **options,
@@ -3239,6 +3449,12 @@ def process_enrichment_job(
             job["enrichment_timing"]["official_resolution_ms"] = round(
                 1000 * (time.monotonic() - resolution_started), 1
             )
+            # Persist only what discovery itself observed: fresh qualifying
+            # chains (admission/refresh), contradictions and transient failures.
+            job["employer_registry_outcome"] = registry.persist_discovery_outcomes(job)
+        # The persisted registry outcome (admission, quarantine, contradiction)
+        # is enforced BEFORE anything is staged or written for this resolution.
+        official_resolution = reconcile_resolution_with_registry(job, official_resolution)
 
         if (
             official_resolution.status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}
