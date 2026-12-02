@@ -231,12 +231,16 @@ def run_partial_daily_batch() -> EnrichmentSummary:
         for key, company in (("unsafe", "Unsafe Co"), ("following", "Following Co"))
     ]
     processed_keys = []
-    url = "https://jobs.ashbyhq.com/example/72669bd1-552c-40f2-b271-17b3d3b3cc8f"
+    # P1c-2: one Ashby tenant per employer. A tenant shared by two employers is
+    # (correctly) quarantined by the registry; this test is about the guard
+    # rejection of the "unsafe" job's missing resolved company.
+    def posting_url(job):
+        return f"https://jobs.ashbyhq.com/{job['record_key']}/72669bd1-552c-40f2-b271-17b3d3b3cc8f"
 
     def fetched(job):
         return JobDescriptionResult(
-            requested_url=url,
-            final_url=url,
+            requested_url=posting_url(job),
+            final_url=posting_url(job),
             status="enriched",
             http_status=200,
             extraction_method="json_ld",
@@ -252,7 +256,7 @@ def run_partial_daily_batch() -> EnrichmentSummary:
         result = fetched(job)
         resolution = OfficialJobResolutionResult(
             status="FOUND_VERIFIED",
-            official_job_url=url,
+            official_job_url=posting_url(job),
             official_url_source="employer",
             official_url_resolved_at=datetime(2026, 10, 14, tzinfo=timezone.utc),
             official_url_confidence=1.0,
@@ -267,8 +271,8 @@ def run_partial_daily_batch() -> EnrichmentSummary:
                 "basis": "fetched_corporate_brand_and_published_careers_link",
                 "root_source": "generated", "corporate_root": corporate_roots(job["company_name"])[0],
                 "corporate_url": corporate_roots(job["company_name"])[0],
-                "careers_url": "https://jobs.ashbyhq.com/example",
-                "inventory_url": "https://jobs.ashbyhq.com/example", "posting_url": url},
+                "careers_url": f"https://jobs.ashbyhq.com/{job['record_key']}",
+                "inventory_url": f"https://jobs.ashbyhq.com/{job['record_key']}", "posting_url": posting_url(job)},
             ownership_attestation="chain",
         )
         return EnrichmentProcessingResult(
@@ -280,6 +284,14 @@ def run_partial_daily_batch() -> EnrichmentSummary:
             updated=False,
         )
 
+    from src.test_enrich_jobs_official_retry import admit_chain_to_registry
+    # P1c-2 4C: each employer's chain is admitted, as discovery would before a save.
+    for job in jobs:
+        admit_chain_to_registry({"corporate_root": corporate_roots(job["company_name"])[0],
+                                 "corporate_url": corporate_roots(job["company_name"])[0],
+                                 "root_source": "generated",
+                                 "careers_url": f"https://jobs.ashbyhq.com/{job['record_key']}"},
+                                job["company_name"])
     for job in jobs:
         enrich_jobs.save_enrichment_attempt(
             dict(job, attempt_count=0),

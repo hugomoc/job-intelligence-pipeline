@@ -7,7 +7,7 @@ from src import enrich_jobs
 from src.enrichment import official_job_resolver as resolver
 from src.enrichment.job_description import extract_job_description_from_html
 from src.test_enrich_jobs_official_retry import (
-    insert_raw_job, insert_attempt, with_temp_database, mark_ownership_verified)
+    insert_raw_job, insert_attempt, with_temp_database, mark_ownership_verified, link_owner_to_registry)
 from src.test_p1c1_review_corrections import (
     COMPANY, TITLE, GH, GH_OTHER_TENANT, GH_ALIAS, ICIMS_ENDEAVOR, ICIMS_OTHER,
     LONG_JD, VERIFIED, found, jsonld, row, description, loaded)
@@ -162,7 +162,7 @@ def test_owned_same_posting_staged_description_can_be_saved():
         insert_attempt("owner", source="linkedin", status="enriched", official_status=VERIFIED,
                        official_url=GH, verified_posting_key="greenhouse:101",
                        official_resolved_title=TITLE, official_resolved_company=COMPANY)
-        mark_ownership_verified("owner")
+        link_owner_to_registry("owner", COMPANY, GH.rsplit("/jobs/", 1)[0], GH)
         job = loaded("victim")
         result, validation, resolution = found(source="greenhouse", attestation="persisted_record")
         resolution = replace(resolution, ownership_record_key="owner")

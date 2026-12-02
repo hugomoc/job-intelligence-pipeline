@@ -42,6 +42,7 @@ from src.enrichment.retrieval_policy import (
     POLICY_SKIPPED, blocked_destination, protect_http_client, protected_lensa_url, redact_lensa_url,
     skipped_destination_may_be_posting,
 )
+from src.verified_posting_identity import REGISTRY_BASIS
 from src.enrichment.job_identity import (
     JobIdentityValidation,
     normalize_company_name,
@@ -924,6 +925,7 @@ def validate_candidate_result(
         resolved_company=result.resolved_company,
         resolved_location=result.resolved_location,
         resolved_location_source=result.resolved_location_source,
+        company_aliases=snapshot_aliases(job),
         **trusted_identity_proof(job, result),
     )
 
@@ -949,8 +951,10 @@ def validate_candidate_result(
 def candidate_ownership_attested(candidate: OfficialJobCandidate, result: JobDescriptionResult,
                                  company: str | None) -> bool:
     """An attested A -> B/C chain of THIS employer covering this exact posting."""
-    from src.verified_posting_identity import ownership_chain_supports
-    return candidate.source == "employer" and ownership_chain_supports(
+    # Selection only: a structural claim (chain or registry). The save boundary
+    # re-validates against the persisted registry entry.
+    from src.verified_posting_identity import ownership_claim_supports
+    return candidate.source == "employer" and ownership_claim_supports(
         candidate.employer_provenance, result.final_url or candidate.url, company)
 
 
@@ -966,11 +970,24 @@ def ownership_unverified_company_reason(job: dict, candidate: OfficialJobCandida
     """Why an ownership-unverified ATS posting fails the company rule ('' if it passes/applies not)."""
     from src.verified_posting_identity import ATS_COMPANY_EVIDENCE_SOURCES, ats_company_agrees
     if (official_verification_eligible(candidate, result, job.get("company_name"))
-            or ats_company_agrees(job.get("company_name"), result)):
+            or ats_company_agrees(job.get("company_name"), result, snapshot_aliases(job))):
         return ""
     if not result.resolved_company or result.resolved_company_source not in ATS_COMPANY_EVIDENCE_SOURCES:
         return "ownership unverified: ATS-reported company evidence missing"
     return "ownership unverified: ATS-reported company does not exactly match"
+
+
+def snapshot_aliases(job: dict) -> set[str]:
+    """Independently established aliases from the job's registry snapshot (selection only).
+
+    The save boundary re-reads aliases from the registry itself.
+    """
+    snapshot = job.get("employer_registry_snapshot")
+    if not snapshot:
+        return set()
+    from src import employer_ownership_registry as registry
+    from src.enrichment.job_identity import normalize_company_name
+    return registry.authoritative_aliases(normalize_company_name(job.get("company_name")), snapshot=snapshot)
 
 
 def choose_verified_candidate(
@@ -1038,7 +1055,11 @@ def choose_verified_candidate(
         resolved_location=best.result.resolved_location,
         description_result=best.result,
         identity_validation=best.validation,
-        ownership_attestation=("chain" if best.ownership_attested else None),
+        # 'registry': an authoritative registry entry's recorded chain (P1c-2);
+        # the save boundary re-reads that entry. 'chain': proven in this process.
+        ownership_attestation=(None if not best.ownership_attested else
+                               "registry" if (best.candidate.employer_provenance or {}).get("basis")
+                               == REGISTRY_BASIS else "chain"),
     )
 
 
