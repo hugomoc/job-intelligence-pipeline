@@ -169,12 +169,18 @@ class ScopeTests(unittest.TestCase):
                             basis='fetched_corporate_brand_and_published_careers_link',
                             corporate_root='https://widget.com/', corporate_url='https://widget.com/',
                             careers_url=tenant_root, inventory_url=tenant_root, posting_url=POST))
-        with patch.object(enrich_jobs, 'get_connection', side_effect=AssertionError('No DB expected')):
-            for invalid in (replace(parsed, resolved_job_id=None), replace(parsed, resolved_job_id='JR124')):
-                with self.assertRaises(ValueError):
-                    enrich_jobs.save_enrichment_attempt(job(), invalid, official_resolution=found,
-                                                       identity_validation=identity)
-            self.assertTrue(enrich_jobs._validate_official_identity_for_save(job(), parsed, identity, found).accepted)
+        from src.test_enrich_jobs_official_retry import admit_chain_to_registry, with_temp_database
+        def scenario():
+            # P1c-2 4C: the chain is admitted (registry write), then the save-side
+            # requisition/tenant recheck still refuses before any enrichment connection.
+            admit_chain_to_registry(found.employer_provenance, 'Widget')
+            with patch.object(enrich_jobs, 'get_connection', side_effect=AssertionError('No DB expected')):
+                for invalid in (replace(parsed, resolved_job_id=None), replace(parsed, resolved_job_id='JR124')):
+                    with self.assertRaises(ValueError):
+                        enrich_jobs.save_enrichment_attempt(job(), invalid, official_resolution=found,
+                                                           identity_validation=identity)
+                self.assertTrue(enrich_jobs._validate_official_identity_for_save(job(), parsed, identity, found).accepted)
+        with_temp_database(scenario)
 
     def test_application_shell_is_not_actionability(self):
         parsed = extract_job_description_from_html(BREEZY, BREEZY, 200, breezy_html())

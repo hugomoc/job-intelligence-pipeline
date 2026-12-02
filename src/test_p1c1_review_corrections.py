@@ -227,6 +227,8 @@ class SaveTimeAttestationTests(unittest.TestCase):
     def test_genuine_chain_and_legitimate_persisted_reuse_still_succeed(self):
         def scenario():
             job = loaded("owner")
+            from src.test_enrich_jobs_official_retry import admit_chain_to_registry
+            admit_chain_to_registry(chain_proof(), COMPANY)   # P1c-2 4C: as discovery admits it
             result, _, resolution = found(provenance=chain_proof(), attestation="chain")
             save(job, result, resolution)
             self.assertEqual(row("owner")["verified_posting_key_source"], VERIFIED_KEY_SOURCE_EMPLOYER_OWNERSHIP)
@@ -249,7 +251,9 @@ class CrossTenantCollisionTests(unittest.TestCase):
         insert_attempt(key, source="linkedin", status="enriched", official_status=VERIFIED, official_url=url,
                        verified_posting_key=enrich_jobs.verified_posting_key_from_url(url),
                        official_resolved_title=TITLE, official_resolved_company=company)
-        mark_ownership_verified(key)
+        # P1c-2 (approved policy 4): transferable only with a current registry link.
+        from src.test_enrich_jobs_official_retry import link_owner_to_registry
+        link_owner_to_registry(key, company, url, url)
 
     def assert_no_reuse(self, owned_url, alert_url):
         def scenario():

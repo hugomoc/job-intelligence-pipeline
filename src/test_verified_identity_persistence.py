@@ -64,6 +64,9 @@ def ownership_proof(url=ASHBY_URL, company="Optro"):
 
 
 def verified_resolution(url=ASHBY_URL, company="Optro"):
+    # P1c-2 4C: the chain is admitted to the registry, as discovery does before a save.
+    from src.test_enrich_jobs_official_retry import admit_chain_to_registry
+    admit_chain_to_registry(ownership_proof(url, company), company)
     return OfficialJobResolutionResult(
         status="FOUND_VERIFIED", official_job_url=url, official_url_source="employer",
         official_url_resolved_at=VERIFIED_AT, official_url_confidence=1.0,
@@ -179,6 +182,8 @@ class VerifiedIdentityPersistenceTests(unittest.TestCase):
             with self.subTest(url=url):
                 # P1c-1: verification needs the employer's attested ownership of the
                 # tenant (employer-first chain), not an ATS discovery label.
+                from src.test_enrich_jobs_official_retry import admit_chain_to_registry
+                admit_chain_to_registry(ownership_proof(url), "Optro")   # P1c-2 4C: as discovery admits it
                 job, result, resolution = self.resolve_fetched(
                     url, source="employer", employer_provenance=ownership_proof(url))
                 job["record_key"] = f"posting-{index}"
