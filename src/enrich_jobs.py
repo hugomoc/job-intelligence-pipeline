@@ -34,6 +34,7 @@ from src.enrichment.job_description import (
 from src.enrichment.job_identity import (
     JobIdentityValidation,
     location_compatibility,
+    normalize_company_name,
     validate_job_identity,
 )
 from src.enrichment.official_job_resolver import (
@@ -41,6 +42,7 @@ from src.enrichment.official_job_resolver import (
     OFFICIAL_BLOCKED,
     OFFICIAL_ERROR,
     OFFICIAL_FOUND_VERIFIED,
+    OFFICIAL_MATCHED_UNVERIFIED,
     OFFICIAL_NOT_FOUND,
     OFFICIAL_SEARCH_DEFERRED,
     OFFICIAL_INSUFFICIENT_IDENTITY,
@@ -62,6 +64,9 @@ from src.repositories.recommendation_repository import (
     register_exact_posting_identity_function,
 )
 from src.verified_posting_identity import (
+    OwnershipEvidenceError,
+    ats_company_agrees,
+    VERIFIED_KEY_SOURCE_EMPLOYER_OWNERSHIP,
     VERIFIED_KEY_SOURCE_ACCEPTED_DIRECT_CANDIDATE,
     VERIFIED_KEY_SOURCE_DIRECT_ATS_SOURCE,
     VERIFIED_KEY_SOURCE_EMBEDDED_OFFICIAL_DESTINATION,
@@ -71,7 +76,10 @@ from src.verified_posting_identity import (
     VERIFIED_KEY_TRUST_TRUSTED,
     candidate_duplicate_fingerprint,
     description_hash,
+    is_ats_hosted_posting,
     is_known_official_or_ats_url,
+    ownership_chain_supports,
+    same_specific_posting,
     verified_key_metadata_is_trusted,
     verified_posting_key_from_url,
 )
@@ -115,8 +123,14 @@ OFFICIAL_RETRY_STATUSES = {
     OFFICIAL_BLOCKED,
     OFFICIAL_ERROR,
     OFFICIAL_NOT_FOUND,
+    # P1c-1: ownership-unverified matches revisit ownership only after the SAME
+    # existing cooldown; there is no immediate ownership retry loop.
+    OFFICIAL_MATCHED_UNVERIFIED,
 }
 DEFAULT_ENRICHMENT_LIMIT = 25
+# P1c-1: explicitly unverified description provenance, ranked below every
+# independently verified official source (it is not in any verified rank set).
+DESCRIPTION_SOURCE_MATCHED_UNVERIFIED = "matched_unverified_ats"
 ENRICHMENT_DIAGNOSTIC_QUEUE_LIMIT = 10_000
 
 
@@ -143,12 +157,57 @@ def verified_official_description(official_resolution, identity_validation) -> b
                 and identity_validation is not None and identity_validation.accepted)
 
 
+def description_update_covered(update, official_resolution) -> bool:
+    """The validated FOUND_VERIFIED resolution covers THIS fetched posting and text.
+
+    The update must be the resolution's own fetched result: same specific
+    posting (key and tenant scope) as the verified official URL, and the same
+    description. A separately staged description never inherits verification.
+    """
+    fetched = getattr(official_resolution, "description_result", None)
+    return bool(update is not None and fetched is not None
+                and official_resolution.status == OFFICIAL_FOUND_VERIFIED
+                and official_resolution.official_job_url and update.final_url
+                and same_specific_posting(update.final_url, official_resolution.official_job_url)
+                and fetched.final_url and same_specific_posting(fetched.final_url, update.final_url)
+                and fetched.description == update.description)
+
+
+def validate_description_update(job, update, official_resolution, identity_validation,
+                                requested_trusted: bool) -> bool:
+    """Validate an automated description write on its OWN evidence.
+
+    Returns the effective trusted-official privilege (may replace an active
+    user paste) or raises ValueError. Shared by deferred saves and immediate
+    writes. Manual pastes do not pass through here.
+    - Covered by the validated verification: trusted only if requested and the
+      verification itself is trusted (verified_official_description).
+    - Otherwise ordinary rules: accepted identity of this fetched page and, for
+      an ATS-hosted page, exact ATS-reported company. Never trusted.
+    """
+    if description_update_covered(update, official_resolution):
+        return bool(requested_trusted
+                    and verified_official_description(official_resolution, identity_validation))
+    if is_ats_hosted_posting(update.final_url) and not ats_company_agrees(job.get("company_name"), update):
+        # Every unverified recovery path (direct ATS source, embedded
+        # destination, aggregator/known-candidate redirect, search) must carry
+        # the ATS-reported company in exact agreement before a description is kept.
+        raise ValueError("An ownership-unverified ATS description requires exact agreement "
+                         "with the ATS-reported company")
+    if update.status == "enriched" and not validate_enrichment_identity(job, update).accepted:
+        raise ValueError("A description that is not covered by a verification requires its own "
+                         "accepted identity")
+    return False
+
+
 @dataclass(frozen=True)
 class EnrichmentSaveOutcome:
     status: str
     description_updated: bool
     newly_recovered_complete: bool
     newly_verified: bool
+    # Committed transition INTO the matched-but-ownership-unverified status.
+    newly_matched: bool = False
 
 
 @dataclass(frozen=True)
@@ -356,10 +415,126 @@ def trusted_original_identity_key(job):
     return authoritative_verified_key_for_job(job) or None
 
 
+def authoritative_key_url(job, key):
+    """The record's own URL that carries ``key`` (needed for its tenant scope)."""
+    key = str(key or "").strip()
+    if not key:
+        return ""
+    apply_url = str(job.get("apply_url") or "").strip()
+    urls = []
+    if official_status_value(job) == OFFICIAL_FOUND_VERIFIED:
+        urls.append(job.get("official_job_url"))
+    if (stored_candidate_identity_accepted(job)
+            and official_status_value(job) != OFFICIAL_MATCHED_UNVERIFIED):
+        urls.append(job.get("resolved_candidate_url"))
+    urls += [extract_embedded_destination_url(apply_url), apply_url]
+    for url in urls:
+        url = str(url or "").strip()
+        if url and verified_posting_key_from_url(url) == key:
+            return url
+    return ""
+
+
+def scoped_original_identity_key(job, url):
+    """Original-key evidence, only where it names this same specific posting.
+
+    Stored keys carry no tenant: ``icims:5774`` on another iCIMS host, or
+    ``greenhouse:101`` on another board, is a different posting.
+    """
+    original = trusted_original_identity_key(job)
+    if not original or original != verified_posting_key_from_url(url):
+        return original
+    origin = authoritative_key_url(job, original)
+    return original if origin and same_specific_posting(origin, url) else None
+
+
 def trusted_identity_proof(job, result):
     """Compare an independent original identity with the fetched posting key."""
-    return dict(trusted_original_posting_key=trusted_original_identity_key(job),
+    return dict(trusted_original_posting_key=scoped_original_identity_key(job, result.final_url),
                 resolved_posting_key=verified_posting_key_from_url(result.final_url) or None)
+
+
+def ownership_record_supports(record, job, url):
+    """A stored ownership-grade verification of this employer's same specific posting."""
+    record = record or {}
+    key = ownership_grade_verified_key(record)
+    expected = normalize_company_name(job.get("company_name"))
+    # The record's employer is the company its verification resolved; its own
+    # alert name is used only when no resolved company was stored.
+    employer = normalize_company_name(record.get("official_resolved_company") or record.get("company_name") or "")
+    return bool(key and key == verified_posting_key_from_url(url)
+                and expected and employer == expected
+                and same_specific_posting(str(record.get("official_job_url") or ""), url))
+
+
+def load_ownership_record(record_key):
+    """Read the persisted record itself; caller-supplied dictionaries are not evidence."""
+    if not record_key:
+        return None
+    with get_connection() as connection:
+        present = {row[0] for row in connection.execute(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_name IN ('raw_jobs', 'job_enrichment_attempts')").fetchall()}
+        if present != {"raw_jobs", "job_enrichment_attempts"}:
+            return None   # no persisted record can exist (fresh or partial schema)
+        cursor = connection.execute(
+            """
+            SELECT jobs.company_name, attempts.verified_posting_key, attempts.official_job_url,
+                   attempts.official_url_status, attempts.official_resolved_company,
+                   attempts.verified_posting_key_source, attempts.verified_posting_key_trust,
+                   attempts.verified_posting_key_verified_at, attempts.verified_posting_key_confidence,
+                   attempts.official_url_source, attempts.official_resolved_title,
+                   attempts.official_url_validation_reason
+            FROM raw_jobs AS jobs
+            INNER JOIN job_enrichment_attempts AS attempts ON jobs.record_key = attempts.record_key
+            WHERE attempts.record_key = ?
+            """,
+            [str(record_key)],
+        )
+        names = [column[0] for column in cursor.description]
+        values = cursor.fetchone()
+    return dict(zip(names, values)) if values else None
+
+
+def persisted_same_posting_verification(record, url):
+    """``record`` (as persisted) is a trusted FOUND_VERIFIED of this same specific posting."""
+    record = record or {}
+    stored_url = str(record.get("official_job_url") or "").strip()
+    key = str(record.get("verified_posting_key") or "").strip()
+    return bool(official_status_value(record) == OFFICIAL_FOUND_VERIFIED
+                and stored_url and key and stored_verified_key_is_trusted(record)
+                and key == verified_posting_key_from_url(url)
+                and verified_posting_key_from_url(stored_url) == key
+                and same_specific_posting(stored_url, url))
+
+
+def prior_persisted_verification(job, url):
+    """The record's own persisted verification of this same posting, else None.
+
+    Read from the database: verification fields in the caller's job dictionary
+    (possibly stale or fabricated) never establish or preserve a verification.
+    """
+    record = load_ownership_record(job.get("record_key"))
+    return record if persisted_same_posting_verification(record, url) else None
+
+
+def ownership_validated_for_save(job, resolution):
+    """Re-check an ownership claim against its actual evidence at save time.
+
+    'chain': the in-process chain belongs to this employer and covers this exact
+    posting. 'persisted_record': the referenced stored record is ownership-grade
+    for this employer's same specific posting. Nothing else yields ownership.
+    """
+    if resolution is None or resolution.status != OFFICIAL_FOUND_VERIFIED or not resolution.official_job_url:
+        return False
+    url = resolution.official_job_url
+    attestation = getattr(resolution, "ownership_attestation", None)
+    if attestation == "chain":
+        return ownership_chain_supports(resolution.employer_provenance, url, job.get("company_name"))
+    if attestation == "persisted_record":
+        record = load_ownership_record(getattr(resolution, "ownership_record_key", None))
+        return ownership_record_supports(record, job, url)
+    return False
 
 
 def validate_enrichment_identity(
@@ -595,6 +770,9 @@ def load_verified_reuse_candidates(
 
     trusted_candidates: list[dict[str, Any]] = []
     for candidate in rows_as_dicts:
+        # Posting identity only: these rows are also fuzzy-candidate hints that
+        # still require independent source verification. Reuse that confers
+        # verification is restricted to ownership-grade rows (see below).
         authoritative_key = authoritative_verified_key_for_job(candidate)
 
         if not authoritative_key:
@@ -637,10 +815,31 @@ def _compatible_verified_key(
     return derived_key
 
 
+def ownership_grade_verified_key(job: dict[str, Any]) -> str:
+    """Key of a stored verification whose employer ownership was attested.
+
+    Only rows written with VERIFIED_KEY_SOURCE_EMPLOYER_OWNERSHIP qualify. Legacy
+    FOUND_VERIFIED rows, 'employer' labels and other trusted provenance labels
+    remain posting identity and never confer ownership on another posting.
+    """
+    key = str(job.get("verified_posting_key") or "").strip()
+    url = str(job.get("official_job_url") or "").strip()
+    if (key and url and official_status_value(job) == OFFICIAL_FOUND_VERIFIED
+            and str(job.get("verified_posting_key_source") or "").strip() == VERIFIED_KEY_SOURCE_EMPLOYER_OWNERSHIP
+            and stored_verified_key_is_trusted(job)
+            and verified_posting_key_from_url(url) == key):
+        return key
+    return ""
+
+
 def authoritative_verified_key_for_job(
     job: dict[str, Any],
 ) -> str:
-    """Return verified identity from source-independent evidence only."""
+    """Return verified posting identity from source-independent evidence only.
+
+    This is posting identity, not employer ownership: see
+    ownership_grade_verified_key for the ownership-grade subset.
+    """
     from src.job_domains import is_third_party_url, posting_key_can_be_trusted
     explicit_key = str(job.get("verified_posting_key") or "").strip()
     if is_third_party_url(job.get("official_job_url")) or (explicit_key and not posting_key_can_be_trusted(explicit_key)):
@@ -699,6 +898,9 @@ def authoritative_verified_key_for_job(
         resolved_candidate_url
         and is_known_official_or_ats_url(resolved_candidate_url)
         and stored_candidate_identity_accepted(job)
+        # A matched-but-ownership-unverified ATS posting is never a source of
+        # cross-source identity; only the record's own source link may be.
+        and official_status_value(job) != OFFICIAL_MATCHED_UNVERIFIED
     ):
         key = verified_posting_key_from_url(resolved_candidate_url)
 
@@ -953,6 +1155,14 @@ def reuse_verified_description(
             "Verified description reuse requires matching authoritative "
             "posting keys."
         )
+    candidate_url = str(candidate.get("official_job_url") or "")
+    if not same_specific_posting(authoritative_key_url(job, job_key), candidate_url):
+        raise ValueError("Verified description reuse requires the same recruitment scope (tenant), "
+                         "not only the same posting key.")
+    # Re-read the supporting record: the candidate dictionary is not evidence.
+    if not ownership_record_supports(load_ownership_record(candidate.get("record_key")), job, candidate_url):
+        raise OwnershipEvidenceError(
+            "Verified description reuse requires a stored verification with attested employer ownership.")
 
     description = str(candidate.get("description") or "")
     word_count = count_words(description)
@@ -1027,6 +1237,9 @@ def reuse_verified_description(
         resolved_location=result.resolved_location,
         description_result=result,
         identity_validation=validation,
+        # Re-checked at save time against this persisted record.
+        ownership_attestation="persisted_record",
+        ownership_record_key=str(candidate.get("record_key") or "") or None,
     )
 
     save_enrichment_attempt(
@@ -1037,7 +1250,7 @@ def reuse_verified_description(
         identity_validation=validation,
         official_resolution=official_resolution,
         description_update=result,
-        description_update_trusted=True,  # matching authoritative verified posting key
+        description_update_trusted=True,  # matching ownership-grade verified posting key
     )
 
 
@@ -1057,6 +1270,10 @@ def reuse_authoritative_verified_descriptions_before_queue(
     candidates_by_key: dict[str, list[dict[str, Any]]] = {}
 
     for candidate in candidates:
+        # P1c-1: only stored verifications with attested employer ownership may
+        # confer verification on another record; legacy and matched rows may not.
+        if not ownership_grade_verified_key(candidate):
+            continue
         key = str(candidate.get("verified_posting_key") or "").strip()
 
         if not key:
@@ -1074,7 +1291,10 @@ def reuse_authoritative_verified_descriptions_before_queue(
         if not authoritative_key:
             continue
 
-        matches = candidates_by_key.get(authoritative_key, [])
+        job_url = authoritative_key_url(job, authoritative_key)
+        matches = [candidate for candidate in candidates_by_key.get(authoritative_key, [])
+                   if ownership_record_supports(candidate, job, str(candidate.get("official_job_url") or ""))
+                   and same_specific_posting(job_url, str(candidate.get("official_job_url") or ""))]
 
         if not matches:
             continue
@@ -1092,7 +1312,8 @@ def reuse_authoritative_verified_descriptions_before_queue(
                 candidate.get("official_resolved_company")
                 or ""
             ),
-            trusted_original_posting_key=trusted_original_identity_key(job),
+            trusted_original_posting_key=scoped_original_identity_key(
+                job, str(candidate.get("official_job_url") or "")),
             resolved_posting_key=str(candidate.get("verified_posting_key") or ""),
             original_location=str(job.get("location") or ""),
             resolved_location=str(
@@ -1125,9 +1346,8 @@ def prepare_verified_candidate_metadata_before_queue(
     """Run offline authoritative reuse and indexed fuzzy annotation."""
     started = time.monotonic()
     candidates = load_verified_reuse_candidates(minimum_words=minimum_words)
-    from src.enrichment.employer_careers import remember_verified_careers
-    for candidate in candidates:
-        remember_verified_careers(candidate)
+    # P1c-1: stored records no longer seed employer careers proof. Only a chain
+    # attested in this process populates the careers cache; nothing to preload.
     if timing is not None:
         timing["load_verified_candidates_ms"] = round(
             (time.monotonic() - started) * 1000, 1
@@ -1497,6 +1717,10 @@ def load_jobs_to_enrich(
     selected: list[dict[str, Any]] = []
     selected_exact_keys: set[str] = set()
     selected_duplicate_keys: set[str] = set()
+    # P1c-1: a matched-but-unverified job with a complete description is the
+    # lowest priority. It may use an otherwise unfilled slot, never displace an
+    # eligible unresolved job. Ordering among all other candidates is unchanged.
+    complete_matched_backfill: list[tuple[dict[str, Any], str, str]] = []
 
     for job in jobs:
         exact_key = str(
@@ -1555,6 +1779,10 @@ def load_jobs_to_enrich(
             if not needs_description and not needs_official:
                 continue
 
+        if is_complete_matched_job(job):
+            complete_matched_backfill.append((job, exact_key, duplicate_key))
+            continue
+
         job["enrichment_queue_rank"] = len(selected) + 1
         selected.append(job)
         selected_exact_keys.add(exact_key)
@@ -1563,7 +1791,23 @@ def load_jobs_to_enrich(
         if len(selected) >= limit:
             break
 
+    for job, exact_key, duplicate_key in complete_matched_backfill:
+        if len(selected) >= limit:
+            break
+        if deduplicate and (exact_key in selected_exact_keys or duplicate_key in selected_duplicate_keys):
+            continue
+        job["enrichment_queue_rank"] = len(selected) + 1
+        selected.append(job)
+        selected_exact_keys.add(exact_key)
+        selected_duplicate_keys.add(duplicate_key)
+
     return selected
+
+
+def is_complete_matched_job(job: dict[str, Any]) -> bool:
+    """Matched-but-ownership-unverified with a complete stored description."""
+    return (official_status_value(job) == OFFICIAL_MATCHED_UNVERIFIED
+            and description_state(job) == "FULL_JD")
 
 
 def default_enrichment_totals() -> dict[str, int]:
@@ -1809,6 +2053,7 @@ def process_enrichment_batch(
         source = str(job.get("source") or "unknown")
         outcomes = source_outcomes.setdefault(source, dict(
             jobs_processed=0, descriptions_updated=0, newly_recovered_complete=0, newly_verified=0,
+            newly_matched=0,
         ))
         outcomes["jobs_processed"] += 1
         try:
@@ -1845,6 +2090,7 @@ def process_enrichment_batch(
                 outcomes["descriptions_updated"] += updated
                 outcomes["newly_recovered_complete"] += saved.newly_recovered_complete
                 outcomes["newly_verified"] += saved.newly_verified
+                outcomes["newly_matched"] += saved.newly_matched
             updated_count += updated
             totals[stored_status] = totals.get(stored_status, 0) + 1
             log(
@@ -1869,7 +2115,8 @@ def process_enrichment_batch(
             f"| processed {counts['jobs_processed']} "
             f"| descriptions updated {counts['descriptions_updated']} "
             f"| newly complete {counts['newly_recovered_complete']} "
-            f"| newly verified {counts['newly_verified']}")
+            f"| newly verified {counts['newly_verified']} "
+            f"| newly matched (not verified) {counts['newly_matched']}")
     return EnrichmentBatchSummary(
         jobs_selected=len(jobs),
         jobs_processed=processed_count,
@@ -1885,6 +2132,7 @@ def process_enrichment_batch(
 
 def _official_resolution_verified_key_metadata(
     official_resolution: OfficialJobResolutionResult | None,
+    ownership_validated: bool = False,
 ) -> tuple[str | None, str | None, float | None, datetime | None]:
     if (
         not official_resolution
@@ -1903,6 +2151,10 @@ def _official_resolution_verified_key_metadata(
     source = VERIFIED_KEY_SOURCE_OFFICIAL_FOUND_VERIFIED
     if str(official_resolution.official_url_source or "") == "source_redirect":
         source = VERIFIED_KEY_SOURCE_SOURCE_REDIRECT_VERIFIED
+    if ownership_validated:
+        # Only a claim re-checked at save time (ownership_validated_for_save)
+        # produces an ownership-grade key. An attestation string alone does not.
+        source = VERIFIED_KEY_SOURCE_EMPLOYER_OWNERSHIP
 
     return (
         key,
@@ -1967,13 +2219,36 @@ def verified_key_metadata_for_save(
     final_status: str,
     identity_validation: JobIdentityValidation | None,
     official_resolution: OfficialJobResolutionResult | None,
+    ownership_validated: bool = False,
+    preserved_record: dict[str, Any] | None = None,
 ) -> tuple[str | None, str | None, datetime | None, float | None, str | None]:
-    """Return trusted key metadata that is safe to persist for reuse."""
+    """Return trusted key metadata that is safe to persist for reuse.
+
+    ``preserved_record`` is the record's own PERSISTED verification of this same
+    posting (prior_persisted_verification); its metadata is kept exactly.
+    """
     stored_key = str(job.get("verified_posting_key") or "").strip()
+    if preserved_record is not None:
+        # Forward-only preservation: never upgraded or refreshed, and never
+        # taken from the caller's dictionary.
+        return (
+            str(preserved_record.get("verified_posting_key") or "").strip(),
+            str(preserved_record.get("verified_posting_key_source") or "").strip(),
+            as_utc_datetime(preserved_record.get("verified_posting_key_verified_at")),
+            preserved_record.get("verified_posting_key_confidence"),
+            VERIFIED_KEY_TRUST_TRUSTED,
+        )
+    # A matched-but-ownership-unverified ATS posting FOUND BY DISCOVERY OR SEARCH
+    # never yields key evidence, under any provenance label. The record's own
+    # source link or its redirect (official_url_source == "source_redirect")
+    # remains source-specific posting identity; it is never ownership evidence.
+    matched = bool(official_resolution is not None
+                   and official_resolution.status == OFFICIAL_MATCHED_UNVERIFIED
+                   and official_resolution.official_url_source != "source_redirect")
     evidence_candidates = (
-        _official_resolution_verified_key_metadata(official_resolution),
+        _official_resolution_verified_key_metadata(official_resolution, ownership_validated),
         _direct_source_verified_key_metadata(job),
-        _accepted_result_verified_key_metadata(
+        (None, None, None, None) if matched else _accepted_result_verified_key_metadata(
             result=result,
             final_status=final_status,
             identity_validation=identity_validation,
@@ -2015,28 +2290,49 @@ def _validate_official_identity_for_save(
     resolution: OfficialJobResolutionResult | None,
 ) -> JobIdentityValidation | None:
     """Check verified identity before opening a connection or replacing a row."""
+    if resolution is not None and resolution.status == OFFICIAL_MATCHED_UNVERIFIED:
+        return _validate_matched_posting_for_save(job, result, identity_validation, resolution)
     if resolution is None or resolution.status != OFFICIAL_FOUND_VERIFIED:
         return identity_validation
 
     from src.enrichment.verified_identity_recovery import supported_specific_posting_key
 
     url = resolution.official_job_url
-    allow_employer = resolution.official_url_source == "employer" or (
-        official_status_value(job) == OFFICIAL_FOUND_VERIFIED
-        and stored_verified_key_is_trusted(job)
-    )
+    stored_url = str(job.get("official_job_url") or "").strip()
+    # The preservation exception requires the ACTUAL persisted verification of
+    # this same specific posting (re-checked again inside the save transaction).
+    # Read lazily: only when that exception is actually being considered.
+    _prior: list[bool] = []
+
+    def stored_trusted_same_posting() -> bool:
+        if not _prior:
+            # Both are required: the caller's record claims this verification
+            # (a stale dict can only refuse) AND the persisted record confirms it
+            # (a dict alone never establishes or preserves anything).
+            claimed = persisted_same_posting_verification(job, url)
+            _prior.append(claimed and prior_persisted_verification(job, url) is not None)
+        return _prior[0]
+
+    allow_employer = resolution.official_url_source == "employer" or stored_trusted_same_posting()
     try:
         key = supported_specific_posting_key(url, allow_employer=allow_employer)
     except (TypeError, ValueError) as error:
         raise ValueError("Verified official posting URL is malformed") from error
     if not key:
         raise ValueError("Verified official identity requires a specific official posting URL")
+    if is_ats_hosted_posting(url):
+        # Forward-only: a stored verification may re-save its OWN posting
+        # (history is preserved, never upgraded); it cannot vouch for another.
+        if not ownership_validated_for_save(job, resolution) and not stored_trusted_same_posting():
+            raise OwnershipEvidenceError(
+                "Employer ownership of this ATS-hosted posting is not independently attested; "
+                "FOUND_VERIFIED cannot be persisted")
     from src.verified_posting_identity import (
         EMPLOYER_POSTING_HOST_BASIS, employer_posting_path_id, fetched_posting_scope_valid,
     )
     from src.enrichment.employer_careers import remember_verified_careers
     proof = resolution.employer_provenance or job.get('employer_careers_provenance')
-    if not proof and stored_verified_key_is_trusted(job):
+    if not proof and stored_trusted_same_posting():
         proof = remember_verified_careers(job)
     if result.status == 'enriched':
         # These employer candidates must retain their provenance. The shared
@@ -2060,25 +2356,22 @@ def _validate_official_identity_for_save(
             or str(job.get("verified_posting_key_trust") or "").strip().casefold() == "conflict"):
         raise ValueError("Verified posting identity conflicts with existing metadata")
 
-    stored_url = str(job.get("official_job_url") or "").strip()
     if stored_url and official_status_value(job) == OFFICIAL_FOUND_VERIFIED:
         try:
             stored_url_key = verified_posting_key_from_url(stored_url)
         except (TypeError, ValueError) as error:
             raise ValueError("Stored official posting URL is malformed") from error
-        if stored_url_key != key:
+        if stored_url_key != key or not same_specific_posting(stored_url, url):
             raise ValueError("Verified posting identity conflicts with existing official URL")
 
     if result.status == "enriched" and result.final_url:
         result_key = verified_posting_key_from_url(result.final_url)
-        if result_key and result_key != key:
+        if result_key and (result_key != key or not same_specific_posting(result.final_url, url)):
             raise ValueError("Verified posting identity conflicts with fetched posting URL")
 
     # A retrieval failure cannot revoke an independently established matching
-    # identity. It also cannot establish one for an unverified legacy row.
-    if (result.status != "enriched" and stored_key == key
-            and stored_url and official_status_value(job) == OFFICIAL_FOUND_VERIFIED
-            and stored_verified_key_is_trusted(job)):
+    # identity. It also cannot establish one: the persisted record decides.
+    if result.status != "enriched" and stored_trusted_same_posting():
         return None
 
     # Recompute only from resolved posting metadata, never discovery hints or
@@ -2094,13 +2387,52 @@ def _validate_official_identity_for_save(
             result.resolved_location_source
             if result.resolved_location == resolution.resolved_location else None
         ),
-        trusted_original_posting_key=trusted_original_identity_key(job),
+        trusted_original_posting_key=scoped_original_identity_key(job, url),
         resolved_posting_key=key,
     )
     if not validation.accepted:
         raise ValueError("Verified official identity lacks acceptable independent evidence: "
                          + validation.reason)
     return validation
+
+
+def _validate_matched_posting_for_save(
+    job: dict[str, Any],
+    result: JobDescriptionResult,
+    identity_validation: JobIdentityValidation | None,
+    resolution: OfficialJobResolutionResult,
+) -> JobIdentityValidation | None:
+    """A matched posting: same job on an ATS posting, ownership not attested."""
+    from src.enrichment.verified_identity_recovery import supported_specific_posting_key
+    from src.verified_posting_identity import (
+        ats_company_agrees, fetched_posting_scope_valid, is_ats_hosted_posting,
+    )
+    fetched = resolution.description_result or result
+    url = fetched.final_url or ""
+    if resolution.official_job_url:
+        raise ValueError("A matched-but-unverified posting cannot carry an official URL")
+    if (not is_ats_hosted_posting(url) or not supported_specific_posting_key(url)
+            or not fetched_posting_scope_valid(url, fetched, None)):
+        raise ValueError("A matched posting requires a specific ATS-hosted posting URL")
+    if not ats_company_agrees(job.get("company_name"), fetched):
+        raise ValueError("A matched posting requires exact agreement with the ATS-reported company")
+    validations = [v for v in (identity_validation, resolution.identity_validation) if v is not None]
+    if not validations or any(not v.accepted for v in validations):
+        raise ValueError("Rejected identity cannot persist a matched posting")
+    return identity_validation or resolution.identity_validation
+
+
+def matched_posting_invalidated(result, final_status, matched_url):
+    """Credible evidence against a stored matched posting (not a transient failure).
+
+    The same posting was refetched and rejected (identity/company), or the same
+    posting is gone (HTTP 404/410). Search deferral, blocks, timeouts and
+    'nothing found' are not invalidation.
+    """
+    if final_status == "resolution_rejected":
+        return True
+    same = bool(matched_url and result.final_url and same_specific_posting(result.final_url, matched_url))
+    return same and result.http_status in {404, 410}
 
 
 def save_enrichment_attempt(
@@ -2116,6 +2448,25 @@ def save_enrichment_attempt(
     identity_validation = _validate_official_identity_for_save(
         job, result, identity_validation, official_resolution,
     )
+    found_verified = bool(official_resolution and official_resolution.status == OFFICIAL_FOUND_VERIFIED)
+    # A transient failure (no fetched identity this time) only preserves; it
+    # never writes or upgrades an ownership label.
+    ownership_validated = (identity_validation is not None
+                           and ownership_validated_for_save(job, official_resolution))
+    # Preservation basis: FOUND_VERIFIED through a transient failure, or on an
+    # ATS-hosted posting without validated ownership. Only the record's own
+    # persisted verification of this same posting may be preserved.
+    preservation = bool(found_verified and (identity_validation is None or (
+        not ownership_validated and is_ats_hosted_posting(official_resolution.official_job_url))))
+    preserved_record = (prior_persisted_verification(job, official_resolution.official_job_url)
+                        if preservation else None)
+    if preservation and preserved_record is None:
+        raise OwnershipEvidenceError("No persisted verification of this same posting to preserve; "
+                                     "FOUND_VERIFIED cannot be established here")
+    if description_update is not None:
+        description_update_trusted = validate_description_update(
+            job, description_update, official_resolution, identity_validation, description_update_trusted)
+    description_covered = description_update_covered(description_update, official_resolution)
     previous_attempt_count = int(
         job.get("attempt_count") or 0
     )
@@ -2148,16 +2499,9 @@ def save_enrichment_attempt(
         final_status=final_status,
         identity_validation=identity_validation,
         official_resolution=official_resolution,
+        ownership_validated=ownership_validated,
+        preserved_record=preserved_record,
     )
-    if (official_resolution and official_resolution.status == OFFICIAL_FOUND_VERIFIED
-            and identity_validation is None):
-        # The guard permits absent validation only when preserving an existing
-        # exact trusted identity through a transient retrieval failure.
-        verified_posting_key = str(job.get("verified_posting_key") or "").strip()
-        verified_posting_key_source = job.get("verified_posting_key_source")
-        verified_posting_key_verified_at = as_utc_datetime(job.get("verified_posting_key_verified_at"))
-        verified_posting_key_confidence = job.get("verified_posting_key_confidence")
-        verified_posting_key_trust = job.get("verified_posting_key_trust")
     if official_resolution and official_resolution.status == OFFICIAL_FOUND_VERIFIED:
         if (verified_posting_key != verified_posting_key_from_url(official_resolution.official_job_url)
                 or not verified_key_metadata_is_trusted(
@@ -2171,7 +2515,7 @@ def save_enrichment_attempt(
     # An unsuccessful official search did not supply this description.
     # Keep the fetched source's extraction provenance instead of incorrectly
     # labelling a source-page JD as "search".
-    if official_resolution and official_resolution.status == OFFICIAL_FOUND_VERIFIED:
+    if found_verified and (description_update is None or description_covered):
         # Preserve the explicit trusted provenance marker used by verified
         # direct refetches and other authoritative reuse paths.
         description_source = (
@@ -2179,6 +2523,10 @@ def save_enrichment_attempt(
             or official_resolution.official_url_source
             or result.extraction_method
         )
+    elif (official_resolution and official_resolution.status == OFFICIAL_MATCHED_UNVERIFIED
+            and description_update is not None):
+        # Explicitly unverified provenance: never ranked as official evidence.
+        description_source = DESCRIPTION_SOURCE_MATCHED_UNVERIFIED
     else:
         # A failed official search never supplied a newly saved source JD.
         description_source = (
@@ -2192,6 +2540,23 @@ def save_enrichment_attempt(
     from src.description_attachment import (
         ensure_attachment_table, supersede_attachment, unverified_write_guard_sql,
     )
+    official_values = [
+        getattr(official_resolution, field) if official_resolution else None
+        for field in ("official_job_url", "status", "official_url_source", "official_url_resolved_at",
+                      "official_url_confidence", "official_url_validation_reason", "resolved_title",
+                      "resolved_company", "resolved_location")
+    ]
+    key_values = [verified_posting_key, verified_posting_key_source, verified_posting_key_verified_at,
+                  verified_posting_key_confidence, verified_posting_key_trust]
+    # Attempt columns that carry the matched posting's evidence (the matched URL
+    # lives in final_url; the UI reads it as resolved_candidate_url).
+    attempt_evidence = [
+        result.final_url, result.resolved_title, result.resolved_company, result.resolved_location,
+        identity_validation.confidence if identity_validation else None,
+        identity_validation.title_similarity if identity_validation else None,
+        identity_validation.company_similarity if identity_validation else None,
+        identity_validation.reason if identity_validation else None,
+    ]
     description_updated = newly_recovered_complete = False
     with get_connection() as connection:
         if description_update is not None:
@@ -2199,10 +2564,57 @@ def save_enrichment_attempt(
         connection.execute("BEGIN TRANSACTION")
         try:
             previous_official = connection.execute(
-                "SELECT official_url_status FROM job_enrichment_attempts WHERE record_key = ?",
+                """SELECT official_url_status, official_job_url, official_url_source,
+                          official_url_resolved_at, official_url_confidence,
+                          official_url_validation_reason, official_resolved_title,
+                          official_resolved_company, official_resolved_location,
+                          verified_posting_key, verified_posting_key_source,
+                          verified_posting_key_verified_at, verified_posting_key_confidence,
+                          verified_posting_key_trust,
+                          final_url, resolved_candidate_title, resolved_candidate_company,
+                          resolved_candidate_location, identity_confidence, title_similarity,
+                          company_similarity, identity_validation_reason, description_source
+                   FROM job_enrichment_attempts WHERE record_key = ?""",
                 [job["record_key"]],
             ).fetchone()
             previous_official_status = previous_official[0] if previous_official else None
+            if (official_resolution is not None
+                    and official_resolution.status == OFFICIAL_MATCHED_UNVERIFIED
+                    and official_status_value({"official_url_status": previous_official_status})
+                    == OFFICIAL_FOUND_VERIFIED):
+                # Forward-only: never demote or rewrite a stored verification.
+                # Read in this transaction, so a concurrent verification wins.
+                official_values = [previous_official[1], previous_official[0], *previous_official[2:9]]
+                key_values = list(previous_official[9:14])
+            elif preservation:
+                # Re-check the prior state INSIDE the transaction: only the
+                # record's own persisted verification of this same posting is
+                # preserved, with its persisted provenance and timestamps.
+                prior = dict(official_url_status=previous_official[0] if previous_official else None,
+                             official_job_url=previous_official[1] if previous_official else None,
+                             verified_posting_key=previous_official[9] if previous_official else None,
+                             verified_posting_key_source=previous_official[10] if previous_official else None,
+                             verified_posting_key_trust=previous_official[13] if previous_official else None)
+                if not persisted_same_posting_verification(prior, official_resolution.official_job_url):
+                    raise OwnershipEvidenceError("The persisted verification changed before this save")
+                official_values = [previous_official[1], previous_official[0], *previous_official[2:9]]
+                key_values = list(previous_official[9:14])
+            elif (official_status_value({"official_url_status": previous_official_status})
+                    == OFFICIAL_MATCHED_UNVERIFIED
+                    and (official_resolution is None
+                         or official_resolution.status not in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED})
+                    and not matched_posting_invalidated(result, final_status, previous_official[14])):
+                # A transient unsuccessful ownership retry (deferred search,
+                # blocked/failed fetch, nothing found) does not erase the matched
+                # posting, its description or its lowest-priority treatment. The
+                # cooldown restarts from this attempt; budgets are unchanged.
+                retried_at = (official_resolution.official_url_resolved_at
+                              if official_resolution is not None else previous_official[3])
+                official_values = [previous_official[1], previous_official[0], previous_official[2], retried_at,
+                                   *previous_official[4:9]]
+                key_values = list(previous_official[9:14])
+                attempt_evidence = list(previous_official[14:22])
+                description_source = previous_official[22]
             persisted_official_status = connection.execute(
                 """
                 INSERT OR REPLACE INTO job_enrichment_attempts (
@@ -2261,85 +2673,15 @@ def save_enrichment_attempt(
                     job["record_key"],
                     job["source"],
                     result.requested_url,
-                    result.final_url,
+                    attempt_evidence[0],
                     final_status,
                     result.http_status,
                     result.extraction_method,
                     result.word_count,
                     final_error,
-                    result.resolved_title,
-                    result.resolved_company,
-                    result.resolved_location,
-                    (
-                        identity_validation.confidence
-                        if identity_validation
-                        else None
-                    ),
-                    (
-                        identity_validation.title_similarity
-                        if identity_validation
-                        else None
-                    ),
-                    (
-                        identity_validation.company_similarity
-                        if identity_validation
-                        else None
-                    ),
-                    (
-                        identity_validation.reason
-                        if identity_validation
-                        else None
-                    ),
-                    (
-                        official_resolution.official_job_url
-                        if official_resolution
-                        else None
-                    ),
-                    (
-                        official_resolution.status
-                        if official_resolution
-                        else None
-                    ),
-                    (
-                        official_resolution.official_url_source
-                        if official_resolution
-                        else None
-                    ),
-                    (
-                        official_resolution.official_url_resolved_at
-                        if official_resolution
-                        else None
-                    ),
-                    (
-                        official_resolution.official_url_confidence
-                        if official_resolution
-                        else None
-                    ),
-                    (
-                        official_resolution.official_url_validation_reason
-                        if official_resolution
-                        else None
-                    ),
-                    (
-                        official_resolution.resolved_title
-                        if official_resolution
-                        else None
-                    ),
-                    (
-                        official_resolution.resolved_company
-                        if official_resolution
-                        else None
-                    ),
-                    (
-                        official_resolution.resolved_location
-                        if official_resolution
-                        else None
-                    ),
-                    verified_posting_key,
-                    verified_posting_key_source,
-                    verified_posting_key_verified_at,
-                    verified_posting_key_confidence,
-                    verified_posting_key_trust,
+                    *attempt_evidence[1:],
+                    *official_values,
+                    *key_values,
                     stored_description_hash,
                     description_source,
                     posting_status,
@@ -2400,6 +2742,11 @@ def save_enrichment_attempt(
         newly_verified=(
             persisted_official_status == OFFICIAL_FOUND_VERIFIED
             and official_status_value({"official_url_status": previous_official_status}) != OFFICIAL_FOUND_VERIFIED
+        ),
+        newly_matched=(
+            persisted_official_status == OFFICIAL_MATCHED_UNVERIFIED
+            and official_status_value({"official_url_status": previous_official_status})
+            != OFFICIAL_MATCHED_UNVERIFIED
         ),
     )
 
@@ -2541,6 +2888,14 @@ def verify_known_official_candidate(
         and identity_validation.accepted
     )
 
+    # The historical candidate is the same posting only with the same tenant:
+    # a bare key (e.g. icims:5774) on another tenant is a different posting.
+    candidate_url = str(job.get("known_official_candidate_url") or "").strip()
+    source_url = authoritative_key_url(job, source_key) or str(source_result.final_url or "").strip()
+    if source_key == candidate_key and not (candidate_url and source_url
+                                            and same_specific_posting(source_url, candidate_url)):
+        candidate_key = ""
+
     if source_key != candidate_key:
         job["verified_posting_key"] = source_key
         job["description_source"] = "source_verified"
@@ -2552,25 +2907,12 @@ def verify_known_official_candidate(
                 verified_key=source_key,
             )
 
-        official_resolution = OfficialJobResolutionResult(
-            status=OFFICIAL_FOUND_VERIFIED,
-            official_job_url=source_result.final_url or job["apply_url"],
-            official_url_source="source_redirect",
-            official_url_resolved_at=datetime.now(timezone.utc),
-            official_url_confidence=identity_validation.confidence,
-            official_url_validation_reason=(
-                "source resolved to a different verified posting"
-            ),
-            resolved_title=source_result.resolved_title,
-            resolved_company=source_result.resolved_company,
-            resolved_location=source_result.resolved_location,
-            description_result=source_result,
-            identity_validation=identity_validation,
-        )
         return KnownCandidateVerification(
             state=KNOWN_CANDIDATE_DIFFERENT_VERIFIED_POSTING,
             verified_key=source_key,
-            official_resolution=official_resolution,
+            official_resolution=_source_redirect_match(
+                job, source_result, identity_validation,
+                "source resolved to a different posting"),
         )
 
     job["verified_posting_key"] = source_key
@@ -2588,15 +2930,35 @@ def verify_known_official_candidate(
             verified_key=source_key,
         )
 
-    official_resolution = OfficialJobResolutionResult(
-        status=OFFICIAL_FOUND_VERIFIED,
-        official_job_url=source_result.final_url or job["apply_url"],
+    return KnownCandidateVerification(
+        state=KNOWN_CANDIDATE_MATCH_VERIFIED,
+        verified_key=source_key,
+        official_resolution=_source_redirect_match(
+            job, source_result, identity_validation,
+            "new source record independently resolved to known posting key"),
+    )
+
+
+def _source_redirect_match(job, source_result, identity_validation, reason):
+    """A source link/redirect identifies the posting; it never proves ownership.
+
+    P1c-1: an ATS-hosted destination with exact ATS-reported company agreement
+    becomes a matched-but-unverified posting; anything else yields no official
+    resolution (normal processing continues). Never FOUND_VERIFIED.
+    """
+    from src.enrichment.verified_identity_recovery import supported_specific_posting_key
+    from src.verified_posting_identity import ats_company_agrees, is_ats_hosted_posting
+    url = source_result.final_url or ""
+    if not (is_ats_hosted_posting(url) and supported_specific_posting_key(url)
+            and ats_company_agrees(job.get("company_name"), source_result)):
+        return None
+    return OfficialJobResolutionResult(
+        status=OFFICIAL_MATCHED_UNVERIFIED,
+        official_job_url=None,
         official_url_source="source_redirect",
         official_url_resolved_at=datetime.now(timezone.utc),
         official_url_confidence=identity_validation.confidence,
-        official_url_validation_reason=(
-            "new source record independently resolved to known official key"
-        ),
+        official_url_validation_reason=reason + "; employer ownership not independently established",
         resolved_title=source_result.resolved_title,
         resolved_company=source_result.resolved_company,
         resolved_location=source_result.resolved_location,
@@ -2604,15 +2966,23 @@ def verify_known_official_candidate(
         identity_validation=identity_validation,
     )
 
-    return KnownCandidateVerification(
-        state=KNOWN_CANDIDATE_MATCH_VERIFIED,
-        verified_key=source_key,
-        official_resolution=official_resolution,
-    )
-
 
 def trusted_known_official_description_url(job: dict[str, Any]) -> bool:
-    """Require exact URL identity plus persisted verification provenance."""
+    """Require exact URL identity plus PERSISTED verification provenance.
+
+    Verification fields are read from the stored record, not the caller's
+    dictionary; the URL to refresh must be that record's same specific posting.
+    """
+    url = str(job.get("official_job_url") or "").strip()
+    persisted = load_ownership_record(job.get("record_key"))
+    if not persisted or not url or not same_specific_posting(
+            str(persisted.get("official_job_url") or ""), url):
+        return False
+    verification_fields = ("official_url_status", "official_job_url", "official_url_source",
+                           "official_resolved_company", "official_resolved_title",
+                           "official_url_validation_reason", "verified_posting_key",
+                           "verified_posting_key_source", "verified_posting_key_trust")
+    job = dict(job, **{field: persisted.get(field) for field in verification_fields})
     url = str(job.get("official_job_url") or "").strip()
     key = verified_posting_key_from_url(url)
     return bool(official_status_value(job) == OFFICIAL_FOUND_VERIFIED
@@ -2652,8 +3022,11 @@ def fetch_verified_official_description(
         )
         if result.status == "enriched":
             validation = validate_enrichment_identity(job, result)
+            # Same specific posting: key AND tenant scope. iCIMS/Greenhouse keys
+            # carry no tenant, so a redirect to another tenant is a conflict.
             exact = (is_known_official_or_ats_url(result.final_url or "")
-                     and verified_posting_key_from_url(result.final_url or "") == key)
+                     and verified_posting_key_from_url(result.final_url or "") == key
+                     and same_specific_posting(result.final_url or "", url))
             if not exact:
                 from dataclasses import replace
                 validation = replace(validation, accepted=False, confidence=0.0,
@@ -2757,7 +3130,9 @@ def process_enrichment_job(
     pending_description: JobDescriptionResult | None = None
     pending_description_trusted = False
 
-    def apply_or_stage(candidate: JobDescriptionResult, *, trusted_official: bool = False) -> bool:
+    def apply_or_stage(candidate: JobDescriptionResult, *, trusted_official: bool = False,
+                       resolution: OfficialJobResolutionResult | None = None,
+                       validation: JobIdentityValidation | None = None) -> bool:
         # trusted_official: an identity-verified (FOUND_VERIFIED) official
         # description; only it may replace an active user-pasted description.
         nonlocal pending_description, pending_description_trusted
@@ -2769,6 +3144,16 @@ def process_enrichment_job(
                 pending_description = candidate
                 pending_description_trusted = trusted_official
             return True
+        # Immediate writes enforce the same boundary as a deferred save BEFORE
+        # writing: the official/matched guard and the description's own evidence.
+        try:
+            if resolution is not None and resolution.status in {
+                    OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}:
+                validation = _validate_official_identity_for_save(job, candidate, validation, resolution)
+            trusted_official = validate_description_update(job, candidate, resolution, validation,
+                                                           trusted_official)
+        except ValueError:
+            return False
         return update_job_description(job, candidate, trusted_official=trusted_official)
 
     if needs_description and result.status == "enriched":
@@ -2783,6 +3168,15 @@ def process_enrichment_job(
                 "Resolved candidate rejected: "
                 f"{identity_validation.reason}"
             )
+        elif (is_ats_hosted_posting(result.final_url)
+              and not ats_company_agrees(job.get("company_name"), result)):
+            # The source link reached an ATS posting whose ownership is not
+            # established: the same exact-company rule as every other recovery
+            # path applies BEFORE anything is staged. A missing company is
+            # insufficient; the alert's own company is not evidence.
+            stored_status = "resolution_rejected"
+            stored_error = ("Resolved candidate rejected: ownership unverified: "
+                            "ATS-reported company evidence missing or not an exact match")
         else:
             updated = apply_or_stage(result)
 
@@ -2816,7 +3210,8 @@ def process_enrichment_job(
         stored_status = result.status
         stored_error = result.error_message
         updated = apply_or_stage(result, trusted_official=verified_official_description(
-            official_resolution, identity_validation))
+            official_resolution, identity_validation), resolution=official_resolution,
+            validation=identity_validation)
 
         if not updated:
             stored_status = "not_improved"
@@ -2846,21 +3241,28 @@ def process_enrichment_job(
             )
 
         if (
-            official_resolution.status == OFFICIAL_FOUND_VERIFIED
+            official_resolution.status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}
             and official_resolution.description_result is not None
         ):
+            # A matched description is retained under the ordinary improvement
+            # rule only; it never gets the verified-official replacement
+            # privilege (verified_official_description requires FOUND_VERIFIED).
             result = official_resolution.description_result
             identity_validation = official_resolution.identity_validation
             stored_status = result.status
             stored_error = result.error_message
             updated = apply_or_stage(result, trusted_official=verified_official_description(
-                official_resolution, identity_validation))
+                official_resolution, identity_validation), resolution=official_resolution,
+                validation=identity_validation)
 
             if not updated:
                 stored_status = "not_improved"
                 stored_error = (
                     "The verified official description was not longer than "
                     "the existing description."
+                    if official_resolution.status == OFFICIAL_FOUND_VERIFIED else
+                    USER_PASTED_RETAINED if job.get("manual_description_active") else
+                    "The matched posting description was not an improvement on the existing description."
                 )
 
     return EnrichmentProcessingResult(

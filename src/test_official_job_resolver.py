@@ -21,6 +21,7 @@ from src.enrichment.official_job_resolver import (
     OFFICIAL_AMBIGUOUS,
     OFFICIAL_BLOCKED,
     OFFICIAL_FOUND_VERIFIED,
+    OFFICIAL_MATCHED_UNVERIFIED,
     OFFICIAL_NOT_FOUND,
     OfficialJobResolutionResult,
     resolve_official_job,
@@ -161,10 +162,25 @@ def test_lensa_generic_page_falls_back_to_official_job() -> None:
     ) as client:
         resolution = resolve_official_job(lensa_job(), client)
 
-    assert resolution.status == OFFICIAL_FOUND_VERIFIED
-    assert resolution.official_job_url == official_url
+    # P1c-1: a search-found Greenhouse posting matches the alert (exact
+    # ATS-reported company) but its tenant ownership is not attested: the
+    # description is retained as a matched posting, never an official URL.
+    assert resolution.status == OFFICIAL_MATCHED_UNVERIFIED
+    assert resolution.official_job_url is None
     assert resolution.description_result is not None
+    assert resolution.description_result.final_url == official_url
     assert resolution.description_result.word_count >= 80
+
+
+# Independently attested ownership (P1c-1): a generated corporate root with
+# matching structured organization data publishes a link to this exact tenant.
+SEISMIC_OWNERSHIP_PROOF = {
+    "company": "seismic", "basis": "fetched_corporate_brand_and_published_careers_link",
+    "root_source": "generated", "corporate_root": "https://seismic.com/",
+    "corporate_url": "https://seismic.com/", "careers_url": "https://boards.greenhouse.io/seismic",
+    "inventory_url": "https://boards.greenhouse.io/seismic",
+    "posting_url": "https://boards.greenhouse.io/seismic/jobs/123",
+}
 
 
 def test_source_apply_url_is_preserved_when_official_url_is_stored() -> None:
@@ -218,7 +234,7 @@ def test_source_apply_url_is_preserved_when_official_url_is_stored() -> None:
             official = OfficialJobResolutionResult(
                 status=OFFICIAL_FOUND_VERIFIED,
                 official_job_url="https://boards.greenhouse.io/seismic/jobs/123",
-                official_url_source="greenhouse",
+                official_url_source="employer",
                 official_url_resolved_at=datetime.now(timezone.utc),
                 official_url_confidence=1.0,
                 official_url_validation_reason="identity accepted",
@@ -227,6 +243,8 @@ def test_source_apply_url_is_preserved_when_official_url_is_stored() -> None:
                 resolved_location="Remote",
                 description_result=result,
                 identity_validation=accepted_validation(),
+                employer_provenance=SEISMIC_OWNERSHIP_PROOF,
+                ownership_attestation="chain",
             )
 
             save_enrichment_attempt(
@@ -503,6 +521,8 @@ def test_dynamic_candidate_fetch_can_verify_official_job() -> None:
             error_message=None,
             resolved_title="Senior Analytics Engineer",
             resolved_company="Seismic",
+            # As the production browser extraction reports for JobPosting JSON-LD.
+            resolved_company_source="jobposting_json_ld",
             resolved_location="Remote",
         )
 
@@ -527,7 +547,9 @@ def test_dynamic_candidate_fetch_can_verify_official_job() -> None:
     finally:
         official_resolver.fetch_dynamic_job_description = original_dynamic_fetch
 
-    assert resolution.status == OFFICIAL_FOUND_VERIFIED
+    # P1c-1: the browser fetch still recovers the description; the search-found
+    # tenant is ownership-unverified, so the result is matched, not verified.
+    assert resolution.status == OFFICIAL_MATCHED_UNVERIFIED
     assert resolution.description_result is not None
     assert resolution.description_result.extraction_method == "playwright_json_ld"
 
@@ -707,6 +729,244 @@ def test_s2_bask_verifies_via_employer_chain_when_search_returns_nothing() -> No
     assert requests.count(BASK_POST) == 1
 
 
+# P1b (approved P1a contract): employer ownership and posting identity are
+# separate decisions. These run the real resolver, ATS adapters, fetch and
+# identity code over mocked HTTP; only live search and browser fetches are
+# replaced. "Matched" postings may pass identity, but without independent
+# ownership proof they must not become FOUND_VERIFIED official postings.
+P1B_COMPANY = "Acme Analytics"
+P1B_TITLE = "Senior Data Engineer"
+P1B_SLUG = "acmeanalytics"  # first company_slug_candidates() guess for the company
+P1B_ROOT = "https://acmeanalytics.com/"  # generated corporate root for the company
+P1B_GH_BOARD = f"https://job-boards.greenhouse.io/{P1B_SLUG}"
+P1B_GH_API = f"https://boards-api.greenhouse.io/v1/boards/{P1B_SLUG}/jobs?content=true"
+P1B_GH_POST = f"{P1B_GH_BOARD}/jobs/101"
+P1B_LEVER_POST = f"https://jobs.lever.co/{P1B_SLUG}/aaaaaaaa-0000-4000-8000-000000000001"
+P1B_ASHBY_POST = f"https://jobs.ashbyhq.com/{P1B_SLUG}/bbbbbbbb-0000-4000-8000-000000000002"
+P1B_SR_POST = f"https://jobs.smartrecruiters.com/{P1B_SLUG}/744000012345678"
+P1B_WORKDAY_POST = ("https://acme.wd5.myworkdayjobs.com/en-US/External/job/Remote-USA/"
+                    "Senior-Data-Engineer_R12345")
+
+
+def p1b_posting_html(title: str = P1B_TITLE, company: str | None = P1B_COMPANY) -> str:
+    """ATS-hosted posting whose structured data is the ATS-reported company."""
+    node = {"@context": "https://schema.org", "@type": "JobPosting", "title": title,
+            "jobLocation": {"@type": "Place", "address": {"addressLocality": "Remote", "addressCountry": "US"}},
+            "description": DESCRIPTION * 2}
+    if company is not None:
+        node["hiringOrganization"] = {"@type": "Organization", "name": company}
+    return f"<html><head><script type='application/ld+json'>{json.dumps(node)}</script></head></html>"
+
+
+def p1b_guessed_tenant_routes(provider: str, post_html: str | None = None) -> dict:
+    """Public list API for the slug the adapter guesses, plus the posting page."""
+    post_html = post_html or p1b_posting_html()
+    apis = {
+        "greenhouse": (P1B_GH_API, {"jobs": [{"id": 101, "title": P1B_TITLE, "absolute_url": P1B_GH_POST,
+                                              "location": {"name": "Remote"}}]}, P1B_GH_POST),
+        "lever": (f"https://api.lever.co/v0/postings/{P1B_SLUG}?mode=json",
+                  [{"id": P1B_LEVER_POST.rsplit("/", 1)[1], "text": P1B_TITLE, "hostedUrl": P1B_LEVER_POST,
+                    "categories": {"location": "Remote"}}], P1B_LEVER_POST),
+        "ashby": (f"https://api.ashbyhq.com/posting-api/job-board/{P1B_SLUG}",
+                  {"jobs": [{"id": P1B_ASHBY_POST.rsplit("/", 1)[1], "title": P1B_TITLE, "jobUrl": P1B_ASHBY_POST,
+                             "location": "Remote"}]}, P1B_ASHBY_POST),
+        "smartrecruiters": (f"https://api.smartrecruiters.com/v1/companies/{P1B_SLUG}/postings",
+                            {"content": [{"id": "744000012345678", "name": P1B_TITLE,
+                                          "location": {"city": "Remote"}}]}, P1B_SR_POST),
+    }
+    api, payload, post = apis[provider]
+    return {api: payload, post: post_html}
+
+
+def p1b_job(**fields) -> dict:
+    return {"record_key": "p1b", "source": "linkedin", "title": P1B_TITLE, "company_name": P1B_COMPANY,
+            "location": "Remote", "apply_url": "https://www.linkedin.com/jobs/view/4400000001/", **fields}
+
+
+def p1b_resolve(routes: dict, *, search_urls=(), **job_fields) -> tuple[OfficialJobResolutionResult, dict, list]:
+    from src.enrichment import employer_careers
+    from src.enrichment.ats import ATS_DISCOVERY_CACHE
+    from src.enrichment.ats.base import OfficialJobCandidate
+    employer_careers.CAREERS_CACHE.clear()
+    ATS_DISCOVERY_CACHE.clear()
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        body = routes.get(str(request.url))
+        if body is None:
+            return httpx.Response(404, request=request)
+        if isinstance(body, str):
+            return httpx.Response(200, text=body, headers={"content-type": "text/html"}, request=request)
+        return httpx.Response(200, json=body, request=request)
+
+    def fake_search(searched_job, _client, provider=None):
+        # Same labelling as the real search path: ATS hosts carry the provider name.
+        return [OfficialJobCandidate(url, P1B_TITLE, official_resolver.ats_type_for_url(url) or "search")
+                for url in search_urls]
+
+    job = p1b_job(**job_fields)
+    with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True) as client, \
+            patch.object(official_resolver, "search_candidates", side_effect=fake_search), \
+            patch.object(official_resolver, "fetch_dynamic_job_description", return_value=None):
+        result = resolve_official_job(job, client)
+    return result, job, requests
+
+
+def p1b_assert_not_verified_official(result: OfficialJobResolutionResult, label: str) -> None:
+    assert result.status != OFFICIAL_FOUND_VERIFIED, (
+        f"{label}: ownership-unverified ATS posting became FOUND_VERIFIED "
+        f"(source={result.official_url_source}, url={result.official_job_url})")
+
+
+def p1b_assert_matched_description(result: OfficialJobResolutionResult, url: str, label: str) -> None:
+    """P1c-1 positive: a usable description retained as a matched posting.
+
+    Company evidence here is the ATS-hosted JobPosting.hiringOrganization, which
+    the existing extraction already reports for these providers (observed on
+    retained verified rows: Greenhouse, Lever, Ashby, SmartRecruiters, Workday,
+    iCIMS). No provider response field is invented.
+    """
+    assert result.status == OFFICIAL_MATCHED_UNVERIFIED, f"{label}: {result.status}"
+    assert result.official_job_url is None, label
+    assert result.description_result is not None and result.description_result.final_url == url, label
+    assert result.description_result.word_count >= 80, label
+    assert result.description_result.resolved_company_source == "jobposting_json_ld", label
+
+
+def test_p1b_guessed_greenhouse_tenant_is_not_verified_official() -> None:
+    result, _, requests = p1b_resolve(p1b_guessed_tenant_routes("greenhouse"))
+    assert P1B_GH_API in requests  # the adapter guessed the tenant from the company name
+    p1b_assert_not_verified_official(result, "guessed Greenhouse tenant")
+    p1b_assert_matched_description(result, P1B_GH_POST, "guessed Greenhouse tenant")
+
+
+def test_p1b_guessed_lever_tenant_is_not_verified_official() -> None:
+    result, _, _ = p1b_resolve(p1b_guessed_tenant_routes("lever"))
+    p1b_assert_not_verified_official(result, "guessed Lever tenant")
+    p1b_assert_matched_description(result, P1B_LEVER_POST, "guessed Lever tenant")
+
+
+def test_p1b_guessed_ashby_tenant_is_not_verified_official() -> None:
+    result, _, _ = p1b_resolve(p1b_guessed_tenant_routes("ashby"))
+    p1b_assert_not_verified_official(result, "guessed Ashby tenant")
+    p1b_assert_matched_description(result, P1B_ASHBY_POST, "guessed Ashby tenant")
+
+
+def test_p1b_guessed_smartrecruiters_tenant_is_not_verified_official() -> None:
+    result, _, _ = p1b_resolve(p1b_guessed_tenant_routes("smartrecruiters"))
+    p1b_assert_not_verified_official(result, "guessed SmartRecruiters tenant")
+    p1b_assert_matched_description(result, P1B_SR_POST, "guessed SmartRecruiters tenant")
+
+
+def test_p1b_search_discovered_ats_tenant_is_not_verified_official() -> None:
+    other = "https://job-boards.greenhouse.io/unrelatedtenant/jobs/555"
+    result, job, _ = p1b_resolve({other: p1b_posting_html()}, search_urls=[other])
+    traces = [t for t in job["candidate_validation_trace"] if t["url"] == other]
+    assert traces and traces[0]["official_url_source"] == "greenhouse"  # search hit labelled by provider
+    p1b_assert_not_verified_official(result, "search-discovered Greenhouse tenant")
+    p1b_assert_matched_description(result, other, "search-discovered Greenhouse tenant")
+
+
+def test_p1b_search_discovered_workday_tenant_is_not_verified_official() -> None:
+    result, _, _ = p1b_resolve({P1B_WORKDAY_POST: p1b_posting_html()}, search_urls=[P1B_WORKDAY_POST])
+    p1b_assert_not_verified_official(result, "search-discovered Workday tenant")
+    p1b_assert_matched_description(result, P1B_WORKDAY_POST, "search-discovered Workday tenant")
+
+
+def p1b_corporate_root(careers_link: str, *, org_name: str = P1B_COMPANY) -> str:
+    org = {"@type": "Organization", "name": org_name, "url": P1B_ROOT}
+    return (f"<script type='application/ld+json'>{json.dumps(org)}</script>"
+            f"<a href='{careers_link}'>Careers</a>")
+
+
+def test_p1b_confirmed_root_linked_to_exact_tenant_verifies_with_employer_provenance() -> None:
+    # A (structured organization on the generated root) + B (published link to the exact tenant).
+    routes = {P1B_ROOT: p1b_corporate_root(P1B_GH_BOARD), P1B_GH_BOARD: "<title>Jobs</title>",
+              **p1b_guessed_tenant_routes("greenhouse")}
+    result, _, _ = p1b_resolve(routes)
+    assert result.status == OFFICIAL_FOUND_VERIFIED, result.official_url_validation_reason
+    assert result.official_job_url == P1B_GH_POST
+    assert result.official_url_source == "employer"
+    assert result.employer_provenance["basis"] == "fetched_corporate_brand_and_published_careers_link"
+    assert result.employer_provenance["careers_url"] == P1B_GH_BOARD
+
+
+def test_p1b_confirmed_root_linked_to_different_tenant_does_not_verify_other_tenant() -> None:
+    linked = "https://job-boards.greenhouse.io/acmecareers"
+    routes = {P1B_ROOT: p1b_corporate_root(linked), linked: "<title>Jobs</title>",
+              "https://boards-api.greenhouse.io/v1/boards/acmecareers/jobs?content=true": {"jobs": []},
+              P1B_GH_POST: p1b_posting_html()}
+    result, _, _ = p1b_resolve(routes, search_urls=[P1B_GH_POST])
+    p1b_assert_not_verified_official(result, "posting on a tenant other than the published one")
+
+
+def test_p1b_owned_tenant_with_incorrect_posting_identity_is_rejected() -> None:
+    routes = {P1B_ROOT: p1b_corporate_root(P1B_GH_BOARD), P1B_GH_BOARD: "<title>Jobs</title>",
+              **p1b_guessed_tenant_routes("greenhouse", p1b_posting_html(title="Registered Nurse"))}
+    result, _, _ = p1b_resolve(routes)
+    assert result.status != OFFICIAL_FOUND_VERIFIED
+    assert result.official_job_url is None
+
+
+# P1b section 2: an ownership-unverified ATS tenant needs EXACT normalized
+# agreement between the alert company and the ATS-reported company. A company
+# copied from the alert onto the adapter candidate is never evidence.
+def p1b_validate(alert_company: str, ats_company: str | None, *, candidate_company: str | None = None):
+    from src.enrichment.ats.base import OfficialJobCandidate
+    from src.enrichment.job_description import extract_job_description_from_html
+    fetched = extract_job_description_from_html(P1B_GH_POST, P1B_GH_POST, 200,
+                                                p1b_posting_html(company=ats_company))
+    candidate = OfficialJobCandidate(P1B_GH_POST, P1B_TITLE, "greenhouse", title=P1B_TITLE,
+                                     company=candidate_company or alert_company, location="Remote", job_id="101")
+    return official_resolver.validate_candidate_result(p1b_job(company_name=alert_company), candidate, fetched)
+
+
+def test_p1b_vatica_health_is_not_matched_to_vida_health() -> None:
+    # Previously accepted: similarity 0.833 >= the 0.82 global threshold.
+    assert p1b_validate("Vatica Health", "Vida Health") is None, "fuzzy company match accepted"
+    routes = {"https://boards-api.greenhouse.io/v1/boards/vaticahealth/jobs?content=true":
+              {"jobs": [{"id": 7, "title": P1B_TITLE,
+                         "absolute_url": "https://job-boards.greenhouse.io/vaticahealth/jobs/7"}]},
+              "https://job-boards.greenhouse.io/vaticahealth/jobs/7": p1b_posting_html(company="Vida Health")}
+    result, job, _ = p1b_resolve(routes, company_name="Vatica Health")
+    assert result.status != OFFICIAL_FOUND_VERIFIED
+    # P1c-1: not accepted as a matched posting either; no description carried,
+    # and the candidate is rejected specifically by the exact-company rule.
+    assert result.status != OFFICIAL_MATCHED_UNVERIFIED
+    assert result.description_result is None
+    trace = [t for t in job["candidate_validation_trace"] if "vaticahealth/jobs/7" in t["url"]]
+    assert trace and not trace[0]["accepted"]
+    assert trace[0]["reason"] == "ownership unverified: ATS-reported company does not exactly match"
+
+
+def test_p1b_alert_copied_candidate_company_cannot_make_a_mismatch_pass() -> None:
+    assert p1b_validate("Vatica Health", "Vida Health", candidate_company="Vatica Health") is None
+
+
+def test_p1b_missing_ats_reported_company_is_insufficient() -> None:
+    assert p1b_validate(P1B_COMPANY, None, candidate_company=P1B_COMPANY) is None
+    result, _, _ = p1b_resolve(p1b_guessed_tenant_routes("greenhouse", p1b_posting_html(company=None)))
+    assert result.status != OFFICIAL_FOUND_VERIFIED
+
+
+def test_p1b_exact_and_legal_suffix_company_agreement_still_passes_identity() -> None:
+    # Identity acceptance remains possible (matched description); ownership is separate.
+    assert p1b_validate(P1B_COMPANY, P1B_COMPANY) is not None
+    assert p1b_validate("Acme Analytics, Inc.", P1B_COMPANY) is not None
+    assert p1b_validate(P1B_COMPANY, "Acme Analytics LLC") is not None
+
+
+def test_p1b_guessed_alias_is_not_company_agreement() -> None:
+    # A former/brand name inferred from a tenant slug is not an established alias.
+    assert p1b_validate("Rocket Money", "Truebill", candidate_company="Rocket Money") is None
+
+
+def test_p1b_global_company_threshold_is_unchanged() -> None:
+    from src.enrichment import job_identity
+    assert (job_identity.COMPANY_MATCH_THRESHOLD, job_identity.ACCEPT_WITH_COMPANY_THRESHOLD) == (0.82, 0.78)
+
+
 def main() -> None:
     test_lensa_generic_page_falls_back_to_official_job()
     test_source_apply_url_is_preserved_when_official_url_is_stored()
@@ -729,6 +989,21 @@ def main() -> None:
     test_s2_employer_proven_posting_still_fails_conflicting_identity()
     test_s2_duplicate_discovery_yields_one_candidate_and_keeps_unrelated_distinct()
     test_s2_bask_verifies_via_employer_chain_when_search_returns_nothing()
+    test_p1b_guessed_greenhouse_tenant_is_not_verified_official()
+    test_p1b_guessed_lever_tenant_is_not_verified_official()
+    test_p1b_guessed_ashby_tenant_is_not_verified_official()
+    test_p1b_guessed_smartrecruiters_tenant_is_not_verified_official()
+    test_p1b_search_discovered_ats_tenant_is_not_verified_official()
+    test_p1b_search_discovered_workday_tenant_is_not_verified_official()
+    test_p1b_confirmed_root_linked_to_exact_tenant_verifies_with_employer_provenance()
+    test_p1b_confirmed_root_linked_to_different_tenant_does_not_verify_other_tenant()
+    test_p1b_owned_tenant_with_incorrect_posting_identity_is_rejected()
+    test_p1b_vatica_health_is_not_matched_to_vida_health()
+    test_p1b_alert_copied_candidate_company_cannot_make_a_mismatch_pass()
+    test_p1b_missing_ats_reported_company_is_insufficient()
+    test_p1b_exact_and_legal_suffix_company_agreement_still_passes_identity()
+    test_p1b_guessed_alias_is_not_company_agreement()
+    test_p1b_global_company_threshold_is_unchanged()
     print("Official job resolver tests passed.")
 
 

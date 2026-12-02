@@ -216,5 +216,61 @@ class WholeAppTests(unittest.TestCase):
         run_db(body)
 
 
+class P1bMatchedUnverifiedConsumerTests(unittest.TestCase):
+    """P1b: an identity-matched ATS posting without ownership proof (tenant guessed
+    from the company name) stays visible and assessable like any unverified job,
+    but every status consumer must treat it as unverified."""
+
+    def test_p1b_guessed_tenant_match_is_visible_assessable_and_unverified(self):
+        import json
+        import httpx
+        from src import enrich_jobs
+        from src.enrichment import employer_careers, official_job_resolver as resolver
+        from src.enrichment.ats import ATS_DISCOVERY_CACHE
+        post = 'https://job-boards.greenhouse.io/acme/jobs/31'
+        node = {'@context': 'https://schema.org', '@type': 'JobPosting', 'title': 'Senior Data Engineer',
+                'hiringOrganization': {'@type': 'Organization', 'name': 'Acme'},
+                'jobLocation': {'@type': 'Place', 'address': {'addressLocality': 'Remote', 'addressCountry': 'US'}},
+                'description': JD}
+        routes = {'https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=true':
+                  {'jobs': [{'id': 31, 'title': 'Senior Data Engineer', 'absolute_url': post}]},
+                  post: f"<script type='application/ld+json'>{json.dumps(node)}</script>"}
+
+        def handler(request):
+            body = routes.get(str(request.url))
+            if body is None:
+                return httpx.Response(403 if 'glassdoor' in str(request.url) else 404, request=request)
+            if isinstance(body, str):
+                return httpx.Response(200, text=body, headers={'content-type': 'text/html'}, request=request)
+            return httpx.Response(200, json=body, request=request)
+
+        def body():
+            seed()
+            from src.score_jobs_ai import initialize_ai_tables
+            initialize_ai_tables()  # the enrichment queue loader reads AI score tables
+            employer_careers.CAREERS_CACHE.clear()
+            ATS_DISCOVERY_CACHE.clear()
+            queue = [j for j in enrich_jobs.load_jobs_to_enrich(limit=20, minimum_words=40, source=None,
+                                                               retry_failed=False, force=False)
+                     if j['record_key'] == 'gd-strong']
+            self.assertEqual(len(queue), 1)
+            with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True) as client, \
+                    patch.object(resolver, 'search_candidates', return_value=[]), \
+                    patch.object(resolver, 'fetch_dynamic_job_description', return_value=None):
+                enrich_jobs.process_enrichment_batch(queue, client)
+            job = next(j for j in repo.load_all_jobs(resume_hash='') if j['record_key'] in {'gd-strong', 'gd-alias'})
+            # Preserved PR #62 behaviour: visible and assessable with the recovered FULL_JD.
+            self.assertTrue(vis.is_visible_for_review_filter(job, vis.REVIEW_FILTER_ALL_RELEVANT))
+            self.assertTrue(vis.is_assessment_eligible_job(job))
+            violations = [message for failed, message in (
+                (vis.is_employer_verified(job), 'is_employer_verified() is true'),
+                (not vis.job_card_state(job).startswith('Unverified'), f'card state {vis.job_card_state(job)!r}'),
+                (select_job_open_target(job).label != 'Open matched posting (not verified)',
+                 f'link label {select_job_open_target(job).label!r}'),
+            ) if failed]
+            self.assertEqual(violations, [])
+        run_db(body)
+
+
 if __name__ == '__main__':
     unittest.main()

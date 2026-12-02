@@ -208,6 +208,8 @@ def disposable_enrichment_database():
 
 def run_partial_daily_batch() -> EnrichmentSummary:
     """Exercise the real service, batch and save guard on disposable state."""
+    from src.enrichment.employer_careers import corporate_roots
+    from src.enrichment.job_identity import normalize_company_name
     jobs = [
         dict(
             record_key=key,
@@ -251,13 +253,23 @@ def run_partial_daily_batch() -> EnrichmentSummary:
         resolution = OfficialJobResolutionResult(
             status="FOUND_VERIFIED",
             official_job_url=url,
-            official_url_source="ashby",
+            official_url_source="employer",
             official_url_resolved_at=datetime(2026, 10, 14, tzinfo=timezone.utc),
             official_url_confidence=1.0,
             official_url_validation_reason="identity accepted",
             resolved_title=result.resolved_title,
             resolved_company=(None if job["record_key"] == "unsafe" else result.resolved_company),
             resolved_location=None,
+            # P1c-1: genuine attested ownership, so the guard rejection below is
+            # caused only by the missing resolved company of the "unsafe" job.
+            employer_provenance={
+                "company": normalize_company_name(job["company_name"]),
+                "basis": "fetched_corporate_brand_and_published_careers_link",
+                "root_source": "generated", "corporate_root": corporate_roots(job["company_name"])[0],
+                "corporate_url": corporate_roots(job["company_name"])[0],
+                "careers_url": "https://jobs.ashbyhq.com/example",
+                "inventory_url": "https://jobs.ashbyhq.com/example", "posting_url": url},
+            ownership_attestation="chain",
         )
         return EnrichmentProcessingResult(
             result=result,
@@ -386,12 +398,13 @@ def test_daily_careers_cache_seed_reuses_one_trusted_candidate_load() -> None:
 
     def annotated(jobs, loaded):
         assert loaded is candidates
-        assert list(CAREERS_CACHE) == ['acme']
-        assert CAREERS_CACHE['acme'][1]['basis'] == 'previously_verified_employer'
+        # P1c-1: stored verifications never seed employer careers proof; only a
+        # chain attested in this process may populate the careers cache.
+        assert list(CAREERS_CACHE) == []
         assert jobs == [original]  # Careers proof cannot become this job's identity.
 
     def processed(**kwargs):
-        assert 'acme' in CAREERS_CACHE
+        assert 'acme' not in CAREERS_CACHE
         assert job == original
         return batch
 

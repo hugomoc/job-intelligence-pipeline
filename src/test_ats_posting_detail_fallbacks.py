@@ -109,8 +109,12 @@ class GreenhouseTests(Base):
                   MIRROR: (200, '<html><body><div id="root"></div></body></html>', {}),
                   GH_API: (200, gh_detail(), {})}
         out, calls, entries = resolve(block_job(), routes, self.gh_candidate())
-        self.assertEqual(out.status, resolver.OFFICIAL_FOUND_VERIFIED, out.official_url_validation_reason)
-        self.assertEqual(out.official_job_url, GH_API)
+        # P1c-1: the API-reported company matches exactly, but the ATS-labelled
+        # candidate has no attested tenant ownership -> matched, description kept.
+        self.assertEqual(out.status, resolver.OFFICIAL_MATCHED_UNVERIFIED, out.official_url_validation_reason)
+        self.assertIsNone(out.official_job_url)
+        self.assertEqual(out.description_result.final_url, GH_API)
+        self.assertEqual(out.description_result.resolved_company_source, 'greenhouse_job_board_api')
         self.assertEqual(out.description_result.word_count, len(JD.split()))  # complete synthetic JD
         self.assertEqual(out.description_result.extraction_method, 'greenhouse_job_board_api')
         self.assertEqual(calls.count(GH_API), 1)
@@ -125,9 +129,10 @@ class GreenhouseTests(Base):
                 patch('src.enrichment.employer_careers.discover_employer_candidates', return_value=[]), \
                 mock.client() as client:
             out = resolver.resolve_official_job(block_job(), client)
-        self.assertEqual(out.status, resolver.OFFICIAL_FOUND_VERIFIED, out.official_url_validation_reason)
+        # P1c-1: the guessed board 'block' gives a matched (not verified) posting.
+        self.assertEqual(out.status, resolver.OFFICIAL_MATCHED_UNVERIFIED, out.official_url_validation_reason)
         self.assertIn(GH_LIST, mock.calls)                 # guessed board 'block' via the existing adapter
-        self.assertEqual(out.official_job_url, GH_API)     # the Greenhouse posting, never the mirror
+        self.assertEqual(out.description_result.final_url, GH_API)  # the Greenhouse posting, never the mirror
 
     def test_wrong_employer_or_posting_is_rejected(self):
         for name, detail in (('other employer', gh_detail(company='Other Payments Co')),
@@ -169,7 +174,8 @@ class ICIMSTests(Base):
     def test_iframe_view_recovers_description_for_the_same_posting(self):
         out, calls, entries = resolve(mercury_job(), self.routes(), self.ic_candidate())
         self.assertEqual(calls, [IC_POSTING, IC_IFRAME])
-        self.assertEqual(out.status, resolver.OFFICIAL_FOUND_VERIFIED, out.official_url_validation_reason)
+        # P1c-1: exact iCIMS-reported company, ownership unverified -> matched.
+        self.assertEqual(out.status, resolver.OFFICIAL_MATCHED_UNVERIFIED, out.official_url_validation_reason)
         self.assertEqual(out.description_result.word_count, len(JD.split()))  # complete synthetic JD
         self.assertTrue(entries[0]['posting_detail_endpoint'].startswith('used: icims in_iframe view'))
 

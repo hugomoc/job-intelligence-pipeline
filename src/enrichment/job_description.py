@@ -121,6 +121,9 @@ class JobDescriptionResult:
     retry_after: str | None = None
     browser_fallback: str | None = None
     posting_detail: str | None = None  # ATS posting-detail fallback outcome
+    # Already-retrieved company evidence disagrees (JobPosting nodes, embedded
+    # posting data or API detail). Such a result has no usable ATS company.
+    company_evidence_conflict: bool = False
 
 
 def create_http_client(
@@ -405,9 +408,31 @@ def location_text(value: Any) -> str | None:
     return html_fragment_to_text(value.get("name") or address) or None
 
 
+def _same_page(left: Any, right: str | None) -> bool:
+    if not isinstance(left, str) or not left.strip() or not right:
+        return False
+    a, b = urlparse(left.strip()), urlparse(right)
+    return ((a.hostname or "").casefold() == (b.hostname or "").casefold()
+            and a.path.rstrip("/") == b.path.rstrip("/"))
+
+
+def _company_key(value: str | None) -> str:
+    from src.enrichment.job_identity import normalize_company_name
+    return normalize_company_name(value or "")
+
+
 def extract_json_ld_job_metadata(
     soup: BeautifulSoup,
+    page_url: str | None = None,
 ) -> dict[str, str | None]:
+    """Metadata of the exact posting's JobPosting node.
+
+    A node whose ``url`` is this page is the posting's own node. Without such a
+    node the first JobPosting is used as before, but when several JobPosting
+    nodes report different hiring organizations the company is ambiguous and
+    is flagged as conflicting rather than taken from an arbitrary node.
+    """
+    nodes = []
     scripts = soup.find_all(
         "script",
         attrs={
@@ -431,33 +456,40 @@ def extract_json_ld_job_metadata(
         except json.JSONDecodeError:
             continue
 
-        for node in walk_json(payload):
-            if not is_job_posting_type(node.get("@type")):
-                continue
+        nodes.extend(node for node in walk_json(payload) if is_job_posting_type(node.get("@type")))
 
-            identifier = node.get("identifier")
-            metadata = {
-                "title": html_fragment_to_text(node.get("title")) or None,
-                "company": organization_name(node.get("hiringOrganization")) or None,
-                "location": location_text(node.get("jobLocation")) or None,
-                "job_id": str(identifier.get("value")) if isinstance(identifier, dict) and identifier.get("value") else None,
-            }
-            requirements = node.get("applicantLocationRequirements")
-            if isinstance(requirements, dict):
-                requirements = [requirements]
-            if not isinstance(requirements, list):
-                requirements = []
-            countries = [location_text(item) for item in requirements]
-            countries = [country for country in countries if country]
-            remote = str(node.get("jobLocationType") or "").upper() == "TELECOMMUTE"
-            extra_location = ("Remote" if remote else "")
-            if countries:
-                extra_location += (" - " if extra_location else "") + ", ".join(countries)
-            if extra_location:
-                metadata["location"] = "; ".join(filter(None, [metadata["location"], extra_location]))
-            for key in ("title", "company", "location", "job_id"):
-                metadata[key + "_source"] = "jobposting_json_ld" if metadata[key] else None
-            return metadata
+    if not nodes:
+        return {}
+    bound = [node for node in nodes if _same_page(node.get("url"), page_url)]
+    companies = {_company_key(organization_name(node.get("hiringOrganization"))) for node in nodes}
+    companies.discard("")
+    conflict = not bound and len(companies) > 1
+    for node in (bound or nodes)[:1]:
+        identifier = node.get("identifier")
+        metadata = {
+            "title": html_fragment_to_text(node.get("title")) or None,
+            "company": organization_name(node.get("hiringOrganization")) or None,
+            "location": location_text(node.get("jobLocation")) or None,
+            "job_id": str(identifier.get("value")) if isinstance(identifier, dict) and identifier.get("value") else None,
+        }
+        requirements = node.get("applicantLocationRequirements")
+        if isinstance(requirements, dict):
+            requirements = [requirements]
+        if not isinstance(requirements, list):
+            requirements = []
+        countries = [location_text(item) for item in requirements]
+        countries = [country for country in countries if country]
+        remote = str(node.get("jobLocationType") or "").upper() == "TELECOMMUTE"
+        extra_location = ("Remote" if remote else "")
+        if countries:
+            extra_location += (" - " if extra_location else "") + ", ".join(countries)
+        if extra_location:
+            metadata["location"] = "; ".join(filter(None, [metadata["location"], extra_location]))
+        for key in ("title", "company", "location", "job_id"):
+            metadata[key + "_source"] = "jobposting_json_ld" if metadata[key] else None
+        if conflict:
+            metadata["company_conflict"] = True
+        return metadata
 
     return {}
 
@@ -518,7 +550,7 @@ def extract_linkedin_posting_metadata(
 
 def extract_ats_metadata(soup: BeautifulSoup, url: str) -> dict:
     """Read posting-owned metadata only; never receives expected job fields."""
-    metadata = extract_json_ld_job_metadata(soup)
+    metadata = extract_json_ld_job_metadata(soup, url)
     visible = extract_linkedin_posting_metadata(soup, url)
     if visible:
         # If structured metadata contradicts the visible posting top card,
@@ -558,6 +590,10 @@ def extract_ats_metadata(soup: BeautifulSoup, url: str) -> dict:
                 for key, value in values.items():
                     if isinstance(value, dict):
                         value = value.get("name")
+                    if (key == "company" and isinstance(value, str) and metadata.get(key)
+                            and _company_key(value) != _company_key(metadata[key])):
+                        # JSON-LD and Greenhouse's own posting data disagree.
+                        metadata["company_conflict"] = True
                     if isinstance(value, str) and value.strip() and not metadata.get(key):
                         metadata[key] = value.strip()
                         metadata[key + "_source"] = "greenhouse_posting_url" if key == "job_id" else "greenhouse_remix_jobPost"
@@ -789,6 +825,7 @@ def extract_job_description_from_html(
             resolved_location_source=metadata.get("location_source"),
             resolved_job_id_source=metadata.get("job_id_source"),
             canonical_url=canonical_url,
+            company_evidence_conflict=bool(metadata.get("company_conflict")),
         )
 
     description = (
@@ -861,6 +898,7 @@ def extract_job_description_from_html(
             resolved_location_source=metadata.get("location_source"),
             resolved_job_id_source=metadata.get("job_id_source"),
             canonical_url=canonical_url,
+            company_evidence_conflict=bool(metadata.get("company_conflict")),
         )
 
     return JobDescriptionResult(
@@ -883,6 +921,7 @@ def extract_job_description_from_html(
         resolved_location_source=metadata.get("location_source"),
         resolved_job_id_source=metadata.get("job_id_source"),
         canonical_url=canonical_url,
+        company_evidence_conflict=bool(metadata.get("company_conflict")),
         resolved_employer_website=breezy.get('employer_public_url') or hosted_employer_website(
             soup, final_url or requested_url),
     )

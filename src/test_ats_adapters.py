@@ -22,6 +22,7 @@ from src.enrichment.ats.base import (
 from src.enrichment.official_job_resolver import (
     OFFICIAL_AMBIGUOUS,
     OFFICIAL_FOUND_VERIFIED,
+    OFFICIAL_MATCHED_UNVERIFIED,
     OFFICIAL_NOT_FOUND,
     resolve_official_job,
 )
@@ -214,6 +215,8 @@ def test_icims_parses_listing_and_supports_dynamic_description_fallback() -> Non
             error_message=None,
             resolved_title="Senior Analytics Engineer",
             resolved_company="Seismic",
+            # As the production browser extraction reports for JobPosting JSON-LD.
+            resolved_company_source="jobposting_json_ld",
             resolved_location="Remote",
         )
 
@@ -241,8 +244,11 @@ def test_icims_parses_listing_and_supports_dynamic_description_fallback() -> Non
         official_job_resolver.fetch_dynamic_job_description = original_dynamic_fetch
         ATS_DISCOVERY_CACHE.clear()
 
-    assert resolution.status == OFFICIAL_FOUND_VERIFIED
-    assert resolution.official_job_url == detail_url
+    # P1c-1: the iCIMS tenant was found from the company name, so its ownership
+    # is not attested: the recovered description is a matched posting.
+    assert resolution.status == OFFICIAL_MATCHED_UNVERIFIED
+    assert resolution.official_job_url is None
+    assert resolution.description_result.final_url == detail_url
     assert resolution.official_url_source == "icims"
 
 
@@ -302,7 +308,9 @@ def test_resolver_uses_ats_before_generic_search() -> None:
     finally:
         ATS_DISCOVERY_CACHE.clear()
 
-    assert resolution.status == OFFICIAL_FOUND_VERIFIED
+    # P1c-1: ATS discovery still runs before generic search; the guessed iCIMS
+    # tenant yields a matched (not verified) posting.
+    assert resolution.status == OFFICIAL_MATCHED_UNVERIFIED
     assert resolution.official_url_source == "icims"
 
 
@@ -361,8 +369,10 @@ def test_resolver_falls_back_to_generic_when_ats_has_no_match() -> None:
     finally:
         official_job_resolver.discover_ats_candidates = original_ats
 
-    assert resolution.status == OFFICIAL_FOUND_VERIFIED
-    assert resolution.official_job_url == generic_url
+    # P1c-1: the search-found ATS posting is matched, not verified.
+    assert resolution.status == OFFICIAL_MATCHED_UNVERIFIED
+    assert resolution.official_job_url is None
+    assert resolution.description_result.final_url == generic_url
 
 
 def test_resolver_continues_when_ats_adapter_errors() -> None:
@@ -401,8 +411,10 @@ def test_resolver_continues_when_ats_adapter_errors() -> None:
     finally:
         official_job_resolver.discover_ats_candidates = original_ats
 
-    assert resolution.status == OFFICIAL_FOUND_VERIFIED
-    assert resolution.official_job_url == generic_url
+    # P1c-1: the search-found ATS posting is matched, not verified.
+    assert resolution.status == OFFICIAL_MATCHED_UNVERIFIED
+    assert resolution.official_job_url is None
+    assert resolution.description_result.final_url == generic_url
 
 
 def test_multiple_ats_results_can_be_ambiguous() -> None:
@@ -542,13 +554,19 @@ def test_seismic_icims_fixture_prefers_official_url_in_ui() -> None:
             "apply_url": "https://lensa.com/generic-alert",
             "official_url_status": resolution.status,
             "official_job_url": resolution.official_job_url,
+            # As persisted for a matched posting (attempt final URL, accepted identity).
+            "resolved_candidate_url": resolution.description_result.final_url,
+            "enrichment_status": "enriched",
+            "identity_confidence": resolution.official_url_confidence,
         }
     )
 
-    assert resolution.status == OFFICIAL_FOUND_VERIFIED
-    assert resolution.official_job_url == detail_url
+    # P1c-1: a guessed iCIMS tenant is a matched posting; the UI uses the
+    # existing matched-posting presentation, never "Open official job".
+    assert resolution.status == OFFICIAL_MATCHED_UNVERIFIED
+    assert resolution.official_job_url is None
     assert resolution.official_url_source == "icims"
-    assert target.label == "Open official job"
+    assert target.label == "Open matched posting (not verified)"
     assert target.url == detail_url
 
 

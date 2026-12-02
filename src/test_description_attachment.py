@@ -5,6 +5,7 @@ policies: Option B for historical resolution_rejected attempts, the V1 form
 visibility, verified-official precedence and per-record rule refresh.
 """
 import io
+from dataclasses import replace
 import json
 import unittest
 from contextlib import contextmanager, redirect_stdout
@@ -374,7 +375,9 @@ class EnrichmentPrecedence(unittest.TestCase):
             save("target", PASTE)
             pasted = description("target")
             fresh = enrichment_view("target")
-            longer = result(LONGER_SCRAPE)
+            # A genuinely fetched page for this job (its own accepted identity).
+            longer = replace(result(LONGER_SCRAPE), resolved_title="Senior Data Engineer",
+                             resolved_company="Example Co")
             self.assertFalse(enrich_jobs.description_update_is_improvement(fresh, longer))
             # Immediate write path, stale dict: the SQL guard rechecks provenance.
             self.assertFalse(enrich_jobs.update_job_description(stale, longer))
@@ -415,10 +418,24 @@ class EnrichmentPrecedence(unittest.TestCase):
             save("target", PASTE)
             pasted = description("target")
             job = enrichment_view("target")
-            official = result(OFFICIAL)
+            official = replace(result(OFFICIAL), resolved_title="Senior Data Engineer",
+                               resolved_company="Example Co")
             self.assertLess(official.word_count, job["current_word_count"])
             self.assertTrue(enrich_jobs.description_update_is_improvement(job, official, trusted_official=True))
+            # P1c-1 review 2: the trusted privilege comes only from a validated
+            # verification covering this exact fetched posting and text.
+            from src.enrichment.job_identity import validate_job_identity
+            from src.enrichment.official_job_resolver import OfficialJobResolutionResult
+            validation = validate_job_identity(original_title="Senior Data Engineer", original_company="Example Co",
+                                               resolved_title="Senior Data Engineer", resolved_company="Example Co")
+            verified = OfficialJobResolutionResult(
+                status="FOUND_VERIFIED", official_job_url=official.final_url, official_url_source="employer",
+                official_url_resolved_at=datetime.now(timezone.utc), official_url_confidence=validation.confidence,
+                official_url_validation_reason=validation.reason, resolved_title="Senior Data Engineer",
+                resolved_company="Example Co", resolved_location=None, description_result=official,
+                identity_validation=validation)
             enrich_jobs.save_enrichment_attempt(job=job, result=official, status="enriched",
+                                                identity_validation=validation, official_resolution=verified,
                                                 description_update=official, description_update_trusted=True)
             self.assertEqual(description("target"), OFFICIAL)
             meta = row(attach.ATTACHMENT_TABLE, "target")[0]
@@ -622,6 +639,75 @@ class StreamlitForm(unittest.TestCase):
                 labels = [e.label for e in card_app(**overrides).expander]
                 self.assertNotIn("Attach description", labels)
                 self.assertNotIn("Replace pasted description", labels)
+
+
+# ---------------------------------------------------------------- P1b
+# Approved contract: an ownership-unverified ATS match never receives
+# authoritative official replacement privileges. The real batch runs the real
+# resolver; the employer's ATS tenant is only *guessed* from "Example Co".
+P1B_GH = "https://job-boards.greenhouse.io/example/jobs/77"
+P1B_ROUTES = {
+    "https://boards-api.greenhouse.io/v1/boards/example/jobs?content=true":
+        {"jobs": [{"id": 77, "title": "Senior Data Engineer", "absolute_url": P1B_GH}]},
+    P1B_GH: "<script type='application/ld+json'>" + json.dumps({
+        "@context": "https://schema.org", "@type": "JobPosting", "title": "Senior Data Engineer",
+        "hiringOrganization": {"@type": "Organization", "name": "Example Co"},
+        "jobLocation": {"@type": "Place", "address": {"addressLocality": "Remote", "addressCountry": "US"}},
+        "description": OFFICIAL}) + "</script>",
+}
+
+
+def p1b_run_guessed_batch(job):
+    from src.enrichment import employer_careers, official_job_resolver as resolver
+    from src.enrichment.ats import ATS_DISCOVERY_CACHE
+    employer_careers.CAREERS_CACHE.clear()
+    ATS_DISCOVERY_CACHE.clear()
+
+    def handler(request):
+        body = P1B_ROUTES.get(str(request.url))
+        if body is None:
+            return httpx.Response(403 if "glassdoor" in str(request.url) else 404, request=request)
+        if isinstance(body, str):
+            return httpx.Response(200, text=body, headers={"content-type": "text/html"}, request=request)
+        return httpx.Response(200, json=body, request=request)
+    with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True) as client, \
+            patch.object(resolver, "search_candidates", return_value=[]), \
+            patch.object(resolver, "fetch_dynamic_job_description", return_value=None):
+        return enrich_jobs.process_enrichment_batch([job], client)
+
+
+class P1bUnverifiedMatchPrivileges(unittest.TestCase):
+    def test_p1b_unverified_ats_match_does_not_supersede_an_active_paste(self):
+        def run():
+            candidate(); seed_glassdoor("target"); seed_attempt("target", status="blocked")
+            save("target", PASTE)
+            pasted = description("target")
+            job = enrichment_view("target") | {"apply_url": GD + "target", "source": "glassdoor"}
+            summary = p1b_run_guessed_batch(job)
+            violations = [message for failed, message in (
+                (description("target") != pasted, "replaced the active pasted description"),
+                (row(attach.ATTACHMENT_TABLE, "target")[0]["status"] != "active", "superseded the attachment"),
+                (summary.source_outcomes["glassdoor"]["newly_verified"] != 0, "counted as newly verified"),
+                (row("job_enrichment_attempts", "target")[0]["official_url_status"] == "FOUND_VERIFIED",
+                 "persisted FOUND_VERIFIED"),
+            ) if failed]
+            self.assertEqual(violations, [])
+        with_temp_review_database(run)
+
+    def test_p1b_unverified_ats_match_does_not_override_an_existing_full_source_description(self):
+        def run():
+            candidate(); seed_glassdoor("full", description=PASTE); seed_attempt("full", status="blocked")
+            job = enrichment_view("full") | {"apply_url": GD + "full", "source": "glassdoor"}
+            self.assertEqual(job["description_state"], "FULL_JD")
+            self.assertLess(len(OFFICIAL.split()), len(PASTE.split()))
+            p1b_run_guessed_batch(job)
+            attempt = row("job_enrichment_attempts", "full")[0]
+            self.assertIsNotNone(attempt["official_url_status"])  # the official lookup really ran
+            # A shorter unverified text is not an improvement; only an
+            # ownership-verified official FULL_JD may replace regardless of length.
+            self.assertEqual(description("full"), PASTE)
+        with_temp_review_database(run)
+
 
 if __name__ == "__main__":
     unittest.main()

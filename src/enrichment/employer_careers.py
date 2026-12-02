@@ -277,32 +277,36 @@ def inventory_search_urls(soup, base, title):
         yield action + ('&' if '?' in action else '?') + urlencode(values)
 
 
+def cache_attested_careers(key, proof):
+    """Cache only independently attested A -> B/C chains proven in this process.
+
+    Posting verifications, stored FOUND_VERIFIED records, inherited 'employer'
+    labels, search-dependent roots and reciprocal links never enter the cache.
+    Lifetime (CACHE_TTL_SECONDS) and per-company scope are unchanged.
+    """
+    from src.verified_posting_identity import INDEPENDENT_ROOT_SOURCES, OWNERSHIP_CHAIN_BASIS
+    if (key and proof and proof.get('basis') == OWNERSHIP_CHAIN_BASIS
+            and proof.get('root_source') in INDEPENDENT_ROOT_SOURCES and proof.get('careers_url')):
+        CAREERS_CACHE[key] = (time.monotonic(), dict(proof))
+        return True
+    return False
+
+
+def cached_attested_careers(key):
+    cached = CAREERS_CACHE.get(key)
+    if cached and time.monotonic() - cached[0] < CACHE_TTL_SECONDS:
+        return dict(cached[1])
+    return None
+
+
 def remember_verified_careers(job):
-    """Reuse already loaded, independently verified records; no DB lookup here."""
-    from src.enrich_jobs import stored_verified_key_is_trusted
-    from src.enrichment.official_job_resolver import ats_type_for_url
-    from src.verified_posting_identity import verified_posting_key_from_url
-    key = normalize_company_name(job.get('company_name'))
-    url = str(job.get('official_job_url') or '')
-    if (not key or job.get('official_url_status') != 'FOUND_VERIFIED'
-            or not stored_verified_key_is_trusted(job)
-            or normalize_company_name(job.get('official_resolved_company')) != key
-            or not public_https_url(url)
-            or job.get('verified_posting_key') != verified_posting_key_from_url(url)):
-        return None
-    parts = urlsplit(url)
-    path = re.split(r'/(?:jobs?|positions?|job-detail)/', parts.path, maxsplit=1)[0] or '/'
-    if ats_type_for_url(url) in ('lever', 'greenhouse', 'ashby', 'smartrecruiters', 'rippling'):
-        path = '/' + parts.path.strip('/').split('/')[0]
-    elif ats_type_for_url(url) in ('breezy', 'pinpoint'):
-        path = '/'
-    proof = dict(company=key, corporate_root=url, corporate_url=url,
-                 root_source='verified_record', verified_root_key=job['verified_posting_key'],
-                 posting_url=url, careers_url=parts._replace(path=path, query='', fragment='').geturl(),
-                 basis='previously_verified_employer',
-                 platforms=list(filter(None, [ats_type_for_url(url)])))
-    CAREERS_CACHE.setdefault(key, (time.monotonic(), proof))
-    return proof
+    """Return this process's attested careers chain for the job's employer, if any.
+
+    P1c-1: a stored record (FOUND_VERIFIED, trusted key or 'employer' label) is
+    never ownership evidence and no longer creates careers proof. Only a chain
+    attested earlier in this process (see cache_attested_careers) is reused.
+    """
+    return cached_attested_careers(normalize_company_name(job.get('company_name')))
 
 
 def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=(), search_postings=()):
@@ -380,6 +384,9 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
     queue = [proof['careers_url']] if proof else []
     published_links = set(queue)
     published_inventories = {}
+    # recruitment scope -> fetched destination of a published careers link
+    # (after redirects). Only these destinations bind an ATS tenant.
+    published_destinations = {}
     search_hosts = {urlsplit(candidate.url).hostname for candidate in search_postings}
     visited, candidates = set(), []
     while queue and len(visited) < 5:
@@ -414,11 +421,16 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
         final_host = urlsplit(final).hostname
         if url in published_links and urlsplit(url).hostname == final_host:
             published_inventories[final_host] = (url, final)
-        CAREERS_CACHE[key] = (time.monotonic(), dict(proof))
+        from src.verified_posting_identity import recruitment_scope
+        if url in published_links:
+            published_destinations.setdefault(recruitment_scope(final), final)
+        on_corporate_site = (_corporate_host(final) == _corporate_host(proof['corporate_url'])
+                             or _corporate_host(final).endswith('.' + _corporate_host(proof['corporate_url'])))
+        cache_attested_careers(key, proof)
         proof['platforms'] = sorted(set(proof.get('platforms', [])) | set(platform_evidence(soup, final)))
         # Retain positive employer/platform evidence even when this title is
         # absent. It is not a cached negative assertion about job inventory.
-        CAREERS_CACHE[key] = (time.monotonic(), dict(proof))
+        cache_attested_careers(key, proof)
         found = anchors_from_html(response.text, final, 'employer', company)
         provider = ats_type_for_url(final)
         # Reuse existing tenant payload parsers rather than a second JD parser.
@@ -471,6 +483,19 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
             published, _ = published_inventories.get(final_host, (None, None))
             evidence = dict(proof, careers_url=published or proof['careers_url'],
                             inventory_url=final, posting_url=candidate.url)
+            # The end of a published careers link's redirect chain, when it is
+            # this inventory's recruitment scope. A tenant reached only through
+            # another board's links has none and is not attested.
+            destination = published_destinations.get(recruitment_scope(final))
+            if destination and destination != evidence['careers_url']:
+                evidence['published_destination'] = destination
+            # P1c-1: an ATS-hosted posting is employer-sourced only when this chain
+            # attests ownership of its exact tenant (independent root). Otherwise
+            # it may still be found and matched, never labelled 'employer'.
+            from src.verified_posting_identity import employer_ownership_attested, is_ats_hosted_posting
+            if is_ats_hosted_posting(candidate.url) and not employer_ownership_attested(evidence, candidate.url):
+                trace.append(dict(url=candidate.url, reason='ats_tenant_ownership_not_attested'))
+                continue
             candidates.append(replace(candidate, source='employer', employer_provenance=evidence))
         if candidates:
             break
@@ -483,16 +508,17 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
             if re.search(r'view all jobs|search jobs|open positions|job openings', label, re.I):
                 target_host = urlsplit(target).hostname
                 if target_host == final_host or ats_type_for_url(target):
+                    if on_corporate_site:
+                        # Published on the employer's own verified domain.
+                        published_links.add(target)
                     queue.append(target)
-                elif (target_host in search_hosts and not excluded_corporate_lead(target)
-                      and (_corporate_host(final) == _corporate_host(proof['corporate_url'])
-                           or _corporate_host(final).endswith('.' + _corporate_host(proof['corporate_url'])))):
+                elif target_host in search_hosts and not excluded_corporate_lead(target) and on_corporate_site:
                     # Only a verified same-domain careers page can publish
                     # a new external board for these search candidates.
                     published_links.add(target)
                     queue.append(target)
     if candidates:
-        CAREERS_CACHE[key] = (time.monotonic(), dict(proof))
+        cache_attested_careers(key, proof)
         job['employer_careers_provenance'] = proof
     elif search_postings:
         # Inventory remains preferred. When it did not supply a candidate, a

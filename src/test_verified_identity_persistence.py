@@ -36,6 +36,8 @@ def fetched(url=ASHBY_URL):
         word_count=6, error_message=None,
         resolved_title="Senior Analytics Engineer, Commercial", resolved_company="Optro",
         resolved_location="Remote - United States",
+        # As extracted from the posting's JobPosting node (ATS company evidence).
+        resolved_title_source="jobposting_json_ld", resolved_company_source="jobposting_json_ld",
     )
 
 
@@ -46,14 +48,30 @@ def accepted_validation():
     )
 
 
-def verified_resolution(url=ASHBY_URL):
+def ownership_proof(url=ASHBY_URL, company="Optro"):
+    """P1c-1: independently attested chain - the employer's generated root publishes this tenant."""
+    from src.enrichment.employer_careers import corporate_roots
+    from src.enrichment.job_identity import normalize_company_name
+    from src.verified_posting_identity import recruitment_scope
+    provider, tenant = recruitment_scope(url)
+    board = {"ashby": f"https://jobs.ashbyhq.com/{tenant}",
+             "greenhouse": f"https://boards.greenhouse.io/{tenant}"}.get(provider, url)
+    root = corporate_roots(company)[0]
+    return {"company": normalize_company_name(company), "basis": "fetched_corporate_brand_and_published_careers_link",
+            "root_source": "generated", "corporate_root": root,
+            "corporate_url": root, "careers_url": board, "inventory_url": board,
+            "posting_url": url}
+
+
+def verified_resolution(url=ASHBY_URL, company="Optro"):
     return OfficialJobResolutionResult(
-        status="FOUND_VERIFIED", official_job_url=url, official_url_source="ashby",
+        status="FOUND_VERIFIED", official_job_url=url, official_url_source="employer",
         official_url_resolved_at=VERIFIED_AT, official_url_confidence=1.0,
         official_url_validation_reason="identity accepted",
         resolved_title=fetched().resolved_title, resolved_company="Optro",
         resolved_location=fetched().resolved_location,
         identity_validation=accepted_validation(),
+        employer_provenance=ownership_proof(url, company), ownership_attestation="chain",
     )
 
 
@@ -68,6 +86,25 @@ class VerifiedIdentityPersistenceTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         enrichment.initialize_enrichment_tables()
+
+    def persist_prior(self, job):
+        """Store the verification the job dict describes: the save boundary reads
+        prior verification from the persisted record, never from the dict."""
+        from src.test_enrich_jobs_official_retry import create_supporting_tables, insert_attempt, insert_raw_job
+        create_supporting_tables()
+        insert_raw_job(job["record_key"], source=job["source"], title=job["title"],
+                       company_name=job["company_name"], apply_url=job["apply_url"])
+        insert_attempt(job["record_key"], source=job["source"], status="enriched",
+                       official_status=job["official_url_status"], official_url=job["official_job_url"],
+                       verified_posting_key=job["verified_posting_key"])
+        with database.get_connection() as connection:
+            connection.execute(
+                "UPDATE job_enrichment_attempts SET official_url_source=?, verified_posting_key_source=?, "
+                "verified_posting_key_trust=?, verified_posting_key_verified_at=?, "
+                "verified_posting_key_confidence=? WHERE record_key=?",
+                [job.get("official_url_source"), job["verified_posting_key_source"],
+                 job["verified_posting_key_trust"], job["verified_posting_key_verified_at"],
+                 job["verified_posting_key_confidence"], job["record_key"]])
 
     def saved(self):
         with database.get_connection() as connection:
@@ -96,14 +133,16 @@ class VerifiedIdentityPersistenceTests(unittest.TestCase):
                         "verified_posting_key_source, verified_posting_key_trust "
                         "FROM job_enrichment_attempts WHERE record_key=?", [str(index)],
                     ).fetchone()
+                # P1c-1: attested employer ownership persists the ownership-grade key label.
                 self.assertEqual(row, (url, "FOUND_VERIFIED", verified_posting_key_from_url(url),
-                                       "official_found_verified", "trusted"))
+                                       "employer_ownership_verified", "trusted"))
 
-    def resolve_fetched(self, url, *, final_url=None, source="greenhouse"):
+    def resolve_fetched(self, url, *, final_url=None, source="greenhouse", employer_provenance=None):
         from src.enrichment import official_job_resolver as resolver
         job = posting()
         result = fetched(final_url or url)
-        candidate = resolver.OfficialJobCandidate(url=url, label="fixture discovery", source=source)
+        candidate = resolver.OfficialJobCandidate(url=url, label="fixture discovery", source=source,
+                                                  employer_provenance=employer_provenance)
         with patch.object(resolver, "fetch_candidate_description", return_value=result):
             resolution = resolver.resolve_from_candidates(job, object(), [candidate], source="ats")
         return job, result, resolution
@@ -136,9 +175,12 @@ class VerifiedIdentityPersistenceTests(unittest.TestCase):
                 ("https://boards.greenhouse.io/optro?gh_jid=123&utm_source=fixture", "greenhouse"),
                 ("https://optro.wd1.myworkdayjobs.com/en-US/Careers/job/Remote/Engineer_R123?jobId=R123", "workday"),
                 (ASHBY_URL, "ashby"))
-        for index, (url, source) in enumerate(urls):
+        for index, (url, _ats) in enumerate(urls):
             with self.subTest(url=url):
-                job, result, resolution = self.resolve_fetched(url, source=source)
+                # P1c-1: verification needs the employer's attested ownership of the
+                # tenant (employer-first chain), not an ATS discovery label.
+                job, result, resolution = self.resolve_fetched(
+                    url, source="employer", employer_provenance=ownership_proof(url))
                 job["record_key"] = f"posting-{index}"
                 self.assertEqual(resolution.status, "FOUND_VERIFIED")
                 self.assertEqual(resolution.official_job_url, url)
@@ -241,16 +283,20 @@ class VerifiedIdentityPersistenceTests(unittest.TestCase):
         self.assert_refused_before_connection(posting(), fetched(GREENHOUSE_URL), verified_resolution())
 
     def test_verified_source_redirect_keeps_its_provenance(self):
-        resolution = replace(verified_resolution(), official_url_source="source_redirect")
-        enrichment.save_enrichment_attempt(posting(), fetched(), official_resolution=resolution)
-        with database.get_connection() as connection:
-            self.assertEqual(connection.execute(
-                "SELECT verified_posting_key_source FROM job_enrichment_attempts").fetchone()[0],
-                "source_redirect_verified")
+        # P1c-1: a source redirect identifies the posting but is not employer
+        # ownership; FOUND_VERIFIED from a redirect alone is refused at save time.
+        from src.verified_posting_identity import OwnershipEvidenceError
+        resolution = replace(verified_resolution(), official_url_source="source_redirect",
+                             employer_provenance=None, ownership_attestation=None)
+        with patch.object(enrichment, "get_connection", side_effect=AssertionError("No DB expected")):
+            with self.assertRaises(OwnershipEvidenceError):
+                enrichment.save_enrichment_attempt(posting(), fetched(), official_resolution=resolution)
 
     def test_employer_posting_requires_explicit_employer_provenance(self):
         url = "https://careers.optro.example/jobs/12345"
-        self.assert_refused_before_connection(posting(), fetched(url), verified_resolution(url))
+        self.assert_refused_before_connection(posting(), fetched(url), replace(
+            verified_resolution(url), official_url_source="ashby", employer_provenance=None,
+            ownership_attestation=None))
         resolution = replace(verified_resolution(url), official_url_source="employer")
         enrichment.save_enrichment_attempt(posting(), fetched(url), official_resolution=resolution)
         with database.get_connection() as connection:
@@ -268,6 +314,7 @@ class VerifiedIdentityPersistenceTests(unittest.TestCase):
                          resolved_title=None, resolved_company=None, description="", word_count=0)
         resolution = replace(verified_resolution(), identity_validation=None,
                              resolved_title=None, resolved_company=None)
+        self.persist_prior(job)
         enrichment.save_enrichment_attempt(job, result, official_resolution=resolution)
         with database.get_connection() as connection:
             row = connection.execute(
@@ -290,6 +337,7 @@ class VerifiedIdentityPersistenceTests(unittest.TestCase):
                          resolved_title=None, resolved_company=None, description="", word_count=0)
         resolution = replace(verified_resolution(url), official_url_source="search",
                              identity_validation=None, resolved_title=None, resolved_company=None)
+        self.persist_prior(job)
         enrichment.save_enrichment_attempt(job, result, official_resolution=resolution)
         with database.get_connection() as connection:
             self.assertEqual(connection.execute(
@@ -386,9 +434,9 @@ class VerifiedIdentityPersistenceTests(unittest.TestCase):
 
         self.assertEqual(summary.source_outcomes, {
             "glassdoor": dict(jobs_processed=2, descriptions_updated=1,
-                              newly_recovered_complete=1, newly_verified=1),
+                              newly_recovered_complete=1, newly_verified=1, newly_matched=0),
             "lensa": dict(jobs_processed=2, descriptions_updated=1,
-                          newly_recovered_complete=0, newly_verified=0),
+                          newly_recovered_complete=0, newly_verified=0, newly_matched=0),
         })
         self.assertEqual((summary.jobs_processed, summary.descriptions_updated, summary.persistence_error),
                          (4, 2, 1))
@@ -415,7 +463,8 @@ class VerifiedIdentityPersistenceTests(unittest.TestCase):
         self.assertEqual(sum(counts["newly_recovered_complete"] for counts in summary.source_outcomes.values()), 1)
         self.assertEqual(sum(counts["newly_verified"] for counts in summary.source_outcomes.values()), len(verified))
         self.assertIn("Source recovery outcomes for glassdoor | processed 2 | descriptions updated 1 "
-                      "| newly complete 1 | newly verified 1", summary.log_lines)
+                      "| newly complete 1 | newly verified 1 | newly matched (not verified) 0",
+                      summary.log_lines)
 
     def test_saved_short_and_listing_descriptions_do_not_count_as_newly_complete(self):
         short = "Responsibilities include building and maintaining our analytics models."
@@ -453,7 +502,7 @@ class VerifiedIdentityPersistenceTests(unittest.TestCase):
             job["record_key"], source=job["source"], title=job["title"], company_name=job["company_name"],
             location=job["location"], description=job["description"], apply_url=job["apply_url"],
         )
-        resolution = replace(verified_resolution("https://job-boards.greenhouse.io/block/jobs/5473605008"),
+        resolution = replace(verified_resolution("https://job-boards.greenhouse.io/block/jobs/5473605008", company="Block"),
                              official_url_source="greenhouse", resolved_company="Block",
                              identity_validation=None)
         with (
@@ -465,6 +514,7 @@ class VerifiedIdentityPersistenceTests(unittest.TestCase):
         fetch.assert_not_called()
         self.assertEqual(summary.source_outcomes["builtin"], dict(
             jobs_processed=1, descriptions_updated=0, newly_recovered_complete=0, newly_verified=1,
+            newly_matched=0,
         ))
         self.assertEqual(summary.persistence_error, 0)
         with database.get_connection() as connection:
@@ -487,6 +537,7 @@ class VerifiedIdentityPersistenceTests(unittest.TestCase):
         self.assertEqual(summary.jobs_processed, 3)
         self.assertEqual(summary.source_outcomes[job["source"]], dict(
             jobs_processed=3, descriptions_updated=0, newly_recovered_complete=0, newly_verified=1,
+            newly_matched=0,
         ))
         self.assertEqual(len(self.saved()), 1)
 

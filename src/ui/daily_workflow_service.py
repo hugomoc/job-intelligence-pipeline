@@ -320,9 +320,8 @@ def run_description_enrichment(
         # descriptions or writes attempts. The existing resolver verifies hints.
         if jobs:
             candidates = load_verified_reuse_candidates(minimum_words=minimum_words)
-            from src.enrichment.employer_careers import remember_verified_careers
-            for candidate in candidates:
-                remember_verified_careers(candidate)
+            # P1c-1: stored verifications are not employer-ownership evidence and
+            # no longer seed the careers cache (only in-process attested chains do).
             annotate_known_official_candidates(
                 jobs, candidates)
         from src.enrichment.public_search import SearchRequestBudget
