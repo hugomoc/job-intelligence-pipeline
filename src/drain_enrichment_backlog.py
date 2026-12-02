@@ -19,7 +19,9 @@ from src.enrich_jobs import (
     prepare_verified_candidate_metadata_before_queue, existing_description_result,
     EnrichmentProcessingResult,
 )
-from src.enrichment.official_job_resolver import OFFICIAL_FOUND_VERIFIED, PublicSearchCircuit
+from src.enrichment.official_job_resolver import (
+    OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED, PublicSearchCircuit,
+)
 from src.enrichment.public_search import provider_metrics
 
 
@@ -120,7 +122,8 @@ def drain(client, *, batch_size=250, delay=0.5, max_jobs=None,
               'starting': summarize_enrichment_queue(queue),
               'starting_never_attempted_needing_jd': len(pending_jobs(queue)),
               'processed': 0, 'descriptions_updated': 0,
-              'official_resolved': 0, 'verified_descriptions_reused': 0, 'statuses': {}, 'batches': 0,
+              'official_resolved': 0, 'official_matched_unverified': 0,
+              'verified_descriptions_reused': 0, 'statuses': {}, 'batches': 0,
               'stop_reason': None, 'last_record_key': None}
     emit('Starting queue: ' + json.dumps(report['starting']))
     emit(f"Never-attempted jobs needing a JD: {report['starting_never_attempted_needing_jd']}")
@@ -182,6 +185,9 @@ def drain(client, *, batch_size=250, delay=0.5, max_jobs=None,
                 reused = bool(job.get('drain_verified_reuse'))
                 report['verified_descriptions_reused'] += int(reused)
                 report['official_resolved'] += int(reused or bool(official and official.status == OFFICIAL_FOUND_VERIFIED))
+                # Reported separately: same posting, employer ownership not verified.
+                report['official_matched_unverified'] += int(bool(
+                    official and official.status == OFFICIAL_MATCHED_UNVERIFIED))
                 status = processed.stored_status
                 statuses[status] = statuses.get(status, 0) + 1
                 report['statuses'][status] = report['statuses'].get(status, 0) + 1

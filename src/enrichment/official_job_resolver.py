@@ -54,6 +54,10 @@ OFFICIAL_AMBIGUOUS = "AMBIGUOUS"
 OFFICIAL_BLOCKED = "BLOCKED"
 OFFICIAL_ERROR = "ERROR"
 OFFICIAL_SEARCH_DEFERRED = "SEARCH_DEFERRED"
+# P1c-1: the posting is the same job (identity, exact ATS-reported company,
+# location, requisition, canonical URL and description quality all passed), but
+# the employer's ownership of the ATS tenant is not independently attested.
+OFFICIAL_MATCHED_UNVERIFIED = "MATCHED_UNVERIFIED"
 
 
 class SearchDeferredError(RuntimeError):
@@ -180,6 +184,12 @@ class VerifiedOfficialJob:
     candidate: OfficialJobCandidate
     result: JobDescriptionResult
     validation: JobIdentityValidation
+    # True when the posting may become an official verification: the employer's
+    # ownership of its ATS tenant is attested, or it is not ATS-hosted (existing
+    # R2 employer-host rules then apply unchanged). Otherwise it is only matched.
+    official_eligible: bool = True
+    # The candidate's chain is bound to this employer and this exact posting.
+    ownership_attested: bool = False
 
 
 @dataclass(frozen=True)
@@ -198,6 +208,13 @@ class OfficialJobResolutionResult:
     error_message: str | None = None
     posting_identity_evidence: dict | None = None
     employer_provenance: dict | None = None
+    # P1c-1: 'chain' when the employer's ownership of this ATS destination was
+    # attested in this process; 'persisted_record' only for reuse of a stored
+    # ownership-grade verification. None means no ownership claim. Either value
+    # is only a claim: the save boundary re-checks the chain or the persisted
+    # record (ownership_record_key) before any ownership label is written.
+    ownership_attestation: str | None = None
+    ownership_record_key: str | None = None
 
 
 def now_utc() -> datetime:
@@ -716,13 +733,24 @@ def _ats_posting_detail_fallback(candidate, client, result, incomplete):
                                           timeout_seconds=CANDIDATE_HTTP_TIMEOUT_SECONDS)
         note = f"greenhouse job board API {api.status}" + (f" (HTTP {api.http_status})" if api.http_status else "")
         if api.status == "enriched":
-            return _with(api, posting_detail="used: " + note)
+            # Prefer the API's company, subject to the conflict rule: a company
+            # the page already reported for this posting must agree with it.
+            from src.enrichment.job_identity import normalize_company_name
+            from src.verified_posting_identity import ATS_COMPANY_EVIDENCE_SOURCES
+            page_company = (normalize_company_name(result.resolved_company or "")
+                            if result.resolved_company_source in ATS_COMPANY_EVIDENCE_SOURCES else "")
+            conflict = bool(api.company_evidence_conflict or result.company_evidence_conflict or (
+                page_company and api.resolved_company
+                and normalize_company_name(api.resolved_company) != page_company))
+            return _with(api, posting_detail="used: " + note, company_evidence_conflict=conflict)
         return _with(result, posting_detail="attempted: " + note)
     if ats_type_for_url(candidate.url) == "icims" and (result.status == "no_description" or incomplete):
         framed = fetch_job_description(_icims_iframe_url(candidate.url), client,
                                        timeout_seconds=CANDIDATE_HTTP_TIMEOUT_SECONDS)
+        from src.verified_posting_identity import same_specific_posting
         expected = verified_posting_key_from_url(candidate.url)
-        same = bool(expected) and verified_posting_key_from_url(framed.final_url or "") == expected
+        # Same key AND same iCIMS host (tenant): icims:<id> carries no tenant.
+        same = bool(expected) and same_specific_posting(framed.final_url or "", candidate.url)
         note = f"icims in_iframe view {framed.status}" + (f" (HTTP {framed.http_status})" if framed.http_status else "")
         if framed.status == "enriched" and same:
             return _with(framed, posting_detail="used: " + note)
@@ -832,8 +860,13 @@ def candidate_specific_posting_key(
     if not fetched_posting_scope_valid(result.final_url or candidate.url, result, candidate.employer_provenance):
         return ''
     from src.enrich_jobs import official_status_value, stored_verified_key_is_trusted
+    from src.verified_posting_identity import verified_posting_key_from_url
+    # A stored verification may only re-confirm its OWN posting; it never
+    # licenses a different employer URL (legacy trust does not propagate).
     allow_employer = (candidate.source == "employer" and bool(candidate.employer_provenance)) or (
         official_status_value(job) == OFFICIAL_FOUND_VERIFIED and stored_verified_key_is_trusted(job)
+        and verified_posting_key_from_url(result.final_url or candidate.url)
+        == str(job.get("verified_posting_key") or "").strip()
     )
     if candidate.employer_provenance:
         from src.verified_posting_identity import posting_urls_equivalent
@@ -877,11 +910,47 @@ def validate_candidate_result(
     if not validation.accepted:
         return None
 
+    # Posting identity is not employer ownership. An ATS-hosted posting whose
+    # tenant ownership is not attested needs exact agreement with the company
+    # the ATS itself reports; it can then only be a matched posting.
+    if ownership_unverified_company_reason(job, candidate, result):
+        return None
+
+    company = job.get("company_name")
     return VerifiedOfficialJob(
         candidate=candidate,
         result=result,
         validation=validation,
+        official_eligible=official_verification_eligible(candidate, result, company),
+        ownership_attested=candidate_ownership_attested(candidate, result, company),
     )
+
+
+def candidate_ownership_attested(candidate: OfficialJobCandidate, result: JobDescriptionResult,
+                                 company: str | None) -> bool:
+    """An attested A -> B/C chain of THIS employer covering this exact posting."""
+    from src.verified_posting_identity import ownership_chain_supports
+    return candidate.source == "employer" and ownership_chain_supports(
+        candidate.employer_provenance, result.final_url or candidate.url, company)
+
+
+def official_verification_eligible(candidate: OfficialJobCandidate, result: JobDescriptionResult,
+                                   company: str | None) -> bool:
+    from src.verified_posting_identity import is_ats_hosted_posting
+    return (not is_ats_hosted_posting(result.final_url or candidate.url)
+            or candidate_ownership_attested(candidate, result, company))
+
+
+def ownership_unverified_company_reason(job: dict, candidate: OfficialJobCandidate,
+                                        result: JobDescriptionResult) -> str:
+    """Why an ownership-unverified ATS posting fails the company rule ('' if it passes/applies not)."""
+    from src.verified_posting_identity import ATS_COMPANY_EVIDENCE_SOURCES, ats_company_agrees
+    if (official_verification_eligible(candidate, result, job.get("company_name"))
+            or ats_company_agrees(job.get("company_name"), result)):
+        return ""
+    if not result.resolved_company or result.resolved_company_source not in ATS_COMPANY_EVIDENCE_SOURCES:
+        return "ownership unverified: ATS-reported company evidence missing"
+    return "ownership unverified: ATS-reported company does not exactly match"
 
 
 def choose_verified_candidate(
@@ -890,6 +959,7 @@ def choose_verified_candidate(
     ranked = sorted(
         verified_jobs,
         key=lambda item: (
+            item.official_eligible,
             item.validation.confidence,
             item.result.word_count,
         ),
@@ -918,6 +988,24 @@ def choose_verified_candidate(
                 resolved_location=best.result.resolved_location,
             )
 
+    if not best.official_eligible:
+        # Same posting, ownership unverified: keep the description evidence,
+        # never an official URL, verification or ownership claim.
+        return OfficialJobResolutionResult(
+            status=OFFICIAL_MATCHED_UNVERIFIED,
+            official_job_url=None,
+            official_url_source=best.candidate.source,
+            official_url_resolved_at=now_utc(),
+            official_url_confidence=best.validation.confidence,
+            official_url_validation_reason=(
+                best.validation.reason + "; employer ownership of the ATS tenant not independently established"),
+            resolved_title=best.result.resolved_title,
+            resolved_company=best.result.resolved_company,
+            resolved_location=best.result.resolved_location,
+            description_result=best.result,
+            identity_validation=best.validation,
+        )
+
     return OfficialJobResolutionResult(
         status=OFFICIAL_FOUND_VERIFIED,
         official_job_url=best.result.final_url or best.candidate.url,
@@ -930,6 +1018,7 @@ def choose_verified_candidate(
         resolved_location=best.result.resolved_location,
         description_result=best.result,
         identity_validation=best.validation,
+        ownership_attestation=("chain" if best.ownership_attested else None),
     )
 
 
@@ -1112,7 +1201,11 @@ def _resolve_from_candidates(
                     **trusted_identity_proof(job, result),
                 )
                 last_rejection_reason = validation.reason
-                job["candidate_validation_trace"][-1]["reason"] = validation.reason
+                if validation.accepted and result.status == "enriched":
+                    # Identity alone passed; the ownership company rule rejected it.
+                    last_rejection_reason = (ownership_unverified_company_reason(job, candidate, result)
+                                             or validation.reason)
+                job["candidate_validation_trace"][-1]["reason"] = last_rejection_reason
             continue
 
         verified_jobs.append(verified)
@@ -1154,7 +1247,8 @@ def _resolve_from_candidates(
                 official_url_validation_reason=(
                     chosen.official_url_validation_reason + '; current employer posting verified; historical match: '
                     + identity_evidence['historical_match']
-                    if selected.candidate.employer_provenance else chosen.official_url_validation_reason))
+                    if selected.candidate.employer_provenance and chosen.status == OFFICIAL_FOUND_VERIFIED
+                    else chosen.official_url_validation_reason))
         trace = job.get("public_search_trace", {})
         if trace.get("provider") and chosen.status == OFFICIAL_FOUND_VERIFIED:
             metric(client, trace["provider"], "verified_official_resolutions")
@@ -1209,7 +1303,8 @@ def resolve_official_job(
     employer_candidates = discover_employer_candidates(job, client, deadline=deadline)
     if employer_candidates:
         employer_result = resolve_from_candidates(job, client, employer_candidates, 'employer', deadline=deadline)
-        if employer_result.status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_AMBIGUOUS, OFFICIAL_SEARCH_DEFERRED}:
+        if employer_result.status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED,
+                                      OFFICIAL_AMBIGUOUS, OFFICIAL_SEARCH_DEFERRED}:
             return employer_result
     ats_started = time.monotonic()
     try:
@@ -1235,6 +1330,7 @@ def resolve_official_job(
 
         if ats_result.status in {
             OFFICIAL_FOUND_VERIFIED,
+            OFFICIAL_MATCHED_UNVERIFIED,
             OFFICIAL_AMBIGUOUS,
             OFFICIAL_SEARCH_DEFERRED,
         }:

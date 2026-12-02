@@ -156,8 +156,10 @@ class RecognitionTests(Base):
 
 class FetchedScopeTests(Base):
     def proof(self, careers_url, **extra):
-        return dict(company='widget', corporate_url=CORP, careers_url=careers_url,
-                    basis='fetched_reciprocal_employer_careers_link', **extra)
+        # P1c-1: only an independently attested chain (generated root with matching
+        # organization data, published link to the exact tenant) is tenant proof.
+        return dict(company='widget', corporate_root=CORP, corporate_url=CORP, careers_url=careers_url,
+                    root_source='generated', basis='fetched_corporate_brand_and_published_careers_link', **extra)
 
     def test_fetched_identity_and_exact_tenant_provenance_are_both_required(self):
         for url, tenant, other in ((PIN, PIN_TENANT, 'https://other.pinpointhq.com/'),
@@ -209,20 +211,19 @@ class FetchedScopeTests(Base):
 
 class ResolutionTests(Base):
     def test_search_found_posting_verifies_only_with_reciprocal_corporate_link(self):
+        # P1c-1: a website declared by the posting is a discovery probe only; a
+        # reciprocal tenant link (even with matching title/og:url) never verifies.
         for url, tenant, other in ((PIN, PIN_TENANT, 'https://other.pinpointhq.com/'),
                                    (RIP, RIP_TENANT, 'https://ats.rippling.com/other/jobs')):
-            for corporate, accepted in ((corporate_html(tenant), True), (corporate_html(other), False),
-                                        ('<title>Widget | Careers</title>', False),
-                                        (f'<title>Unrelated</title><meta property="og:url" content="{CORP}">'
-                                         f'<a href="{tenant}">Careers</a>', False)):
+            for corporate in (corporate_html(tenant), corporate_html(other),
+                              '<title>Widget | Careers</title>',
+                              (f'<title>Unrelated</title><meta property="og:url" content="{CORP}">'
+                               f'<a href="{tenant}">Careers</a>')):
                 with self.subTest(url=url, corporate=corporate[:60]):
                     careers.CAREERS_CACHE.clear()
                     found = resolve({url: posting_html(url), CORP: corporate}, url)
-                    self.assertEqual(found.status == 'FOUND_VERIFIED', accepted, found.official_url_validation_reason)
-                    if accepted:
-                        self.assertEqual(found.employer_provenance['basis'], 'fetched_reciprocal_employer_careers_link')
-                        self.assertEqual(verified_posting_key_from_url(found.official_job_url),
-                                         verified_posting_key_from_url(url))
+                    self.assertNotEqual(found.status, 'FOUND_VERIFIED', found.official_url_validation_reason)
+                    self.assertIsNone(found.employer_provenance)
 
     def test_wrong_title_employer_location_or_requisition_is_not_verified(self):
         for url, tenant in ((PIN, PIN_TENANT), (RIP, RIP_TENANT)):
@@ -258,21 +259,58 @@ class DiscoveryIntegrationTests(Base):
         self.assertTrue(all(c.employer_provenance is None for c in found))
 
     def test_employer_first_discovery_binds_candidates_to_the_published_tenant(self):
+        # P1c-1: the tenant is owned through an independently generated root
+        # (company-name probe with matching structured organization data); a
+        # search-lead root could not establish ownership of the tenant.
+        root = careers.corporate_roots(job()['company_name'])[0]
         corporate_root = ('<script type="application/ld+json">' + json.dumps(
-            {'@type': 'Organization', 'name': 'Widget', 'url': CORP}) + '</script>'
+            {'@type': 'Organization', 'name': 'Widget', 'url': root}) + '</script>'
             f'<a href="{RIP_TENANT}">Careers</a>')
         inventory = (f'<title>Widget jobs</title><a href="/widget/jobs/{UUID1}">Data Engineer</a>'
                      f'<a href="/other/jobs/{UUID2}">Data Engineer</a>')
-        pages = {CORP: corporate_root, RIP_TENANT: inventory, RIP: posting_html(RIP)}
+        pages = {root: corporate_root, RIP_TENANT: inventory, RIP: posting_html(RIP, website=root)}
         with patch.object(resolver, 'fetch_dynamic_job_description', return_value=None), \
                 httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, headers=HTML, text=pages[str(r.url)])
                                                            if str(r.url) in pages else httpx.Response(404))) as client:
-            candidates = careers.discover_employer_candidates(job(), client, corporate_leads=[CORP])
+            with_lead = careers.discover_employer_candidates(job(), client, corporate_leads=[CORP])
+            careers.CAREERS_CACHE.clear()
+            candidates = careers.discover_employer_candidates(job(), client)
             self.assertEqual([c.url for c in candidates], [RIP])
             self.assertEqual(candidates[0].source, 'employer')
             found = resolver.resolve_from_candidates(job(), client, candidates, 'employer')
         self.assertEqual(found.status, 'FOUND_VERIFIED', found.official_url_validation_reason)
         self.assertEqual(found.employer_provenance['basis'], 'fetched_corporate_brand_and_published_careers_link')
+
+
+class P1bHostedTenantOwnershipTests(Base):
+    """P1b (approved P1a contract): hosted-tenant ownership gates cannot be bypassed."""
+
+    def test_p1b_guessed_origin_record_cannot_bypass_the_hosted_tenant_ownership_gate(self):
+        violations = []
+        for url, platform in ((PIN, 'pinpoint'), (RIP, 'rippling')):
+            careers.CAREERS_CACHE.clear()
+            legacy = dict(job(), record_key='p1b-legacy', official_job_url=url, official_url_status='FOUND_VERIFIED',
+                          official_url_source=platform, official_resolved_company='Widget',
+                          verified_posting_key=verified_posting_key_from_url(url),
+                          verified_posting_key_source='official_found_verified', verified_posting_key_trust='trusted')
+            careers.remember_verified_careers(legacy)   # a seeding path reached by re-saving history
+            other = url.replace(UUID1, UUID2)
+            # The corporate site publishes no link to this tenant.
+            found = resolve({other: posting_html(other), CORP: '<title>Widget | Home</title>'}, other)
+            if found.status == 'FOUND_VERIFIED':
+                violations.append(f'{platform}: {(found.employer_provenance or {}).get("basis")}')
+        self.assertEqual(violations, [], 'hosted tenant verified through a guessed-origin record')
+
+    def test_p1b_posting_declared_website_cannot_bootstrap_ownership_with_a_reciprocal_link(self):
+        # Website taken from the candidate posting, accepted today on <title>, og:url
+        # and a link back to the tenant. No structured organization evidence exists.
+        violations = []
+        for url, tenant in ((PIN, PIN_TENANT), (RIP, RIP_TENANT)):
+            careers.CAREERS_CACHE.clear()
+            found = resolve({url: posting_html(url), CORP: corporate_html(tenant)}, url)
+            if found.status == 'FOUND_VERIFIED':
+                violations.append(f'{url}: {(found.employer_provenance or {}).get("basis")}')
+        self.assertEqual(violations, [], 'posting-declared website bootstrapped ownership')
 
 
 if __name__ == '__main__':

@@ -88,8 +88,8 @@ def _ats_resolution(state: ResolutionState, runtime: Runtime[ResolutionContext])
         source="ats", deadline=state["deadline"],
     )
     terminal = result.status in {
-        resolver.OFFICIAL_FOUND_VERIFIED, resolver.OFFICIAL_AMBIGUOUS,
-        resolver.OFFICIAL_SEARCH_DEFERRED,
+        resolver.OFFICIAL_FOUND_VERIFIED, resolver.OFFICIAL_MATCHED_UNVERIFIED,
+        resolver.OFFICIAL_AMBIGUOUS, resolver.OFFICIAL_SEARCH_DEFERRED,
     }
     return _finish(state, "ats_resolution", started,
                    result=_pack_result(result) if terminal else None)

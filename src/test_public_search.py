@@ -67,11 +67,14 @@ class SearchTests(unittest.TestCase):
     def test_valid_posting_accepted_through_existing_validator(self):
         with self.client(page=job_posting_html('Senior Analytics Engineer', 'Seismic')) as client:
             result = self.resolve(client)
-            self.assertEqual(result.status, resolver.OFFICIAL_FOUND_VERIFIED)
+            # P1c-1: a search-found ATS posting is matched (identity accepted,
+            # exact ATS company) but not verified: tenant ownership not attested.
+            self.assertEqual(result.status, resolver.OFFICIAL_MATCHED_UNVERIFIED)
             self.assertTrue(result.identity_validation.accepted)
-            self.assertEqual(result.official_job_url, URL)
+            self.assertIsNone(result.official_job_url)
+            self.assertEqual(result.description_result.final_url, URL)
             self.assertGreater(result.description_result.word_count, 80)
-            self.assertEqual(provider_metrics(client)['serper']['verified_official_resolutions'], 1)
+            self.assertEqual(provider_metrics(client)['serper'].get('verified_official_resolutions', 0), 0)
 
     def test_snippet_cannot_supply_missing_posting_identity(self):
         with self.client(page='<main>Responsibilities include '+('SQL requirements '*100)+'</main>') as client, \
@@ -270,8 +273,9 @@ class SearchTests(unittest.TestCase):
                        company_name='Pfizer')
             outcome = resolver.resolve_official_job(job, client,
                                                    resolver.PublicSearchCircuit())
-            self.assertEqual(outcome.status, resolver.OFFICIAL_FOUND_VERIFIED)
-            self.assertEqual(outcome.official_job_url, posting)
+            # P1c-1: search-led Workday posting -> matched, not verified.
+            self.assertEqual(outcome.status, resolver.OFFICIAL_MATCHED_UNVERIFIED)
+            self.assertEqual(outcome.description_result.final_url, posting)
             self.assertEqual(len([url for url in calls if 'api.tavily.com' in url]), 1)
             self.assertEqual(len([url for url in calls if '/wday/cxs/' in url]), 1)
             self.assertNotIn(root, calls)

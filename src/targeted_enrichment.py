@@ -203,12 +203,19 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
         if first is not None and recent_cutoff <= first <= reference:
             return (0, -first.timestamp(), *priority(j))
         return (1, 0.0, *priority(j))
-    fresh = sorted((j for j in candidates if j['daily_queue_kind'] != 'deferred_retry'), key=priority)
-    retries = sorted((j for j in candidates if j['daily_queue_kind'] == 'deferred_retry'), key=retry_priority)
+    # P1c-1: complete matched-but-unverified jobs are kept out of the two lanes
+    # and only fill slots no other runnable job needs, so the order of every
+    # other candidate is exactly what it would be without them.
+    from src.enrich_jobs import is_complete_matched_job
+    backfill = sorted((j for j in candidates if is_complete_matched_job(j)), key=retry_priority)
+    lanes = [j for j in candidates if not is_complete_matched_job(j)]
+    fresh = sorted((j for j in lanes if j['daily_queue_kind'] != 'deferred_retry'), key=priority)
+    retries = sorted((j for j in lanes if j['daily_queue_kind'] == 'deferred_retry'), key=retry_priority)
     ordered = []
     for index in range(max(len(fresh), len(retries))):
         if index < len(fresh): ordered.append(fresh[index])
         if index < len(retries): ordered.append(retries[index])
+    ordered.extend(backfill)
     selected = ordered[:limit]
     stats.update(runnable=len(candidates), selected=len(selected),
                  pending_employer_by_source=dict(sorted(pending_sources.items())),

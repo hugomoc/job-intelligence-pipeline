@@ -15,6 +15,7 @@ from src.verified_posting_identity import JOB_ID_QUERY_PARAMETERS
 
 
 OFFICIAL_FOUND_VERIFIED = "FOUND_VERIFIED"
+OFFICIAL_MATCHED_UNVERIFIED = "MATCHED_UNVERIFIED"
 _GREENHOUSE_PUBLIC_HOSTS = {
     "boards-api.greenhouse.io": "job-boards.greenhouse.io",
     "boards-api.eu.greenhouse.io": "job-boards.eu.greenhouse.io",
@@ -41,6 +42,16 @@ def identity_validation_passed(job: dict[str, Any]) -> bool:
         return float(confidence) >= 0.78
     except (TypeError, ValueError):
         return False
+
+
+def matched_identity_passed(job: dict[str, Any]) -> bool:
+    """A stored matched posting keeps its link through a later transient failure.
+
+    MATCHED_UNVERIFIED is persisted only after the save guard validated the
+    posting's identity; the latest attempt's status (e.g. blocked) does not
+    revoke it. The stored identity confidence must still pass.
+    """
+    return identity_validation_passed(dict(job, enrichment_status="enriched"))
 
 
 def public_job_navigation_url(url: str | None) -> str | None:
@@ -102,6 +113,17 @@ def _select_job_open_target(job: dict[str, Any]) -> JobOpenTarget:
             label="Open official job",
             url=official_url,
             note="Verified official employer/ATS posting.",
+        )
+
+    resolved_url = str(job.get("resolved_candidate_url") or "").strip()
+    if (official_status == OFFICIAL_MATCHED_UNVERIFIED and resolved_url
+            and matched_identity_passed(job)):
+        # P1c-1: the existing matched-posting presentation, also for aggregator
+        # alerts. Same job, employer ownership not verified.
+        return JobOpenTarget(
+            label="Open matched posting (not verified)",
+            url=resolved_url,
+            note="Resolved page passed identity validation.",
         )
 
     if is_aggregator_job(job):

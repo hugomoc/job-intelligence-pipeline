@@ -108,8 +108,9 @@ def check_job(job, client, config=None, now=None):
         except (ValueError,TypeError): pass
     evidence={'http_status':code,'final_url':final,'resolved_title':parsed.resolved_title,'resolved_title_source':parsed.resolved_title_source,'resolved_company':parsed.resolved_company,'resolved_company_source':parsed.resolved_company_source,'resolved_location':parsed.resolved_location,'resolved_location_source':parsed.resolved_location_source,'resolved_job_id':parsed.resolved_job_id,'resolved_job_id_source':parsed.resolved_job_id_source}
     # Title/company are independently extracted, never supplied as resolved fields.
-    from src.enrich_jobs import trusted_original_identity_key
-    original_proof=trusted_original_identity_key(job)
+    from src.enrich_jobs import scoped_original_identity_key
+    # Original-key evidence counts only for the same specific posting (tenant scope).
+    original_proof=scoped_original_identity_key(job, final)
     identity=validate_job_identity(original_title=job.get('title'),original_company=job.get('company_name'),resolved_title=parsed.resolved_title,resolved_company=parsed.resolved_company,trusted_original_posting_key=original_proof,resolved_posting_key=verified_posting_key_from_url(final))
     evidence['identity_reason']=identity.reason
     # JobPosting canonical URL is fetched evidence, not a search hint.

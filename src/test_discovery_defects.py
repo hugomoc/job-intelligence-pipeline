@@ -108,7 +108,9 @@ class ScopeTests(unittest.TestCase):
             self.assertEqual(verified_posting_key_from_url(url),'')
 
     def test_breezy_needs_reciprocal_fetched_employer_link(self):
-        for corporate, accepted in [('<a href="https://widget.breezy.hr/">Careers</a>', True),
+        # P1c-1: a posting-declared website's reciprocal link (with matching title
+        # and og:url) is a discovery probe, never Breezy tenant ownership.
+        for corporate, accepted in [('<a href="https://widget.breezy.hr/">Careers</a>', False),
                                      ('Widget careers', False),
                                      ('<a href="https://other.breezy.hr/">Careers</a>', False)]:
             with self.subTest(corporate=corporate):
@@ -160,6 +162,13 @@ class ScopeTests(unittest.TestCase):
         found = resolver.OfficialJobResolutionResult('FOUND_VERIFIED', POST, 'workday',
             resolver.now_utc(), 1.0, 'identity accepted', 'Data Engineer', 'Widget',
             'United States', parsed, identity)
+        # P1c-1: verification needs the employer's attested ownership of the tenant.
+        tenant_root = 'https://' + urlsplit(POST).hostname + '/'
+        found = replace(found, official_url_source='employer', ownership_attestation='chain',
+                        employer_provenance=dict(company='widget', root_source='generated',
+                            basis='fetched_corporate_brand_and_published_careers_link',
+                            corporate_root='https://widget.com/', corporate_url='https://widget.com/',
+                            careers_url=tenant_root, inventory_url=tenant_root, posting_url=POST))
         with patch.object(enrich_jobs, 'get_connection', side_effect=AssertionError('No DB expected')):
             for invalid in (replace(parsed, resolved_job_id=None), replace(parsed, resolved_job_id='JR124')):
                 with self.assertRaises(ValueError):
@@ -280,12 +289,24 @@ class ArchivedDiscoveryTests(unittest.TestCase):
                 bodies.require_complete()
                 with self.subTest(company=old['company'],url=url):
                     different_senior='senior-data-engineer' in url and old['company']=='Highmark'
-                    self.assertEqual(found.status=='FOUND_VERIFIED',not different_senior)
-                    if found.status=='FOUND_VERIFIED':
-                        keys.add(verified_posting_key_from_url(found.official_job_url))
-                        self.assertTrue(enrich_jobs._validate_official_identity_for_save(
-                            original,found.description_result,found.identity_validation,found).accepted)
-        self.assertEqual(len(keys),3)  # Two EasyPay records, one employer position.
+                    breezy=old['company']=='EasyPay Finance'
+                    # Approved P1c-1 contract: these candidates were found by search,
+                    # with no independent ownership chain. They are never
+                    # FOUND_VERIFIED. A same-posting ATS candidate whose ATS-reported
+                    # company exactly matches may be MATCHED_UNVERIFIED (no official
+                    # URL); Breezy, a hosted tenant, has no ownership-unverified
+                    # recovery; a different posting is neither.
+                    self.assertNotEqual(found.status,'FOUND_VERIFIED')
+                    if found.status=='MATCHED_UNVERIFIED':
+                        self.assertFalse(different_senior or breezy)
+                        self.assertIsNone(found.official_job_url)
+                        enrich_jobs._validate_matched_posting_for_save(
+                            original,found.description_result,found.identity_validation,found)
+                        keys.add(verified_posting_key_from_url(found.description_result.final_url))
+                    else:
+                        self.assertIsNone(found.official_job_url)
+        # At most the two non-Breezy positions (Tandem, Highmark) can be matched.
+        self.assertLessEqual(len(keys),2)
 
 
 if __name__ == '__main__':
