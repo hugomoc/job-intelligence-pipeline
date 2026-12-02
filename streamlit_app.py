@@ -1061,7 +1061,8 @@ if enrich_descriptions_clicked or (run_daily_clicked and ingestion_succeeded):
                     {"Source": source, "Processed": counts["jobs_processed"],
                      "Descriptions updated": counts["descriptions_updated"],
                      "Newly complete": counts["newly_recovered_complete"],
-                     "Newly verified": counts["newly_verified"]}
+                     "Newly verified": counts["newly_verified"],
+                     "Newly matched (not verified)": counts.get("newly_matched", 0)}
                     for source, counts in sorted(enrichment_result.source_outcomes.items())
                 ], hide_index=True)
             st.write(f"Pages blocked: {enrichment_result.blocked}")

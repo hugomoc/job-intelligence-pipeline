@@ -656,13 +656,25 @@ class Tests(unittest.TestCase):
         self.assertIsNone(resolver.validate_candidate_result(original() | {'location': 'Boston, MA'}, candidate, result))
 
     def test_previously_verified_employer_reuses_careers_host(self):
+        # P1c-1: a stored verification is not ownership evidence. The careers host
+        # is reused only from a chain attested earlier in this process.
         with self.client(self.pages()) as client:
-            candidates = careers.discover_employer_candidates(trusted(), client)
-            self.assertTrue(candidates)
-            self.assertNotIn(CORP, self.requests)
+            self.assertTrue(careers.discover_employer_candidates(trusted(), client))
+            self.assertIn(CORP, self.requests)          # no proof seeded from the record
+        with self.client(self.pages()) as client:
+            self.assertTrue(careers.discover_employer_candidates(trusted(), client))
+            self.assertNotIn(CORP, self.requests)       # attested chain reused, root not refetched
 
     def test_other_verified_posting_can_seed_employer_without_borrowing_its_job(self):
-        self.assertTrue(careers.remember_verified_careers(trusted()))
+        # P1c-1: renamed behaviour - another stored verified posting cannot seed
+        # employer proof; a chain proven in this process is reused for a second job.
+        self.assertIsNone(careers.remember_verified_careers(trusted()))
+        self.assertFalse(careers.CAREERS_CACHE)
+        with self.client(self.pages()) as client:
+            self.assertTrue(careers.discover_employer_candidates(original(), client))
+            self.assertIn(CORP, self.requests)
+        self.assertEqual(careers.remember_verified_careers(trusted())['basis'],
+                         'fetched_corporate_brand_and_published_careers_link')
         with self.client(self.pages()) as client:
             candidates = careers.discover_employer_candidates(original(), client)
             self.assertTrue(candidates)
@@ -900,12 +912,12 @@ class R2SearchPostingTests(unittest.TestCase):
         }
         other = _MANTECH_POST.replace('67112', '67890')
         job = original() | {'title': 'Lead Cloud Data Platform Engineer', 'company_name': 'MANTECH'}
-        self.assertTrue(careers.remember_verified_careers(previously_verified))
+        # P1c-1: a stored verification (legacy label, no attested chain) cannot
+        # seed host scope for another posting.
+        self.assertIsNone(careers.remember_verified_careers(previously_verified))
         result = self.resolve(job, [other], {other: r2_posting(job, other, '67890')})
-        self.assertEqual(result.status, 'FOUND_VERIFIED')
-        self.assertEqual(result.official_job_url, other)
-        self.assertEqual(result.employer_provenance['root_source'], 'verified_record')
-        self.assertEqual(result.employer_provenance['corporate_root'], _MANTECH_POST)
+        self.assertNotEqual(result.status, 'FOUND_VERIFIED')
+        self.assertIsNone(result.employer_provenance)
 
     def test_search_root_redirect_cannot_become_independent(self):
         lead = 'https://mantech-careers.example/'
@@ -946,8 +958,9 @@ class R2SearchPostingTests(unittest.TestCase):
                     """SELECT official_job_url, official_url_source, verified_posting_key,
                               verified_posting_key_source, verified_posting_key_trust
                        FROM job_enrichment_attempts WHERE record_key=?""", [job['record_key']]).fetchone(),
+                    # P1c-1: chain from a generated (independent) root -> ownership-grade key.
                     (_MANTECH_POST, 'employer', verified_posting_key_from_url(_MANTECH_POST),
-                     'official_found_verified', 'trusted'))
+                     'employer_ownership_verified', 'trusted'))
             with self.assertRaises(ValueError):
                 enrich_jobs.save_enrichment_attempt(job, result.description_result,
                     official_resolution=replace(result, employer_provenance=None))
@@ -981,7 +994,10 @@ class R2SearchPostingTests(unittest.TestCase):
         self.assertEqual(result.employer_provenance['careers_url'], careers_page)
         self.assertEqual(result.employer_provenance['root_source'], 'search_lead')
         self.assertEqual(result.employer_provenance['corporate_root'], home)
-        repeated = self.resolve(original() | job, [_SEVITA_POST], pages)
+        # P1c-1: only independently rooted chains are cached; a search-dependent
+        # chain is rediscovered from each job's own search lead (R2 unchanged).
+        self.assertNotEqual(self.resolve(original() | job, [_SEVITA_POST], pages).status, 'FOUND_VERIFIED')
+        repeated = self.resolve(original() | job, [_SEVITA_POST], pages, [home])
         self.assertEqual(repeated.status, 'FOUND_VERIFIED')
         self.assertEqual(repeated.employer_provenance['root_source'], 'search_lead')
         self.assertEqual(result.official_job_url, _SEVITA_POST)
@@ -1152,6 +1168,129 @@ class R2SearchPostingTests(unittest.TestCase):
                     self.assertEqual(trace['official_url_source'], 'employer')
                     if not scenario.startswith('redirect'):
                         self.assertEqual(trace['fetch_status'], 'enriched')
+
+
+# --------------------------------------------------------------------------
+# P1b (approved P1a contract): trust propagation and corporate evidence.
+# A legacy record verified through an ATS-labelled (guessed or search-found)
+# candidate keeps its stored status, but is not employer-ownership evidence.
+# --------------------------------------------------------------------------
+P1B_COMPANY = 'Acme Analytics'
+P1B_ROOT = 'https://acmeanalytics.com/'
+P1B_BOARD = 'https://job-boards.greenhouse.io/acmeanalytics'
+P1B_API = 'https://boards-api.greenhouse.io/v1/boards/acmeanalytics/jobs?content=true'
+P1B_LEGACY_POST = P1B_BOARD + '/jobs/101'
+P1B_OTHER_POST = P1B_BOARD + '/jobs/202'
+
+
+def p1b_legacy_guessed(**kw):
+    record = dict(record_key='p1b-legacy', source='linkedin', title='Senior Data Engineer',
+                  company_name=P1B_COMPANY, location='Remote', official_job_url=P1B_LEGACY_POST,
+                  official_url_status='FOUND_VERIFIED', official_url_source='greenhouse',
+                  official_resolved_company=P1B_COMPANY, verified_posting_key='greenhouse:101',
+                  verified_posting_key_source='official_found_verified', verified_posting_key_trust='trusted')
+    record.update(kw)
+    return record
+
+
+def p1b_ats_posting(title, company=P1B_COMPANY):
+    node = {'@type': 'JobPosting', 'title': title, 'hiringOrganization': {'name': company},
+            'jobLocation': {'name': 'Remote'}, 'description': DESCRIPTION}
+    return '<script type="application/ld+json">' + json.dumps(node) + '</script>'
+
+
+def p1b_tenant_pages():
+    return {P1B_BOARD: '<title>Jobs</title>', 'https://boards.greenhouse.io/acmeanalytics': '<title>Jobs</title>',
+            P1B_API: httpx.Response(200, json={'jobs': [{'id': 202, 'title': 'Analytics Engineer',
+                                                         'absolute_url': P1B_OTHER_POST}]}),
+            P1B_OTHER_POST: p1b_ats_posting('Analytics Engineer')}
+
+
+class P1bTrustPropagationTests(unittest.TestCase):
+    setUp = Tests.setUp
+    client = Tests.client
+
+    def assert_not_employer_proof(self, candidates, label):
+        promoted = [(c.url, (c.employer_provenance or {}).get('basis')) for c in candidates if c.source == 'employer']
+        self.assertEqual(promoted, [], f'{label}: ownership-unproven tenant postings received employer provenance')
+
+    def test_p1b_guessed_record_cannot_seed_previously_verified_employer_proof(self):
+        proof = careers.remember_verified_careers(p1b_legacy_guessed())
+        self.assertIsNone(proof, f'seeded {proof and proof.get("basis")} from an ATS-labelled verification')
+        self.assertNotIn('acme analytics', careers.CAREERS_CACHE)
+
+    def test_p1b_discovery_call_site_does_not_use_own_guessed_record_as_proof(self):
+        # employer_careers.discover_employer_candidates -> remember_verified_careers(job)
+        job = p1b_legacy_guessed(title='Analytics Engineer')
+        with self.client(p1b_tenant_pages()) as client:
+            self.assert_not_employer_proof(careers.discover_employer_candidates(job, client), 'discovery call site')
+
+    def test_p1b_save_guard_call_site_does_not_seed_cache_from_guessed_record(self):
+        # enrich_jobs._validate_official_identity_for_save -> remember_verified_careers(job)
+        from src import enrich_jobs
+        from src.enrichment.job_identity import validate_job_identity
+        fetched = extract_job_description_from_html(P1B_LEGACY_POST, P1B_LEGACY_POST, 200,
+                                                    p1b_ats_posting('Senior Data Engineer'))
+        identity = validate_job_identity(original_title='Senior Data Engineer', original_company=P1B_COMPANY,
+                                         resolved_title=fetched.resolved_title, resolved_company=fetched.resolved_company)
+        resolution = resolver.OfficialJobResolutionResult(
+            'FOUND_VERIFIED', P1B_LEGACY_POST, 'greenhouse', resolver.now_utc(), 1.0, 'identity accepted',
+            fetched.resolved_title, fetched.resolved_company, 'Remote', fetched, identity)
+        try:
+            enrich_jobs._validate_official_identity_for_save(p1b_legacy_guessed(), fetched, identity, resolution)
+        except ValueError:
+            pass  # rejecting the re-save is acceptable; seeding the cache is not
+        self.assertNotIn('acme analytics', careers.CAREERS_CACHE,
+                         'save-time guard seeded previously_verified_employer proof')
+
+    def test_p1b_inherited_label_cannot_promote_a_later_posting(self):
+        careers.remember_verified_careers(p1b_legacy_guessed())  # any seeding path
+        job = original() | {'company_name': P1B_COMPANY, 'title': 'Analytics Engineer', 'location': 'Remote',
+                            'source': 'linkedin'}
+        with self.client(p1b_tenant_pages()) as client, \
+                patch.object(resolver, 'search_candidates', return_value=[]), \
+                patch.object(resolver, 'fetch_dynamic_job_description', return_value=None):
+            result = resolver.resolve_official_job(job, client)
+        self.assertFalse(result.status == 'FOUND_VERIFIED' and result.official_url_source == 'employer',
+                         f'later posting promoted to employer provenance: {result.employer_provenance}')
+
+    def test_p1b_search_dependent_root_cannot_establish_ats_tenant_ownership(self):
+        # R2 search-dependent host scope is preserved elsewhere; a search lead may
+        # not license an ATS tenant as employer-owned.
+        lead = 'https://acme-analytics-group.com/'
+        org = {'@type': 'Organization', 'name': P1B_COMPANY, 'url': lead}
+        pages = p1b_tenant_pages() | {
+            lead: '<script type="application/ld+json">' + json.dumps(org) + f'</script><a href="{P1B_BOARD}">Careers</a>'}
+        job = original() | {'company_name': P1B_COMPANY, 'title': 'Analytics Engineer', 'location': 'Remote'}
+        with self.client(pages) as client:
+            candidates = careers.discover_employer_candidates(job, client, corporate_leads=[lead])
+        self.assert_not_employer_proof(candidates, 'search-dependent root')
+
+    def test_p1b_independent_root_with_published_tenant_link_still_grants_provenance(self):
+        org = {'@type': 'Organization', 'name': P1B_COMPANY, 'url': P1B_ROOT}
+        pages = p1b_tenant_pages() | {
+            P1B_ROOT: '<script type="application/ld+json">' + json.dumps(org) + f'</script><a href="{P1B_BOARD}">Careers</a>'}
+        job = original() | {'company_name': P1B_COMPANY, 'title': 'Analytics Engineer', 'location': 'Remote'}
+        with self.client(pages) as client:
+            candidates = careers.discover_employer_candidates(job, client)
+        self.assertEqual([(c.url, c.source) for c in candidates], [(P1B_OTHER_POST, 'employer')])
+        self.assertEqual(candidates[0].employer_provenance['root_source'], 'generated')
+        self.assertEqual(candidates[0].employer_provenance['basis'],
+                         'fetched_corporate_brand_and_published_careers_link')
+
+
+class P1bCorporateEvidenceTests(unittest.TestCase):
+    """Corporate identity evidence. Tests requiring Microdata, RDFa or linked
+    same-host organization evidence are deferred to P1c-2 (separate patch)."""
+
+    def test_p1b_json_ld_organization_remains_valid(self):
+        org = {'@type': 'Organization', 'name': P1B_COMPANY, 'url': P1B_ROOT}
+        html = '<script type="application/ld+json">' + json.dumps(org) + '</script>'
+        self.assertIsNone(careers.corporate_brand_failure_reason(html, P1B_COMPANY, P1B_ROOT))
+
+    def test_p1b_page_title_only_root_is_not_corporate_identity(self):
+        html = f'<title>{P1B_COMPANY}</title><meta property="og:site_name" content="{P1B_COMPANY}">'
+        self.assertIsNotNone(careers.corporate_brand_failure_reason(html, P1B_COMPANY, P1B_ROOT))
 
 
 if __name__ == '__main__':

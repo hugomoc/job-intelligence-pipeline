@@ -12,9 +12,8 @@ No guessed tenants, private APIs, script execution, logins or browser.
 """
 import json
 import time
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
-from bs4 import BeautifulSoup
 
 from src.verified_posting_identity import (
     hosted_tenant_posting_scope, hosted_tenant_url_matches, is_hosted_tenant_board_host,
@@ -47,7 +46,7 @@ def employer_website(soup) -> str | None:
 def employer_provenance(job, result, client):
     """Require the fetched corporate site to publish this exact ATS tenant."""
     from src.enrichment.employer_careers import (
-        CAREERS_CACHE, CACHE_TTL_SECONDS, PublicPages, public_https_url,
+        CAREERS_CACHE, CACHE_TTL_SECONDS, public_https_url,
     )
     from src.enrichment.job_identity import normalize_company_name
     from src.enrichment.official_job_resolver import is_aggregator_domain
@@ -64,26 +63,8 @@ def employer_provenance(job, result, client):
     if (prior and time.monotonic() - prior[0] < CACHE_TTL_SECONDS
             and hosted_tenant_url_matches(prior[1].get('careers_url'), platform, tenant)):
         return dict(prior[1])
-    pages = PublicPages(client, job.setdefault('employer_discovery_trace', []), limit=3)
-    response = pages.get(website)
-    if response is None:
-        return None
-    soup = BeautifulSoup(response.text, 'html.parser')
-    # The corporate document must independently name the employer and declare
-    # its own URL; a reciprocal link alone cannot create employer provenance.
-    title = soup.title.get_text(' ', strip=True).split('|')[0] if soup.title else ''
-    declared = soup.find('meta', property='og:url', content=True)
-    if (normalize_company_name(title) != company or not declared
-            or urlsplit(declared['content']).hostname != urlsplit(str(response.url)).hostname):
-        return None
-    for anchor in soup.find_all('a', href=True):
-        target = urljoin(str(response.url), anchor['href'])
-        if (public_https_url(target) and hosted_tenant_url_matches(target, platform, tenant)
-                and any(word in anchor.get_text(' ', strip=True).casefold()
-                        for word in ('career', 'jobs', 'join our team'))):
-            proof = dict(company=company, corporate_url=str(response.url),
-                         careers_url=target, posting_url=result.final_url,
-                         platforms=[platform], basis='fetched_reciprocal_employer_careers_link')
-            CAREERS_CACHE[company] = (time.monotonic(), proof)
-            return proof
+    # P1c-1: a website declared by the candidate posting is a discovery probe
+    # only. Its title, og:url and a reciprocal link to the tenant cannot
+    # establish ownership, so it is not fetched for that purpose; only a
+    # chain attested from an independent root (cached above) qualifies.
     return None

@@ -54,6 +54,7 @@ CI_TESTS = [
     "src/test_daily_workflow_service.py",
     "src/test_enrichment_recovery.py",
     "src/test_enrichment_retrieval_policy.py",
+    "src/test_p1c1_pr94_interactions.py",
     "src/test_pending_verification.py",
     "src/test_main_jobs_visibility.py",
     "src/test_ats_posting_detail_fallbacks.py",
@@ -63,6 +64,10 @@ CI_TESTS = [
     "src/test_employer_careers.py",
     "src/test_discovery_defects.py",
     "src/test_pinpoint_rippling_ats.py",
+    "src/test_p1c1_ownership_enforcement.py",
+    "src/test_p1c1_review_corrections.py",
+    "src/test_p1c1_independent_review.py",
+    "src/test_p1c1_trust_boundary.py",
     "src/test_locale_career_job_detail.py",
     "src/test_database_isolation.py",
     "src/test_dice_parser.py",
@@ -173,6 +178,7 @@ def isolated_database_environment(environment: dict[str, str], scratch_dir: str)
 # These regression modules use pytest fixtures and parametrized tests.
 PYTEST_IN_LEGACY = {
     "src/test_enrichment_retrieval_policy.py",
+    "src/test_p1c1_pr94_interactions.py",
     "src/test_jobright_card_binding.py",
     "src/test_jobright_card_binding_safety.py",
 }
