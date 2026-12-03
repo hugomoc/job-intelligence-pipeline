@@ -70,6 +70,13 @@ def processing_groups(jobs):
     return groups
 
 
+def _unhandled_members(members):
+    new = [job for job in members if str(job.get("application_status") or "new").lower() == "new"]
+    if len(new) == len(members) or any(job.get("application_status_conflict") for job in members):
+        return new
+    return []
+
+
 def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, now=None,
                           actionability_only=False, lensa_cap=None):
     """One exact-identity queue for execution and diagnostics; no I/O.
@@ -98,9 +105,13 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
     candidates = []
     oldest = datetime.min.replace(tzinfo=timezone.utc)
     for key, members in groups.items():
+        unhandled = _unhandled_members(members)
+        if not unhandled:
+            stats['excluded'] += 1
+            continue
         # Keep a usable JD and authoritative identity when an exact posting has
         # several email occurrences. Only scheduling state is shared otherwise.
-        job = dict(max(members, key=lambda j: (
+        job = dict(max(unhandled, key=lambda j: (
             bool(trusted_key(j)), description_state(j) == 'FULL_JD',
             as_utc_datetime(j.get('description_updated_at')) or oldest,
             as_utc_datetime(j.get('previous_attempted_at')) or oldest,
@@ -117,13 +128,11 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
             for field in ('official_url_status', 'official_url_source',
                           'official_url_resolved_at', 'previous_attempted_at'):
                 schedule[field] = latest.get(field)
-        # Preserve personal history, including aliases, before considering work.
         classification = classify_job_title(job.get('title'))
-        is_new = all(str(j.get('application_status') or 'new').lower() == 'new' for j in members)
-        if is_new and not trusted_key(job):
+        if not trusted_key(job):
             all_new_pending_sources[str(job.get('source') or 'unknown')] += 1
         conflicting_identity = len({association_scope(j) for j in members} - {''}) > 1
-        relevant = (is_new and not conflicting_identity
+        relevant = (not conflicting_identity
                     and classification.category in {'STRONG_MATCH', 'POSSIBLE_MATCH'}
                     and classification.matched_pattern is not None
                     and not job.get('critical_skill_gaps')
@@ -260,10 +269,11 @@ def plan_recent_hidden_recovery(jobs, visible_jobs, limit, *, days=5, now=None,
         if first < cutoff or max(dates) > now:
             excluded_older += 1
             continue
-        if any(str(j.get('application_status') or 'new').lower() != 'new' for j in members):
+        unhandled = _unhandled_members(members)
+        if not unhandled:
             preserved_history += 1
             continue
-        if any(j['record_key'] in visible_records for j in members):
+        if any(j['record_key'] in visible_records for j in unhandled):
             continue
         hidden[key] = members
         discovery[key] = first
@@ -276,7 +286,7 @@ def plan_recent_hidden_recovery(jobs, visible_jobs, limit, *, days=5, now=None,
     for key, members in hidden.items():
         _, item_stats = plan_daily_enrichment(members, len(members),
             retry_failed=retry_failed, minimum_words=minimum_words, now=now)
-        representative = max(members, key=lambda j: (bool(trusted_key(j)),
+        representative = max(_unhandled_members(members), key=lambda j: (bool(trusted_key(j)),
             description_state(j) == 'FULL_JD', str(j['record_key'])))
         counts = source_counts[str(representative.get('source') or 'unknown')]
         relevant = item_stats['inventory'] - item_stats['excluded'] > 0
@@ -291,7 +301,7 @@ def plan_recent_hidden_recovery(jobs, visible_jobs, limit, *, days=5, now=None,
     runnable.sort(key=lambda j: (-discovery[record_group[j['record_key']]].timestamp(), str(j['record_key'])))
     selected = select_with_lensa_cap(runnable, limit, lensa_cap)
     selected_groups = {record_group[j['record_key']] for j in selected}
-    scope = tuple(sorted(j['record_key'] for key in selected_groups for j in hidden[key]))
+    scope = tuple(sorted(j['record_key'] for key in selected_groups for j in _unhandled_members(hidden[key])))
     for row in runnable:
         source_counts[str(row.get('source') or 'unknown')]['runnable'] += 1
     for row in selected:

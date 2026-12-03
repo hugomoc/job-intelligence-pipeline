@@ -59,12 +59,19 @@ def patch_status(state, record_key, status, writer):
         job['enrichment_priority_reason'] = priority.reason
     if change.record_keys:
         state['jobs_snapshot_version'] = state.get('jobs_snapshot_version', 0) + 1
+    if change.refresh_snapshot:
+        # A dispute can make previously collapsed source records visible.
+        # The normal render will reconstruct membership from the shared reader.
+        state['jobs_snapshot_dirty'] = True
     cached = state.get('scoring_backlog_snapshot')
     if cached and change.record_keys:
         summary = cached['status']
         keys = summary.candidate_posting_keys
-        if status in {'applied', 'removed'} and keys is not None:
-            remaining = tuple(key for key in keys if key != change.exact_posting_key)
+        if change.recheck_scoring_backlog:
+            state.pop('scoring_backlog_snapshot', None)
+        elif status in {'applied', 'removed'} and keys is not None:
+            affected = set(change.affected_posting_keys or (change.exact_posting_key,))
+            remaining = tuple(key for key in keys if key not in affected)
             cached['status'] = replace(summary, unscored_candidates=len(remaining),
                 candidate_posting_keys=remaining)
         elif summary.resume_hash is not None:

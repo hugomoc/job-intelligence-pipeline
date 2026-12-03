@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 
 from src import database
 from src.repositories.recommendation_repository import (
+    automatic_statuses,
     apply_admission_gate,
     build_posting_identity,
     calculate_enrichment_priority,
@@ -2050,7 +2051,10 @@ def test_application_status_uses_exact_posting_identity() -> None:
             )
 
             assert status_for("original-posting") == "applied"
-            assert status_for("exact-duplicate-posting") == "applied"
+            assert status_for("exact-duplicate-posting") is None
+            with database.get_connection() as connection:
+                effective = automatic_statuses(connection)
+            assert effective["exact-duplicate-posting"] == "applied"
             assert status_for("reposted-same-title-company") is None
             assert status_for("same-title-different-company") is None
             assert status_for("same-company-different-job") is None
@@ -2060,7 +2064,7 @@ def test_application_status_uses_exact_posting_identity() -> None:
                 status="removed",
             )
 
-            assert status_for("original-posting") == "removed"
+            assert status_for("original-posting") == "applied"
             assert status_for("exact-duplicate-posting") == "removed"
             assert status_for("reposted-same-title-company") is None
 
@@ -2166,7 +2170,10 @@ def test_exact_duplicate_urls_share_status_with_tracking_removed() -> None:
             )
 
             assert status_for("first-alert") == "applied"
-            assert status_for("second-alert") == "applied"
+            assert status_for("second-alert") is None
+            with database.get_connection() as connection:
+                effective = automatic_statuses(connection)
+            assert effective["second-alert"] == "applied"
 
         finally:
             database.DATA_DIR = old_data_dir

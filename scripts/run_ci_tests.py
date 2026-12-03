@@ -126,6 +126,7 @@ PYTEST_ONLY = {
     "src/test_p5b_duplicate_identity.py",
     "src/test_p5c1_independent_review.py",
     "src/test_p5c1_posting_association.py",
+    "src/test_p5c2_status_conflicts.py",
 }
 
 

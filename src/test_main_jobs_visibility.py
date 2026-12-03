@@ -165,9 +165,12 @@ class DismissTests(unittest.TestCase):
             state = {'jobs_snapshot': snapshot, 'jobs_snapshot_version': 1}
             card = next(j for j in snapshot if j['record_key'] in {'gd-strong', 'gd-alias'})
             change = patch_status(state, card['record_key'], 'removed', repo.update_application_status)
-            self.assertEqual(sorted(change.record_keys), ['gd-alias', 'gd-strong'])
+            self.assertEqual(change.record_keys, (card['record_key'],))
             with database.get_connection() as c:
                 statuses = repo.automatic_statuses(c)
+                self.assertEqual(c.execute(
+                    "SELECT record_key, status FROM application_status WHERE record_key IN ('gd-alias', 'gd-strong')"
+                ).fetchall(), [(card['record_key'], 'removed')])
             self.assertEqual({k for k, v in statuses.items() if v != 'new'}, {'gd-alias', 'gd-strong'})
         run_db(body)
 
