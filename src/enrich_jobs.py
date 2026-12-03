@@ -1607,7 +1607,7 @@ def load_jobs_to_enrich(
         -- Keep the complete identity graph for application status and
         -- historical score joins, even if output jobs are scoped.
         SELECT record_key, description_updated_at,
-            exact_posting_identity(source, source_job_id, apply_url, record_key)
+            association_source_identity(source, source_job_id, apply_url, record_key)
                 AS posting_status_key
         FROM raw_jobs
     ),
