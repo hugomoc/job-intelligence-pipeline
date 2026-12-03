@@ -113,6 +113,15 @@ CI_TESTS = [
     "src/test_ziprecruiter_parser.py",
 ]
 
+# These modules use pytest fixtures and parametrization. The deterministic
+# pytest run executes them in full, including the tracked P5c-2 failures.
+PYTEST_ONLY = {
+    "src/test_p5b_duplicate_identity.py",
+    "src/test_p5c1_independent_review.py",
+    "src/test_p5c1_posting_association.py",
+}
+
+
 MANUAL_ONLY = {
     # Requires Yahoo credentials and reads live Glassdoor alert emails.
     "src/test_glassdoor_reader.py": "manual Yahoo mailbox reader",
@@ -134,7 +143,7 @@ MANUAL_ONLY = {
 
 
 def validate_test_inventory() -> None:
-    """Require every src/test_*.py to be in CI_TESTS or MANUAL_ONLY."""
+    """Require an execution mode for every src/test_*.py module."""
     discovered = {
         path.as_posix()
         for path in sorted((REPO_ROOT / "src").glob("test_*.py"))
@@ -145,7 +154,7 @@ def validate_test_inventory() -> None:
         else path
         for path in discovered
     }
-    classified = set(CI_TESTS) | set(MANUAL_ONLY)
+    classified = set(CI_TESTS) | set(MANUAL_ONLY) | PYTEST_ONLY
     unclassified = sorted(discovered - classified)
     missing = sorted(classified - discovered)
 
@@ -193,6 +202,10 @@ def run_test(test_path: str, scratch_dir: str) -> None:
 
 def main() -> None:
     validate_test_inventory()
+
+    print("Covered by the deterministic pytest run:")
+    for path in sorted(PYTEST_ONLY):
+        print(f" - {path}")
 
     print("Excluded from deterministic CI:")
     for path, reason in sorted(MANUAL_ONLY.items()):

@@ -1,5 +1,6 @@
 """Select first attempts and transient retries using the shared target-role rules."""
 from src.job_title_filter import classify_job_title
+from src.posting_association import association_scope
 from src.repositories.recommendation_repository import description_state, job_age_days
 
 # Deferred employer-lookup retries for postings first discovered this recently
@@ -54,14 +55,13 @@ def select_targeted_retries(jobs):
 
 def processing_groups(jobs):
     """Exact aliases first, then only unambiguous trusted identity merging."""
-    from src.actionability import trusted_key
     exact_groups = {}
     for original in jobs:
         key = original.get('exact_posting_key') or original['record_key']
         exact_groups.setdefault(key, []).append(original)
     groups = {}
     for exact_key, members in exact_groups.items():
-        keys = {trusted_key(j) for j in members} - {''}
+        keys = {association_scope(j) for j in members} - {''}
         # Exact aliases stay together even when only ONE email occurrence has
         # verified metadata. Cross-source merging requires one trusted key.
         key = 'verified:' + next(iter(keys)) if len(keys) == 1 else exact_key
@@ -121,7 +121,7 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
         is_new = all(str(j.get('application_status') or 'new').lower() == 'new' for j in members)
         if is_new and not trusted_key(job):
             all_new_pending_sources[str(job.get('source') or 'unknown')] += 1
-        conflicting_identity = len({trusted_key(j) for j in members} - {''}) > 1
+        conflicting_identity = len({association_scope(j) for j in members} - {''}) > 1
         relevant = (is_new and not conflicting_identity
                     and classification.category in {'STRONG_MATCH', 'POSSIBLE_MATCH'}
                     and classification.matched_pattern is not None

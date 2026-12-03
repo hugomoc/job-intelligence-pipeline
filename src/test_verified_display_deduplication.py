@@ -58,7 +58,8 @@ def posting(record_key='a', **changes):
 class VerifiedDisplayTests(unittest.TestCase):
     def test_same_trusted_key_cross_source_is_one_card(self):
         rows = [posting('a'), posting('b', source='lensa')]
-        self.assertEqual(ui_duplicate_key(rows[0]), ('verified_posting', KEY))
+        self.assertEqual(ui_duplicate_key(rows[0]),
+                         ('verified_posting', 'greenhouse:123|tenant:boards-api.greenhouse.io/example'))
         self.assertEqual(len(prepare_job_display(rows)), 1)
 
     def test_same_source_different_source_ids_is_one_card(self):

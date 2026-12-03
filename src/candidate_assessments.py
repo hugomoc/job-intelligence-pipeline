@@ -118,10 +118,8 @@ def candidate_context(connection, resume_hash):
     return connection.execute('SELECT candidate_id,active_resume_hash,revision FROM candidates WHERE candidate_id=?', [candidate]).fetchone()
 
 
-def job_identities(connection, record_keys=None, *, prefer_verified=True):
-    """Use the existing trust boundary; exact source identity is the safe fallback."""
-    from src.repositories.recommendation_repository import exact_posting_identity, trusted_display_posting_key
-    fields = ['record_key','source','source_job_id','apply_url']
+def _identity_inputs(connection, record_keys=None):
+    fields = ['record_key', 'source', 'source_job_id', 'apply_url']
     existing = {r[0] for r in connection.execute('DESCRIBE raw_jobs').fetchall()}
     select = ','.join(name if name in existing else 'NULL AS '+name for name in fields)
     where = ' WHERE record_key IN (SELECT unnest(?))' if record_keys is not None else ''
@@ -130,31 +128,42 @@ def job_identities(connection, record_keys=None, *, prefer_verified=True):
     raw = [dict(zip([d[0] for d in cursor.description], r)) for r in cursor.fetchall()]
     attempts = {}
     if connection.execute("SELECT count(*) FROM information_schema.tables WHERE table_name='job_enrichment_attempts'").fetchone()[0]:
-        fields = ['record_key','status','official_url_status','official_job_url','verified_posting_key','verified_posting_key_trust','verified_posting_key_source']
+        fields = ['record_key', 'official_url_status', 'official_job_url', 'verified_posting_key',
+                  'verified_posting_key_trust', 'verified_posting_key_source', 'verified_posting_key_verified_at']
         present = {r[0] for r in connection.execute('DESCRIBE job_enrichment_attempts').fetchall()}
         select = ','.join(name if name in present else 'NULL AS '+name for name in fields)
         cursor = connection.execute('SELECT '+select+' FROM job_enrichment_attempts'+where,args)
-        attempts = {r['record_key']:r for r in [dict(zip([d[0] for d in cursor.description], row)) for row in cursor.fetchall()]}
-    result = {}
-    for row in raw:
-        # Enrichment status has a different UI name; proof fields remain verbatim.
-        attempt = attempts.get(row['record_key'], {})
-        merged = {**row, **attempt, 'enrichment_status': attempt.get('status')}
-        verified = trusted_display_posting_key(merged)
-        exact = exact_posting_identity(row.get('source'),row.get('source_job_id'),row.get('apply_url'),row['record_key'])
-        result[row['record_key']] = ('verified:' + verified) if verified and prefer_verified else ('exact:' + exact)
-    return result
+        columns = [d[0] for d in cursor.description]
+        attempts = {row[0]: dict(zip(columns, row)) for row in cursor.fetchall()}
+    return raw, attempts
+
+
+def _posting_identities(raw, attempts):
+    from src.posting_association import association_scope
+    from src.repositories.recommendation_repository import association_source_identity
+    identities, exact, proofs = {}, {}, {}
+    for job in raw:
+        key = job['record_key']
+        source_identity = 'exact:' + association_source_identity(
+            job.get('source'), job.get('source_job_id'), job.get('apply_url'), key,
+        )
+        official = association_scope(attempts.get(key, {}))
+        exact[key] = source_identity
+        identities[key] = 'verified:' + official if official else source_identity
+        if official:
+            proofs.setdefault(source_identity, set()).add(identities[key])
+    return identities, exact, proofs
+
+
+def job_identities(connection, record_keys=None, *, prefer_verified=True):
+    """Use tenant-scoped official identity or the source's own exact identity."""
+    current, exact, _ = _posting_identities(*_identity_inputs(connection, record_keys))
+    return current if prefer_verified else exact
 
 
 def posting_aliases(connection):
-    """Only exact source IDs can bridge a missing proof to one trusted posting."""
-    identities = job_identities(connection)
-    exact = job_identities(connection, prefer_verified=False)
-    proofs = {}
-    for key, identity in identities.items():
-        if identity.startswith('verified:'):
-            proofs.setdefault(exact[key], set()).add(identity)
-    return identities, exact, proofs
+    """Only exact source IDs can bridge to one noncontradictory posting."""
+    return _posting_identities(*_identity_inputs(connection))
 
 
 def scoring_identity(connection, record_key):
@@ -163,67 +172,120 @@ def scoring_identity(connection, record_key):
     if identity and identity.startswith('exact:'):
         compatible = proofs.get(exact[record_key], set())
         if len(compatible) > 1:
-            return None  # Hold an unverified sibling with competing positive proof.
+            return None
         if len(compatible) == 1:
             return next(iter(compatible))
     return identity
 
 
+def _prefer_latest(index, key, item):
+    def rank(value):
+        return datetime.fromisoformat(value['score']['scored_at']), value['assessment_id']
+
+    previous = index.get(key)
+    if previous is None or rank(item) > rank(previous):
+        index[key] = item
+
+
+def _assessment_indices(connection, candidate_id, current, exact, proofs, attempts, raw):
+    """Project active pointers at read time. Retain originals with uncertain legacy scope."""
+    from src.posting_association import historical_verified_scope
+    from src.repositories.recommendation_repository import exact_posting_identity
+    source_records = {job['record_key']: job for job in raw}
+    rows = connection.execute("""
+        SELECT a.assessment_id, a.job_identity, a.record_key, a.payload_json, a.completed_at
+        FROM candidate_active_assessments p
+        JOIN candidate_assessments a ON p.assessment_id = a.assessment_id AND p.candidate_id = a.candidate_id
+        WHERE p.candidate_id = ?
+    """, [candidate_id]).fetchall()
+    active, original, aliases = {}, {}, {}
+    for aid, identity, key, payload, completed_at in rows:
+        if key not in current:
+            continue
+        item = {'assessment_id': aid, 'job_identity': identity, 'record_key': key,
+                'score': json.loads(payload)}
+        frozen_exact = item['score'].get('_exact_posting_identity')
+        supported = current[key]
+        own_exact = exact[key]
+        known = proofs.get(own_exact, set())
+        recorded_verified = identity.startswith('verified:')
+        old_workday = identity.startswith('verified:workday:') and '/' not in identity.rsplit('|tenant:', 1)[-1]
+        scoped_pointer = identity.startswith('verified:url:') or ('|tenant:' in identity and not old_workday)
+
+        # A pointer already tied to a different specific requisition cannot
+        # become the current score for a new one on the same source record.
+        if scoped_pointer and supported.startswith('verified:') and identity != supported:
+            continue
+
+        _prefer_latest(original, 'record:' + key, item)
+        if recorded_verified:
+            if identity != supported:
+                evidence = attempts.get(key, {})
+                verified_at = evidence.get('verified_posting_key_verified_at')
+                usable_legacy = (
+                    not scoped_pointer and supported.startswith('verified:')
+                    and verified_at is not None
+                    and verified_at <= completed_at and identity == 'verified:' + historical_verified_scope(
+                        evidence.get('verified_posting_key'), evidence.get('official_job_url'),
+                    )
+                    and not (known - {supported})
+                )
+                if not usable_legacy:
+                    continue
+                # The old source locator can corroborate that this is still
+                # the assessed record. Only its own time-bounded official
+                # proof supplies the association. Never use the old key as
+                # an alias or share through it.
+                job = source_records[key]
+                legacy_source = 'exact:' + exact_posting_identity(
+                    job['source'], job['source_job_id'], job['apply_url'], key,
+                )
+                if frozen_exact not in (own_exact, legacy_source):
+                    continue
+            _prefer_latest(active, supported, item)
+            if frozen_exact == own_exact and not (known - {supported}):
+                _prefer_latest(aliases, own_exact, item)
+        elif identity == own_exact and len(known) <= 1:
+            _prefer_latest(active, supported, item)
+            if frozen_exact == own_exact and known:
+                _prefer_latest(aliases, next(iter(known)), item)
+
+    return active, original, aliases
+
+
+def _active_projections(connection, candidate_id):
+    raw, attempts = _identity_inputs(connection)
+    current, exact, proofs = _posting_identities(raw, attempts)
+    return _assessment_indices(connection, candidate_id, current, exact, proofs, attempts, raw), current
+
+
 def active_assessments(connection, candidate_id):
     if not candidate_id:
         return {}
-    cursor = connection.execute('''SELECT a.assessment_id,a.job_identity,a.record_key,a.payload_json
-        FROM candidate_active_assessments p JOIN candidate_assessments a ON p.assessment_id=a.assessment_id
-        AND p.candidate_id=a.candidate_id WHERE p.candidate_id=?''', [candidate_id])
-    rows = cursor.fetchall()
-    current_identities = job_identities(connection, [row[2] for row in rows])
-    exact_identities = job_identities(connection, [row[2] for row in rows], prefer_verified=False)
-    result = {}
-    for aid,identity,key,payload in rows:
-        item = {'assessment_id':aid,'job_identity':identity,'record_key':key,'score':json.loads(payload)}
-        # Current authoritative proof may unite formerly separate exact postings.
-        scope = (current_identities.get(key,identity)
-                 if identity.startswith('exact:') and exact_identities.get(key)==identity
-                 else identity)
-        old = result.get(scope)
-        if old is None or (datetime.fromisoformat(item['score']['scored_at']),aid) > (datetime.fromisoformat(old['score']['scored_at']),old['assessment_id']):
-            result[scope] = item
-    return result
-
-
-
-def assessment_lookup(connection,candidate_id):
-    active = active_assessments(connection,candidate_id)
-    originals = list(active.values())
-    current, exact, proofs = posting_aliases(connection)
-    for row in originals:
-        frozen_exact = row['score'].get('_exact_posting_identity')
-        key = row['record_key']
-        if not frozen_exact or exact.get(key) != frozen_exact:
-            continue
-        known = proofs.get(frozen_exact, set())
-        identity = row['job_identity']
-        # Never bridge competing positive requisitions, or an assessment whose
-        # source now positively identifies a different verified posting.
-        if len(known) > 1 or (identity.startswith('verified:') and known - {identity}):
-            continue
-        if identity.startswith('verified:'):
-            # Prefer the established verified assessment over an accidental
-            # exact-scope duplicate; no persisted pointer or history is changed.
-            active[frozen_exact] = row
-        elif current.get(key, '').startswith('exact:'):
-            active.setdefault(frozen_exact, row)
-        if len(known) == 1:
-            active.setdefault(next(iter(known)), row)
+    (active, original, _), _ = _active_projections(connection, candidate_id)
+    projected = {item['assessment_id'] for item in active.values()}
+    active.update((key, item) for key, item in original.items() if item['assessment_id'] not in projected)
     return active
 
+
+def assessment_lookup(connection, candidate_id):
+    (active, original, aliases), _ = _active_projections(connection, candidate_id)
+    for key, item in aliases.items():
+        if key.startswith('exact:') and item['job_identity'].startswith('verified:'):
+            active[key] = item
+        else:
+            active.setdefault(key, item)
+    active.update(original)
+    return active
+
+
 def completed_record_keys(connection, resume_hash):
-    candidate = candidate_for_resume(connection,resume_hash)
+    candidate = candidate_for_resume(connection, resume_hash)
     if not candidate:
         return set()
-    active = assessment_lookup(connection,candidate)
-    identities = job_identities(connection)
-    return {key for key,identity in identities.items() if identity in active}
+    active = assessment_lookup(connection, candidate)
+    return {key for key, identity in job_identities(connection).items()
+            if identity in active or 'record:' + key in active}
 
 
 def register_completed_filter(connection,resume_hash):
@@ -241,7 +303,7 @@ def overlay_saved_scores(connection,resume_hash,jobs):
     active = assessment_lookup(connection,candidate)
     identities = job_identities(connection)
     for job in jobs:
-        saved = active.get(identities.get(job['record_key']))
+        saved = active.get('record:' + job['record_key']) or active.get(identities.get(job['record_key']))
         # Never leak resume-scoped/mart rows from a different candidate or unimported history.
         job.update(ai_score=None, recommendation=None, ai_scored_at=None, ai_prompt_version=None)
         if not saved:
@@ -265,7 +327,8 @@ def append_assessment(connection,candidate_id,identity,score,*,manual=False,orig
     if not assessment_complete(score):
         raise AssessmentConflict('Incomplete assessment cannot become authoritative')
     if not manual:
-        completed = assessment_lookup(connection, candidate_id).get(identity)
+        active = assessment_lookup(connection, candidate_id)
+        completed = active.get('record:' + score['record_key']) or active.get(identity)
         if completed:
             return completed['assessment_id'], False
     current = connection.execute('SELECT assessment_id FROM candidate_active_assessments WHERE candidate_id=? AND job_identity=?',[candidate_id,identity]).fetchone()
@@ -281,6 +344,11 @@ def append_assessment(connection,candidate_id,identity,score,*,manual=False,orig
         connection.execute('INSERT INTO candidate_active_assessments VALUES(?,?,?)',[candidate_id,identity,assessment_id])
     connection.execute('UPDATE candidates SET revision=revision+1 WHERE candidate_id=?',[candidate_id])
     return assessment_id,True
+
+
+def _has_completed(connection, candidate, record_key, identity):
+    active = assessment_lookup(connection, candidate)
+    return identity in active or 'record:' + record_key in active
 
 
 @contextmanager
@@ -306,7 +374,7 @@ def scoring_claim(resume_hash,job,*,manual=False,details=None):
                 yield_value = False
                 if details is not None:
                     details['reason'] = 'application_status_already_handled'
-            elif not manual and identity in assessment_lookup(c,candidate):
+            elif not manual and _has_completed(c, candidate, job['record_key'], identity):
                 yield_value = False
                 if details is not None:
                     details['reason'] = 'candidate_already_completed'
@@ -327,7 +395,7 @@ def scoring_claim(resume_hash,job,*,manual=False,details=None):
                     # between our initial lookup and INSERT. Recheck while
                     # owning the unique claim, before any provider is called.
                     reason = None
-                    if identity in assessment_lookup(c, candidate):
+                    if _has_completed(c, candidate, job['record_key'], identity):
                         reason = 'candidate_already_completed'
                     elif automatic_statuses(c, [job['record_key']]).get(job['record_key'], 'new') != 'new':
                         reason = 'application_status_already_handled'

@@ -1165,7 +1165,7 @@ def test_verified_posting_key_shares_removed_status_across_sources() -> None:
     with_temp_review_database(scenario)
 
 
-def test_verified_score_reuse_requires_same_description_hash() -> None:
+def test_verified_posting_does_not_project_legacy_score_even_with_same_description_hash() -> None:
     def scenario() -> None:
         seed_resume_profile()
         full_description = " ".join(
@@ -1288,10 +1288,9 @@ def test_verified_score_reuse_requires_same_description_hash() -> None:
             for job in load_all_jobs(resume_hash="resume-1", for_session_snapshot=True)
         }
 
-        assert jobs["wellfound-robots"]["ai_score"] == 91
-        assert jobs["wellfound-robots"]["ai_score_scope"] == (
-            "verified_posting"
-        )
+        assert jobs["linkedin-robots"]["ai_score"] == 91
+        assert jobs["linkedin-robots"]["ai_score_scope"] == "exact"
+        assert jobs["wellfound-robots"]["ai_score"] is None
         assert jobs["wellfound-changed"]["ai_score"] is None
 
     with_temp_review_database(scenario)
@@ -2666,8 +2665,7 @@ def test_load_all_jobs_reads_current_exact_score_without_mart_refresh() -> None:
         assert exact['ai_scored_at'] == original_time
         assert exact['ai_prompt_version'] == MATCHER_PROMPT_VERSION
         assert exact['ai_score_scope'] == 'exact'
-        assert jobs['trusted-reuse']['ai_score'] == 82
-        assert jobs['trusted-reuse']['ai_score_scope'] == 'verified_posting'
+        assert jobs['trusted-reuse']['ai_score'] is None
         with database.get_connection() as connection:
             assert connection.execute(
                 'SELECT ai_score FROM analytics.mart_job_recommendations',
@@ -2730,7 +2728,7 @@ def main() -> None:
     test_fuzzy_duplicate_without_verified_key_does_not_share_status()
     test_verified_posting_key_shares_applied_status_across_sources()
     test_verified_posting_key_shares_removed_status_across_sources()
-    test_verified_score_reuse_requires_same_description_hash()
+    test_verified_posting_does_not_project_legacy_score_even_with_same_description_hash()
     test_untrusted_verified_key_does_not_share_status()
     test_untrusted_verified_key_does_not_reuse_ai_score()
     test_different_verified_keys_do_not_share_status_or_score()

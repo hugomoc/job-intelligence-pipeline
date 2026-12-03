@@ -237,10 +237,11 @@ class VerifiedIdentityRecoveryTests(unittest.TestCase):
         self.assertIsNone(trusted_display_posting_key(legacy))
         self.assertEqual(len(prepare_job_display([legacy, other])), 2)
         repair = classify_missing_verified_identity(own_verified_row())
+        self.assertEqual(repair.derived_key, ASHBY_KEY)
         legacy.update(verified_posting_key=repair.derived_key,
                       verified_posting_key_source=repair.proposed_source,
                       verified_posting_key_trust=repair.proposed_trust)
-        self.assertEqual(trusted_display_posting_key(legacy), ASHBY_KEY)
+        self.assertEqual(trusted_display_posting_key(legacy), ASHBY_KEY + "|tenant:optro")
         self.assertEqual(len(prepare_job_display([legacy, other])), 1)
 
 

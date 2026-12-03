@@ -661,5 +661,5 @@ def load_scoring_backlog_status(
             reuse_any_model=True,
         ),
         unscored_candidates=len(candidates),
-        candidate_posting_keys=tuple(job['canonical_job_key'] for job in candidates),
+        candidate_posting_keys=tuple(job['exact_posting_key'] for job in candidates),
     )
