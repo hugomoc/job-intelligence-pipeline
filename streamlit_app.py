@@ -492,6 +492,8 @@ def render_job_listing(job: dict) -> None:
             render_assessment_badges(job, pipeline_state.label)
             st.markdown(f"**{card_state}**")
             st.caption(APPLICATION_STATUS_LABELS.get(application_status, application_status))
+            if job.get("application_status_conflict"):
+                st.warning("Conflicting application statuses for this posting.")
 
         open_target = select_job_open_target(job)
         with actions:

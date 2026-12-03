@@ -1086,8 +1086,17 @@ def _display_exact_key(job):
                                            job.get("apply_url"), job.get("record_key")))
 
 
+def _conflicting_status_action(job: dict[str, Any]) -> bool:
+    return bool(job.get("application_status_conflict")
+                and job.get("application_status_record_key") == job["record_key"])
+
+
 def ui_duplicate_key(job: dict[str, Any]) -> tuple[str, ...]:
-    """Collapse only a trusted opening or the same exact source posting."""
+    """Keep disputed actions independently accessible within an exact posting."""
+    if _conflicting_status_action(job):
+        return ("status_action", job["record_key"])
+    if job.get("application_status_conflict"):
+        return ("disputed_posting", job["application_status_group"])
     verified_key = trusted_display_posting_key(job)
     if verified_key:
         return ("verified_posting", verified_key)
@@ -1484,6 +1493,7 @@ def apply_admission_gate(
     preserve_statuses: tuple[str, ...] = (),
     include_low_priority: bool = True,
     keep_filtered_out: bool = False,
+    preserve_conflicting_actions: bool = False,
 ) -> list[dict[str, Any]]:
     """Attach resume-aware fit metadata and remove hard mismatches.
 
@@ -1542,6 +1552,7 @@ def apply_admission_gate(
 
         if (
             is_preserved_status
+            or (preserve_conflicting_actions and _conflicting_status_action(job))
             or bool(job.get("candidate_assessment_id"))
             or evaluation.admission_decision == "include"
             or is_soft_low_priority
@@ -1674,19 +1685,28 @@ def load_all_jobs(
 
     with get_connection() as connection:
         _register_posting_associations(connection)
+        _register_effective_application_status(connection)
         cursor = connection.execute(
             """
             WITH raw_jobs_with_identity AS (
                 SELECT
                     raw_jobs.*,
                     coalesce(nullif(job_fingerprint, ''), raw_jobs.record_key) AS duplicate_fingerprint,
-                    local_key AS exact_posting_key,
+                    posting_associations.local_key AS exact_posting_key,
                     canonical_key AS canonical_job_key,
-                    local_key AS posting_status_key,
+                    posting_associations.local_key AS posting_status_key,
                     sharing_scope,
                     conflicting_posting_identity,
-                    canonical_join_safe
+                    canonical_join_safe,
+                    application.application_status,
+                    application.application_status_scope,
+                    application.application_status_source,
+                    application.application_status_record_key,
+                    application.application_status_updated_at,
+                    application.application_status_conflict,
+                    application.application_status_group
                 FROM raw_jobs JOIN posting_associations USING(record_key)
+                JOIN effective_application_status application USING(record_key)
             ),
 
             jobs AS (
@@ -1694,7 +1714,10 @@ def load_all_jobs(
                     AS first_discovered_at
                 FROM raw_jobs_with_identity
                 QUALIFY ROW_NUMBER() OVER (
-                    PARTITION BY posting_status_key
+                    PARTITION BY posting_status_key,
+                        CASE WHEN application_status_conflict
+                                  AND application_status_record_key = record_key
+                             THEN record_key END
                     ORDER BY
                         CASE
                             WHEN description IS NOT NULL
@@ -1726,40 +1749,6 @@ def load_all_jobs(
                 INNER JOIN raw_jobs_with_identity AS matched_jobs
                     ON job_matches.record_key =
                        matched_jobs.record_key
-            ),
-
-            latest_application_status AS (
-                SELECT
-                    status_jobs.posting_status_key,
-                    status.status,
-                    status_jobs.source AS status_source,
-                    status.record_key AS status_record_key,
-                    status.updated_at AS status_updated_at,
-                    row_number() over (
-                        partition by status_jobs.posting_status_key
-                        order by
-                            status.updated_at desc nulls last,
-                            status.record_key
-                    ) as status_rank
-                FROM application_status as status
-                INNER JOIN raw_jobs_with_identity as status_jobs
-                    ON status.record_key = status_jobs.record_key
-            ),
-
-            verified_application_status AS (
-                SELECT
-                    status_jobs.sharing_scope,
-                    status.status,
-                    status_jobs.source AS status_source,
-                    status.record_key AS status_record_key,
-                    status.updated_at AS status_updated_at,
-                    row_number() over (
-                        partition by status_jobs.sharing_scope
-                        order by status.updated_at desc nulls last, status.record_key
-                    ) AS status_rank
-                FROM application_status AS status
-                JOIN raw_jobs_with_identity AS status_jobs USING(record_key)
-                WHERE status_jobs.sharing_scope IS NOT NULL
             ),
 
             enrichment_attempts AS (
@@ -1935,30 +1924,13 @@ def load_all_jobs(
                 enrichment_attempts.enrichment_attempted_at,
                 matches.search_title as best_search_title,
                 matches.match_score as rule_score,
-                coalesce(
-                    canonical_status.status,
-                    verified_status.status,
-                    'new'
-                ) as application_status,
-                CASE
-                    WHEN canonical_status.status IS NOT NULL
-                    THEN 'exact'
-                    WHEN verified_status.status IS NOT NULL
-                    THEN 'verified_posting'
-                    ELSE 'default'
-                END AS application_status_scope,
-                coalesce(
-                    canonical_status.status_source,
-                    verified_status.status_source
-                ) AS application_status_source,
-                coalesce(
-                    canonical_status.status_record_key,
-                    verified_status.status_record_key
-                ) AS application_status_record_key,
-                coalesce(
-                    canonical_status.status_updated_at,
-                    verified_status.status_updated_at
-                ) AS application_status_updated_at,
+                jobs.application_status,
+                jobs.application_status_scope,
+                jobs.application_status_source,
+                jobs.application_status_record_key,
+                jobs.application_status_updated_at,
+                jobs.application_status_conflict,
+                jobs.application_status_group,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.ai_score
@@ -2071,11 +2043,6 @@ def load_all_jobs(
                 ON jobs.posting_status_key =
                    matches.posting_status_key
                AND matches.match_rank = 1
-            LEFT JOIN latest_application_status
-                as canonical_status
-                ON jobs.posting_status_key =
-                    canonical_status.posting_status_key
-               AND canonical_status.status_rank = 1
             LEFT JOIN exact_scores
                 ON jobs.posting_status_key = exact_scores.posting_status_key
                AND exact_scores.score_rank = 1
@@ -2098,9 +2065,6 @@ def load_all_jobs(
                 ON jobs.posting_status_key =
                    enrichment_attempts.posting_status_key
                AND enrichment_attempts.enrichment_rank = 1
-            LEFT JOIN verified_application_status AS verified_status
-                ON enrichment_attempts.sharing_scope = verified_status.sharing_scope
-               AND verified_status.status_rank = 1
             WHERE lower(coalesce(jobs.source, '')) NOT IN (
                   {excluded_job_sources}
               )
@@ -2201,6 +2165,7 @@ def load_all_jobs(
             jobs=jobs,
             resume_hash=selected_resume_hash,
             preserve_statuses=("applied", "removed"),
+            preserve_conflicting_actions=True,
         )
 
     from src.actionability import settings as actionability_settings, now_utc
@@ -2233,7 +2198,7 @@ def load_all_jobs(
 def verified_display_representative_rank(job: dict[str, Any]) -> tuple:
     """Rank evidence within one trusted opening; smaller values are preferred.
 
-    Latest actual status event wins (including explicit restoration to NEW).
+    For agreeing statuses, prefer the card with the latest recorded evidence.
     With equal/missing event timestamps, REMOVED/APPLIED precede default NEW.
     Then prefer FULL_JD, direct official/ATS description provenance, source
     verification, verified reuse, current complete assessment, newest valid JD
@@ -2282,6 +2247,7 @@ def prepare_job_display(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     # Employer verification is shown on the card, never used to hide a job.
     jobs = [job for job in jobs if (
         job.get('application_status', 'new') in {'applied', 'removed'}
+        or _conflicting_status_action(job)
         or job.get('_snapshot_new_admitted', True))]
     # Fingerprints can suggest prior history, but never establish identity.
     removed_alerts: dict[tuple[str, str], list[tuple[tuple[str, ...], datetime]]] = {}
@@ -2291,11 +2257,13 @@ def prepare_job_display(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         source = normalize_duplicate_text(job.get("source"))
         removed_at = normalize_datetime(job.get("application_status_updated_at"))
         if (job.get("application_status") == "removed" and fingerprint and source
-                and removed_at and not trusted_display_posting_key(job)):
+                and removed_at and not job.get("application_status_conflict")
+                and not trusted_display_posting_key(job)):
             removed_alerts.setdefault((source, fingerprint), []).append(
                 (ui_duplicate_key(job), removed_at))
     for job in jobs:
-        if job.get("application_status", "new") != "new" or trusted_display_posting_key(job):
+        if (job.get("application_status", "new") != "new"
+                or job.get("application_status_conflict") or trusted_display_posting_key(job)):
             continue
         arrived_at = normalize_datetime(job.get("discovered_at") or job.get("sent_at"))
         scope = (normalize_duplicate_text(job.get("source")),
@@ -2378,7 +2346,7 @@ def prepare_job_display(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     display_jobs: list[dict[str, Any]] = []
     for job in jobs:
         verified_key = trusted_display_posting_key(job)
-        if not verified_key:
+        if job.get("application_status_conflict") or not verified_key:
             display_jobs.append(job)
             continue
         previous = verified_representatives.get(verified_key)
@@ -2426,6 +2394,9 @@ class ApplicationStatusChange:
     exact_posting_key: str | None
     verified_posting_keys: tuple[str, ...] = ()
     overlays: tuple[dict[str, Any], ...] = ()
+    affected_posting_keys: tuple[str, ...] = ()
+    recheck_scoring_backlog: bool = False
+    refresh_snapshot: bool = False
 
 
 def _has_enrichment_attempts(connection):
@@ -2435,107 +2406,132 @@ def _has_enrichment_attempts(connection):
     """).fetchone()[0])
 
 
-def _status_snapshot_overlays(connection, jobs, exact_key, changed_record_keys, *, has_attempts):
-    """Use live identity metadata with the same precedence as a fresh snapshot."""
-    changed = connection.execute("""
-        SELECT DISTINCT sharing_scope FROM posting_associations
-        WHERE record_key IN (SELECT unnest(?)) AND sharing_scope IS NOT NULL
-        ORDER BY sharing_scope
-    """, [list(changed_record_keys)]).fetchall()
-    scopes = tuple(row[0] for row in changed)
-    overlays = _effective_status_rows(
-        connection, has_attempts=has_attempts, record_keys=[job["record_key"] for job in jobs],
-        changed_local_key=exact_key, changed_scopes=scopes,
+def _register_effective_application_status(connection):
+    """Project recorded actions over the approved posting association graph."""
+    connection.execute("""
+        CREATE OR REPLACE TEMP VIEW effective_application_status AS
+        WITH links AS (
+            SELECT record_key, local_key,
+                   max(sharing_scope) OVER (PARTITION BY local_key) AS group_scope
+            FROM posting_associations
+        ), members AS MATERIALIZED (
+            SELECT *, CASE WHEN group_scope IS NULL THEN 'exact:' || local_key
+                           ELSE 'scoped:' || group_scope END AS application_status_group
+            FROM links
+        ), actions AS MATERIALIZED (
+            SELECT m.*, s.status, s.updated_at, r.source
+            FROM application_status s
+            JOIN members m USING(record_key)
+            JOIN raw_jobs r USING(record_key)
+        ), group_actions AS (
+            SELECT *, count(DISTINCT status) OVER (PARTITION BY application_status_group) > 1 AS conflict
+            FROM actions
+            QUALIFY row_number() OVER (PARTITION BY application_status_group
+                ORDER BY updated_at DESC NULLS LAST, record_key) = 1
+        ), local_actions AS (
+            SELECT * FROM actions
+            QUALIFY row_number() OVER (PARTITION BY local_key
+                ORDER BY updated_at DESC NULLS LAST, record_key) = 1
+        )
+        SELECT m.record_key, m.local_key, m.group_scope, m.application_status_group,
+               coalesce(g.conflict, false) AS application_status_conflict,
+               coalesce(o.status, l.status, v.status, 'new') AS application_status,
+               CASE WHEN o.status IS NOT NULL OR l.status IS NOT NULL THEN 'exact'
+                    WHEN v.status IS NOT NULL THEN 'verified_posting'
+                    ELSE 'default' END AS application_status_scope,
+               coalesce(o.source, l.source, v.source) AS application_status_source,
+               coalesce(o.record_key, l.record_key, v.record_key) AS application_status_record_key,
+               coalesce(o.updated_at, l.updated_at, v.updated_at) AS application_status_updated_at
+        FROM members m
+        LEFT JOIN actions o USING(record_key)
+        LEFT JOIN group_actions g ON g.application_status_group = m.application_status_group
+        -- Pick one action before projecting its fields, including a NULL timestamp.
+        LEFT JOIN local_actions l ON l.local_key = m.local_key AND NOT g.conflict
+                                  AND l.status IN ('applied', 'removed')
+                                  AND o.record_key IS NULL
+        LEFT JOIN group_actions v ON v.application_status_group = m.application_status_group AND NOT v.conflict
+                                  AND v.status IN ('applied', 'removed')
+                                  AND o.record_key IS NULL AND l.record_key IS NULL
+    """)
+
+
+def _effective_status_rows(connection, record_keys=None, *, changed_record_key=None):
+    if changed_record_key is not None:
+        sql = """
+            WITH effective AS MATERIALIZED (SELECT * FROM effective_application_status)
+            SELECT e.* FROM effective e
+            JOIN effective target USING(application_status_group)
+            WHERE target.record_key = ?
+        """
+        args = [changed_record_key]
+    elif record_keys is not None:
+        sql = "SELECT * FROM effective_application_status WHERE record_key IN (SELECT unnest(?))"
+        args = [list(record_keys)]
+    else:
+        sql = "SELECT * FROM effective_application_status"
+        args = []
+    cursor = connection.execute(sql, args)
+    fields = [column[0] for column in cursor.description]
+    return [dict(zip(fields, row)) for row in cursor.fetchall()]
+
+
+def _status_snapshot_change(connection, record_key, exact_key, jobs):
+    affected = _effective_status_rows(connection, changed_record_key=record_key)
+    local_keys = tuple(sorted({row["local_key"] for row in affected}))
+    scopes = tuple(sorted({row["group_scope"] for row in affected if row["group_scope"]}))
+    by_record = {row["record_key"]: row for row in affected}
+    overlays = []
+    was_conflicted = False
+    for job in jobs:
+        row = by_record.get(job["record_key"])
+        if row is not None:
+            was_conflicted |= bool(job.get("application_status_conflict"))
+            overlays.append({key: value for key, value in row.items() if key not in ("local_key", "group_scope")})
+    conflicted = was_conflicted or any(row["application_status_conflict"] for row in affected)
+    return ApplicationStatusChange(
+        (record_key,), exact_key, scopes, tuple(overlays), local_keys,
+        recheck_scoring_backlog=conflicted,
+        refresh_snapshot=conflicted and len(affected) != len(local_keys),
     )
-    return scopes, tuple(overlays)
 
 
 def update_application_status(
-    record_key: str, status: str,
+    record_key: str,
+    status: str,
     reviewable_jobs: list[dict[str, Any]] | None = None,
 ) -> ApplicationStatusChange:
-    """Persist the same exact scope and optionally return fresh UI status overlays."""
+    """Write the selected action and return effective read-time overlays."""
     if status not in {"new", "applied", "removed"}:
         raise ValueError("Application status must be new, applied or removed.")
     initialize_database()
     updated_at = datetime.now(timezone.utc)
     with get_connection() as connection:
-        has_attempts = _has_enrichment_attempts(connection)
-        _register_posting_associations(connection, has_attempts=has_attempts)
-        target = connection.execute(
-            "SELECT local_key FROM posting_associations WHERE record_key = ?",
-            [record_key],
-        ).fetchone()
-        if not target: return ApplicationStatusChange((), None)
+        _register_posting_associations(connection, has_attempts=_has_enrichment_attempts(connection))
+        _register_effective_application_status(connection)
         connection.execute("BEGIN TRANSACTION")
         try:
-            affected = connection.execute(
-                """
-                INSERT INTO application_status (record_key, status, updated_at)
-                SELECT record_key, ?, ? FROM posting_associations WHERE local_key = ?
-                ON CONFLICT (record_key) DO UPDATE SET
-                    status = excluded.status, updated_at = excluded.updated_at
-                RETURNING record_key
-                """, [status, updated_at, target[0]],
-            ).fetchall()
-            record_keys = tuple(row[0] for row in affected)
-            keys, overlays = (), ()
-            if reviewable_jobs is not None:
-                keys, overlays = _status_snapshot_overlays(
-                    connection, reviewable_jobs, target[0], record_keys, has_attempts=has_attempts,
+            target = connection.execute(
+                "SELECT local_key FROM posting_associations WHERE record_key = ?", [record_key],
+            ).fetchone()
+            if target is None:
+                change = ApplicationStatusChange((), None)
+            else:
+                connection.execute(
+                    """
+                    INSERT INTO application_status (record_key, status, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT (record_key) DO UPDATE SET
+                        status = excluded.status, updated_at = excluded.updated_at
+                    """, [record_key, status, updated_at],
                 )
+                change = (ApplicationStatusChange((record_key,), target[0])
+                          if reviewable_jobs is None else
+                          _status_snapshot_change(connection, record_key, target[0], reviewable_jobs))
             connection.execute("COMMIT")
         except Exception:
             connection.execute("ROLLBACK")
             raise
-    return ApplicationStatusChange(record_keys, target[0], keys, overlays)
-
-
-def _effective_status_rows(connection, *, has_attempts, record_keys=None,
-                           changed_local_key=None, changed_scopes=()):
-    conditions, args = [], []
-    if record_keys is not None:
-        conditions.append("a.record_key IN (SELECT unnest(?))")
-        args.append(list(record_keys))
-    if changed_local_key is not None:
-        conditions.append("(a.local_key = ? OR e.sharing_scope IN (SELECT unnest(?)))")
-        args.extend((changed_local_key, list(changed_scopes)))
-    where = 'WHERE ' + ' AND '.join(conditions) if conditions else ''
-    attempts = """
-        SELECT a.local_key, a.sharing_scope
-        FROM job_enrichment_attempts e JOIN posting_associations a USING(record_key)
-        QUALIFY row_number() OVER (PARTITION BY a.local_key
-            ORDER BY CASE WHEN e.status='enriched' THEN 1 ELSE 0 END DESC,
-                e.last_attempted_at DESC NULLS LAST,e.record_key)=1
-    """ if has_attempts else "SELECT local_key, sharing_scope FROM posting_associations WHERE false"
-    cursor = connection.execute("""
-        WITH actions AS (
-            SELECT a.local_key, a.sharing_scope, s.status, s.updated_at, s.record_key, r.source
-            FROM application_status s
-            JOIN posting_associations a USING(record_key)
-            JOIN raw_jobs r USING(record_key)
-        ), exact_status AS (
-            SELECT * FROM actions
-            QUALIFY row_number() OVER (PARTITION BY local_key
-                ORDER BY updated_at DESC NULLS LAST,record_key)=1
-        ), verified_status AS (
-            SELECT * FROM actions WHERE sharing_scope IS NOT NULL
-            QUALIFY row_number() OVER (PARTITION BY sharing_scope
-                ORDER BY updated_at DESC NULLS LAST,record_key)=1
-        ), attempts AS ({attempts})
-        SELECT a.record_key, coalesce(x.status, v.status, 'new') AS application_status,
-            CASE WHEN x.status IS NOT NULL THEN 'exact'
-                 WHEN v.status IS NOT NULL THEN 'verified_posting' ELSE 'default' END AS application_status_scope,
-            coalesce(x.source, v.source) AS application_status_source,
-            coalesce(x.record_key, v.record_key) AS application_status_record_key,
-            coalesce(x.updated_at, v.updated_at) AS application_status_updated_at
-        FROM posting_associations a LEFT JOIN exact_status x USING(local_key)
-        LEFT JOIN attempts e USING(local_key)
-        LEFT JOIN verified_status v ON e.sharing_scope = v.sharing_scope
-        {where}
-        """.format(attempts=attempts, where=where), args)
-    fields = [column[0] for column in cursor.description]
-    return [dict(zip(fields, row)) for row in cursor.fetchall()]
+    return change
 
 
 def automatic_statuses(connection, record_keys=None):
@@ -2544,8 +2540,9 @@ def automatic_statuses(connection, record_keys=None):
         return {}
     has_attempts = _has_enrichment_attempts(connection)
     _register_posting_associations(connection, has_attempts=has_attempts)
+    _register_effective_application_status(connection)
     return {row['record_key']: row['application_status']
-            for row in _effective_status_rows(connection, has_attempts=has_attempts, record_keys=record_keys)}
+            for row in _effective_status_rows(connection, record_keys)}
 
 
 def register_automatic_status_filter(connection):
@@ -2608,22 +2605,6 @@ def load_candidate_jobs(
                       current_jobs.description_updated_at,
                       TIMESTAMPTZ '1970-01-01 00:00:00+00'
                   )
-            ),
-
-            latest_application_status AS (
-                SELECT
-                    status_jobs.posting_status_key,
-                    status.status,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY status_jobs.posting_status_key
-                        ORDER BY
-                            status.updated_at DESC NULLS LAST,
-                            status.record_key
-                    ) AS status_rank
-                FROM application_status AS status
-                INNER JOIN jobs AS status_jobs
-                    ON status.record_key =
-                       status_jobs.record_key
             ),
 
             enrichment_attempts AS (
@@ -2700,10 +2681,6 @@ def load_candidate_jobs(
                 LEFT JOIN existing_scores
                     ON jobs.posting_status_key =
                        existing_scores.posting_status_key
-                LEFT JOIN latest_application_status
-                    ON jobs.posting_status_key =
-                       latest_application_status.posting_status_key
-                   AND latest_application_status.status_rank = 1
                 LEFT JOIN posting_eligibility AS eligibility
                     ON jobs.record_key = eligibility.record_key
                    AND eligibility.resume_hash = ?
@@ -2741,10 +2718,6 @@ def load_candidate_jobs(
                   ) <> 'FILTERED_OUT'
                   AND NOT candidate_has_completed(jobs.record_key)
                   AND automatic_status_is_new(jobs.record_key)
-                  AND COALESCE(
-                      latest_application_status.status,
-                      'new'
-                  ) = 'new'
                   AND COALESCE(
                       eligibility.decision,
                       'needs_description'
@@ -2932,21 +2905,6 @@ def load_unscreened_job_eligibility_candidates(
                 FROM raw_jobs JOIN posting_associations USING(record_key)
             ),
 
-            latest_application_status AS (
-                SELECT
-                    status_jobs.posting_status_key,
-                    status.status,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY status_jobs.posting_status_key
-                        ORDER BY
-                            status.updated_at DESC NULLS LAST,
-                            status.record_key
-                    ) AS status_rank
-                FROM application_status AS status
-                INNER JOIN jobs AS status_jobs
-                    ON status.record_key = status_jobs.record_key
-            ),
-
             enrichment_attempts AS (
                 SELECT
                     record_key,
@@ -2999,10 +2957,6 @@ def load_unscreened_job_eligibility_candidates(
                     ON jobs.record_key = eligibility.record_key
                    AND eligibility.resume_hash = ?
                    AND eligibility.prompt_version = ?
-                LEFT JOIN latest_application_status
-                    ON jobs.posting_status_key =
-                       latest_application_status.posting_status_key
-                   AND latest_application_status.status_rank = 1
                 LEFT JOIN enrichment_attempts
                     ON jobs.record_key = enrichment_attempts.record_key
                 WHERE eligibility.record_key IS NULL
@@ -3022,10 +2976,6 @@ def load_unscreened_job_eligibility_candidates(
                   ) <> 'FILTERED_OUT'
                   AND NOT candidate_has_completed(jobs.record_key)
                   AND automatic_status_is_new(jobs.record_key)
-                  AND COALESCE(
-                      latest_application_status.status,
-                      'new'
-                  ) = 'new'
                 {recovery_scope}
             )
 

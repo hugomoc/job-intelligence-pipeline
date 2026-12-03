@@ -312,11 +312,8 @@ def _table_exists(connection, name: str) -> bool:
 
 def _blocked_reason(connection, record_key, description, active, resume_hash) -> str | None:
     """Defence in depth for the V1 visibility rule; the UI hides these cases."""
-    status = connection.execute(
-        """SELECT status FROM application_status WHERE record_key = ?
-           ORDER BY updated_at DESC NULLS LAST LIMIT 1""",
-        [record_key]).fetchone() if _table_exists(connection, "application_status") else None
-    if status and str(status[0] or "new").lower() != "new":
+    from src.repositories.recommendation_repository import automatic_statuses
+    if automatic_statuses(connection, [record_key]).get(record_key, "new") != "new":
         return "Applied or removed jobs cannot take an attached description."
     if resume_hash:
         from src.candidate_assessments import completed_record_keys, tables_exist

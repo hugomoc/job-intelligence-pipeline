@@ -13,7 +13,8 @@ from src.test_recommendation_repository import (
 from src import database
 
 DESC = 'Responsibilities include Python SQL Snowflake AWS data pipelines and analytics engineering requirements. '*20
-STATUS_FIELDS = ('application_status','application_status_scope','application_status_source','application_status_record_key','application_status_updated_at')
+STATUS_FIELDS = ('application_status', 'application_status_scope', 'application_status_source',
+    'application_status_record_key', 'application_status_updated_at', 'application_status_conflict')
 def sample(key='a', **extra):
     row=dict(record_key=key,exact_posting_key=key,canonical_job_key=key,duplicate_fingerprint=key,
         source='linkedin',title='Senior Data Engineer',company_name='Example Co',
@@ -294,10 +295,11 @@ class RepositoryTests(unittest.TestCase):
             self.assert_fresh(state)
             for status in ('applied','removed','new'):
                 change=session.patch_status(state,'a',status,repo.update_application_status)
-                self.assertEqual(set(change.record_keys),{'a','duplicate'})
+                self.assertEqual(change.record_keys, ('a',))
                 self.assert_fresh(state)
                 with database.get_connection() as c:
-                    self.assertEqual(c.execute("select count(*) from application_status where status=?",[status]).fetchone()[0],2)
+                    self.assertEqual(c.execute("SELECT record_key, status FROM application_status").fetchall(),
+                                     [('a', status)])
                 cached={j['record_key']:j for j in state['jobs_snapshot']}
                 display=session.display_snapshot(state)
                 trusted=[j for j in display if j.get('verified_posting_key')=='greenhouse:123' and j.get('verified_posting_key_trust')=='trusted']
@@ -307,16 +309,20 @@ class RepositoryTests(unittest.TestCase):
                 self.assertEqual(cached['other']['application_status'],'new')
                 self.assertEqual(cached['untrusted']['application_status'],'new')
         with_temp_review_database(scenario)
-    def test_exact_status_overrides_verified_fallback(self):
+    def test_conflict_preserves_exact_actions_and_reconstructs_hidden_members(self):
         def scenario():
             self.seed();repo.update_application_status('shared','applied')
             state=initialize_session(repo.load_all_jobs('resume-1',for_session_snapshot=True))
-            session.patch_status(state,'a','removed',repo.update_application_status);self.assert_fresh(state)
+            change = session.patch_status(state,'a','removed',repo.update_application_status)
+            self.assertTrue(change.refresh_snapshot)
+            session.jobs_snapshot(state, 'resume-1',
+                                  lambda **kw: repo.load_all_jobs(for_session_snapshot=True, **kw))
+            self.assert_fresh(state)
             shared=next(j for j in state['jobs_snapshot'] if j['record_key']=='shared')
             self.assertEqual(shared['application_status'],'applied');self.assertEqual(shared['application_status_scope'],'exact')
             trusted=[j for j in session.display_snapshot(state) if j.get('verified_posting_key')=='greenhouse:123' and j.get('verified_posting_key_trust')=='trusted']
-            self.assertEqual(len(trusted),1)
-            self.assertEqual(trusted[0]['application_status'],'removed')
+            self.assertEqual({j['record_key']: j['application_status'] for j in trusted},
+                             {'a': 'removed', 'shared': 'applied', 'duplicate': 'new'})
         with_temp_review_database(scenario)
     def test_hidden_admission_record_becomes_visible_history_without_reload(self):
         def scenario():
@@ -399,7 +405,7 @@ class RepositoryTests(unittest.TestCase):
             self.assertEqual(len(repo.prepare_job_display(rows)), 2)
         with_temp_review_database(scenario)
 
-    def test_latest_explicit_status_selects_one_card_without_rewriting_other_history(self):
+    def test_changing_action_time_never_discards_conflicting_cards_or_rewrites_history(self):
         def scenario():
             self.seed_cross_source_opening()
             repo.update_application_status('linkedin-opening','applied')
@@ -414,13 +420,13 @@ class RepositoryTests(unittest.TestCase):
             self.assertEqual(physical['lensa-opening']['application_status'],'removed')
             self.assertEqual(physical['lensa-opening']['application_status_scope'],'exact')
             cards=session.display_snapshot(state)
-            self.assertEqual(len(cards),1)
-            self.assertEqual(cards[0]['application_status'],'removed')
+            expected = {'linkedin-opening': 'applied', 'lensa-opening': 'removed', 'wttj-opening': 'new'}
+            self.assertEqual({job['record_key']: job['application_status'] for job in cards}, expected)
+            self.assertTrue(all(job['application_status_conflict'] for job in cards))
             self.assert_fresh(state)
             session.patch_status(state,'linkedin-opening','applied',repo.update_application_status)
             cards=session.display_snapshot(state)
-            self.assertEqual(len(cards),1)
-            self.assertEqual(cards[0]['application_status'],'applied')
+            self.assertEqual({job['record_key']: job['application_status'] for job in cards}, expected)
             # The older exact removed history remains intact in its source row.
             lensa=next(j for j in state['jobs_snapshot'] if j['record_key']=='lensa-opening')
             self.assertEqual(lensa['application_status'],'removed')
