@@ -147,7 +147,10 @@ class AliasGuards(unittest.TestCase):
                     store.persist_score(c,NEW,score('original',NEW,88))
                     c.execute('COMMIT')
             with database.get_connection() as c:
-                self.assertEqual(c.execute('SELECT job_identity FROM candidate_active_assessments').fetchall(),[('verified:greenhouse:123',)])
+                pointer = 'verified:greenhouse:123|tenant:boards-api.greenhouse.io/example'
+                self.assertEqual(
+                    c.execute('SELECT job_identity FROM candidate_active_assessments').fetchall(), [(pointer,)]
+                )
                 self.assertEqual(c.execute('SELECT count(*) FROM candidate_assessments').fetchone()[0],2)
                 self.assertEqual(c.execute('SELECT overall_score FROM resume_job_scores').fetchone()[0],95)
         with_temp_review_database(run)
@@ -333,7 +336,7 @@ def candidate_with_jobs(count, prefix='job', start=0):
 
 def eligibility_rows():
     with database.get_connection() as c:
-        return sorted(c.execute('SELECT resume_hash,canonical_job_key,decision,prompt_version FROM resume_job_eligibility').fetchall())
+        return sorted(c.execute('SELECT resume_hash,canonical_job_key,record_key,decision,prompt_version FROM resume_job_eligibility').fetchall())
 
 
 class ProviderFakes:
@@ -541,7 +544,10 @@ class BatchLimitAndDrainCap(unittest.TestCase):
             self.assertEqual(sorted(fakes.saved),['job-1','job-2'])
             after=eligibility_rows()
             self.assertTrue(set(before)<=set(after))
-            self.assertEqual(set(after)-set(before),{(NEW,keys['job-1'],'eligible','v2')})
+            added, = set(after) - set(before)
+            resume, stored_key, owner, decision, prompt_version = added
+            self.assertEqual((resume, owner, decision, prompt_version), (NEW, 'job-1', 'eligible', 'v2'))
+            self.assertNotEqual(stored_key, keys['job-1'])
         with_temp_review_database(run)
 
     def test_gemini_daily_quota_switches_to_openai_and_openai_quota_stops(self):

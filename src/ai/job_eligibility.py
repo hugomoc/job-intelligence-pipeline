@@ -58,6 +58,7 @@ class JobEligibilityDecision:
     model_name: str
     prompt_version: str
     analysis: JobEligibilityAnalysis
+    exact_posting_key: str | None = None
 
 
 
@@ -298,6 +299,7 @@ def evaluate_job_eligibility(
         model_name=selected_model,
         prompt_version=ELIGIBILITY_PROMPT_VERSION,
         analysis=analysis,
+        exact_posting_key=job.get("exact_posting_key"),
     )
 
 
@@ -376,4 +378,5 @@ def evaluate_job_eligibility_openai(
         model_name=selected_model,
         prompt_version=ELIGIBILITY_PROMPT_VERSION,
         analysis=analysis,
+        exact_posting_key=job.get("exact_posting_key"),
     )

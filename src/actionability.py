@@ -17,7 +17,7 @@ from src.enrichment.job_description import (extract_job_description_from_html, w
 from src.enrichment.job_identity import AUTHORITATIVE_LOCATION_SOURCES, validate_job_identity
 from src.residency_eligibility import INELIGIBLE, evaluate_residency, parse_residency
 from src.verified_posting_identity import (verified_posting_key_from_url, verified_key_metadata_is_trusted,
-    posting_urls_equivalent, url_requisition_ids)
+    normalize_official_url, url_requisition_ids)
 
 STATUSES = ('ACTIVE', 'INACTIVE', 'LOCATION_MISMATCH', 'UNKNOWN')
 @dataclass(frozen=True)
@@ -50,7 +50,10 @@ def trusted_key(job):
     if not verified_key_metadata_is_trusted(job.get('verified_posting_key_source'),job.get('verified_posting_key_trust')): return ''
     if is_aggregator_domain(job.get('official_job_url')): return ''
     key=job.get('verified_posting_key') or ''
-    return key if key and verified_posting_key_from_url(job.get('official_job_url') or '')==key else ''
+    try:
+        return key if key and verified_posting_key_from_url(job.get('official_job_url') or '')==key else ''
+    except (TypeError, ValueError):
+        return ''
 
 @dataclass(frozen=True)
 class Result:
@@ -79,6 +82,18 @@ def effective_status(job, config=None, now=None):
              and cached_context in contexts)
     return job.get('actionability_status','UNKNOWN') if valid and job.get('actionability_status') in STATUSES else 'UNKNOWN'
 
+def _same_activity_posting(original_url, scope, url):
+    from src.posting_association import scoped_posting_key
+    try:
+        if scope:
+            return scope == scoped_posting_key(verified_posting_key_from_url(url), url)
+        # Historical evidence that cannot be associated may still support a
+        # record-local check of the exact specific URL.
+        return normalize_official_url(original_url) == normalize_official_url(url)
+    except (TypeError, ValueError):
+        return False
+
+
 def check_job(job, client, config=None, now=None):
     config=config or settings();now=now or now_utc();url=job.get('official_job_url') or '';key=trusted_key(job)
     def result(status,reason,**evidence):
@@ -89,7 +104,9 @@ def check_job(job, client, config=None, now=None):
     final=str(response.url);code=response.status_code
     if code in (401,403,429) or code>=500:
         return result('UNKNOWN','Blocked or temporary HTTP failure',http_status=code,error_category='blocked' if code in (401,403,429) else 'network')
-    if verified_posting_key_from_url(final)!=key and not posting_urls_equivalent(url, final, job.get('official_resolved_job_id')):
+    from src.posting_association import association_scope
+    origin_scope = association_scope(job)
+    if not _same_activity_posting(url, origin_scope, final):
         return result('UNKNOWN','Redirect did not retain exact trusted posting identity',http_status=code,final_url=final)
     soup=BeautifulSoup(response.text,'html.parser')
     visible=BeautifulSoup(response.text,'html.parser')
@@ -116,9 +133,9 @@ def check_job(job, client, config=None, now=None):
     # JobPosting canonical URL is fetched evidence, not a search hint.
     for node in nodes:
         canonical=node.get('url')
-        if canonical and not posting_urls_equivalent(final, urljoin(final, str(canonical)), parsed.resolved_job_id):
+        if canonical and not _same_activity_posting(url, origin_scope, urljoin(final, str(canonical))):
             return result('UNKNOWN','Structured posting URL differs from trusted exact posting',**evidence)
-    if parsed.canonical_url and not posting_urls_equivalent(final, parsed.canonical_url, parsed.resolved_job_id):
+    if parsed.canonical_url and not _same_activity_posting(url, origin_scope, parsed.canonical_url):
         return result('UNKNOWN','HTML canonical conflicts with exact posting identity', canonical_url=parsed.canonical_url, **evidence)
     # A structured different requisition cannot inherit the URL's historical trust.
     old_id=(job.get('official_resolved_job_id') or '').strip()
@@ -305,6 +322,7 @@ def refresh(jobs,connection,client,config=None,now=None):
     targets.sort(key=priority)
     metrics['candidates']=len(targets)
     attach_cached(jobs,connection)
+    from src.posting_association import association_scope
     checked_keys = set()
     for job in targets:
         # Discovery must precede activity checks. Never spend a check slot or
@@ -315,12 +333,13 @@ def refresh(jobs,connection,client,config=None,now=None):
         if not activity_check_due(job, config, now):
             metrics['cache_hits'] += 1
             continue
-        if trusted_key(job) in checked_keys:
+        scope = association_scope(job) or 'record:' + job['record_key']
+        if scope in checked_keys:
             metrics['deferred'] += 1
             continue
         if metrics['checks']>=config.batch_size: metrics['deferred']+=1;continue
         value=check_job(job,client,config,now);metrics['checks']+=1;metrics[value.status]+=1
-        checked_keys.add(trusted_key(job))
+        checked_keys.add(scope)
         metrics['blocked']+=value.evidence.get('error_category')=='blocked';metrics['network']+=value.evidence.get('error_category')=='network'
         metrics['moved_to_needs_review']+=value.status=='UNKNOWN';metrics['removed_from_recommended']+=value.status in ('INACTIVE','LOCATION_MISMATCH')
         fields=(job['record_key'],value.status,value.checked_at,value.reason,value.posting_key,value.official_url,value.candidate_context,json.dumps(value.evidence))
