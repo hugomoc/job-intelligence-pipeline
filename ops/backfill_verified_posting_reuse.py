@@ -73,6 +73,7 @@ def main() -> None:
         retry_failed=False,
         force=False,
         resume_hash=args.resume_hash,
+        automatic=False,
     )
     after = reused_description_count()
     ambiguous = sum(

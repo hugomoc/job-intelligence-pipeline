@@ -2406,12 +2406,14 @@ def _has_enrichment_attempts(connection):
     """).fetchone()[0])
 
 
-def _register_effective_application_status(connection):
+def _register_effective_application_status(connection, *, include_posting_context=False):
     """Project recorded actions over the approved posting association graph."""
+    # Enrichment needs these P5 fields with status from the same view read.
+    posting_context = ", m.sharing_scope, m.conflicting_posting_identity" if include_posting_context else ""
     connection.execute("""
         CREATE OR REPLACE TEMP VIEW effective_application_status AS
         WITH links AS (
-            SELECT record_key, local_key,
+            SELECT record_key, local_key, sharing_scope, conflicting_posting_identity,
                    max(sharing_scope) OVER (PARTITION BY local_key) AS group_scope
             FROM posting_associations
         ), members AS MATERIALIZED (
@@ -2433,7 +2435,7 @@ def _register_effective_application_status(connection):
             QUALIFY row_number() OVER (PARTITION BY local_key
                 ORDER BY updated_at DESC NULLS LAST, record_key) = 1
         )
-        SELECT m.record_key, m.local_key, m.group_scope, m.application_status_group,
+        SELECT m.record_key, m.local_key, m.group_scope, m.application_status_group{posting_context},
                coalesce(g.conflict, false) AS application_status_conflict,
                coalesce(o.status, l.status, v.status, 'new') AS application_status,
                CASE WHEN o.status IS NOT NULL OR l.status IS NOT NULL THEN 'exact'
@@ -2452,7 +2454,7 @@ def _register_effective_application_status(connection):
         LEFT JOIN group_actions v ON v.application_status_group = m.application_status_group AND NOT v.conflict
                                   AND v.status IN ('applied', 'removed')
                                   AND o.record_key IS NULL AND l.record_key IS NULL
-    """)
+    """.format(posting_context=posting_context))
 
 
 def _effective_status_rows(connection, record_keys=None, *, changed_record_key=None):

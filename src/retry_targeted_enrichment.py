@@ -5,7 +5,9 @@ import time
 from pathlib import Path
 from bs4 import BeautifulSoup
 from src.database import get_connection
-from src.enrich_jobs import load_jobs_to_enrich, create_http_client
+from src.enrich_jobs import (
+    create_http_client, handled_skip_diagnostics, load_jobs_to_enrich, skip_automatic_enrichment_dispatch,
+)
 from src.enrichment.capacity import is_lensa, lensa_slot_cap, select_with_lensa_cap
 from src.enrichment.retrieval_policy import POLICY_SKIPPED
 from src.ai.resume_profiler import get_model_name
@@ -36,7 +38,7 @@ def load_targeted_queue(resume_hash, *, load_timing=None):
     return selected
 
 
-def probe_search(jobs, client, search=search_candidates):
+def probe_search(jobs, client, search=search_candidates, *, handled_skips=None):
     probes=[]
     page = {}
     def observe(response):
@@ -49,8 +51,12 @@ def probe_search(jobs, client, search=search_candidates):
     hooks = client.event_hooks.setdefault('response', []) if client is not None else None
     if hooks is not None: hooks.append(observe)
     try:
-        for job in jobs[:2]:
+        for job in jobs:
+            if len(probes) == 2:
+                break
             page.clear()
+            if skip_automatic_enrichment_dispatch(job, handled_skips):
+                continue
             try:
                 candidates=search(job,client)
                 trace=job.get('public_search_trace', {})
@@ -102,6 +108,7 @@ def main():
             ))
     jobs=loader()
     lensa_cap = lensa_slot_cap("TARGETED_RETRY")
+    handled_skips = {}
     report=dict(resume_hash=rh,targeted_postings=len(jobs),processed=0,
                 descriptions_updated=0,official_resolved=0)
     print(f'Targeted exact postings: {len(jobs)}',flush=True)
@@ -116,8 +123,12 @@ def main():
             healthy,probes = bool(jobs),[]
             report['health_probes_skipped'] = 'single-job live validation'
         else:
-            healthy,probes = probe_search(select_with_lensa_cap(jobs, None, lensa_cap), client)
+            healthy,probes = probe_search(
+                select_with_lensa_cap(jobs, None, lensa_cap),
+                client, handled_skips=handled_skips,
+            )
         report['health_probes']=probes
+        report['automatic_handled_skips'] = handled_skip_diagnostics(handled_skips, "targeted retry")
         report['provider_metrics']=provider_metrics(client)
         if not healthy:
             report['stop_reason']='public search unavailable or probe inconclusive; no retry attempts changed' if jobs else 'targeted queue empty'
@@ -131,7 +142,9 @@ def main():
         def audited_processor(job, client):
             job.pop('public_search_trace', None)
             job.pop('candidate_validation_trace', None)
-            processed=process_one(job,client,search_circuit=circuit)
+            processed=process_one(job, client, search_circuit=circuit, handled_skips=handled_skips)
+            if processed is None:
+                return None
             official=processed.official_resolution
             trace=job.get('public_search_trace', {})
             per_job.append(dict(record_key=job['record_key'],title=job['title'],
@@ -156,7 +169,8 @@ def main():
                      max_jobs=a.max_jobs,processor=audited_processor,
                      loader=queued_loader,guard=guard,search_circuit=circuit,
                      lensa_cap=lensa_cap,lensa_probed=lensa_probed,
-                     retry_official_search=True,stop_on_search_unavailable=True,emit=lambda line:print(line,flush=True))
+                     retry_official_search=True,stop_on_search_unavailable=True,handled_skips=handled_skips,
+                     processor_checks_dispatch=True,emit=lambda line:print(line,flush=True))
         result.update(targeted_postings=report['targeted_postings'],health_probes=probes,
                       jobs=per_job,provider_metrics=provider_metrics(client),
                       remaining_targeted_queue=latest_targeted_count[0],provider_circuits=circuit.states,

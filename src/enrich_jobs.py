@@ -60,6 +60,7 @@ from src.job_title_filter import EXCLUDED_TITLE_SQL_REGEX
 from src.repositories.recommendation_repository import (
     _register_effective_application_status,
     _register_posting_associations,
+    _source_url_locations,
     apply_admission_gate,
     calculate_enrichment_priority,
     description_has_quality_signals,
@@ -86,6 +87,7 @@ from src.verified_posting_identity import (
     same_specific_posting,
     verified_key_metadata_is_trusted,
     verified_posting_key_from_url,
+    url_requisition_ids,
 )
 
 
@@ -1575,43 +1577,139 @@ def prepare_verified_candidate_metadata_before_queue(
     return stats
 
 
-def load_jobs_to_enrich(
-    limit: int,
-    minimum_words: int,
-    source: str | None,
-    retry_failed: bool,
-    force: bool,
-    resume_hash: str | None = None,
-    never_attempted_only: bool = False,
-    deduplicate: bool = True,
-    retry_official_search: bool = False,
-    targeted_retry_only: bool = False,
-    load_timing: dict[str, float] | None = None,
-    inventory_only: bool = False,
-    lensa_cap: int | None = None,
-) -> list[dict[str, Any]]:
-    # Use the exact existing Python selection/identity checks. This optional
-    # SQL prefilter only removes records the targeted transient queue could
-    # never select, before materializing their JDs/admission evaluations.
-    preparation_started = time.monotonic()
-    initialize_enrichment_tables()
-    if load_timing is not None:
-        load_timing["initialize_tables_ms"] = round(
-            1000 * (time.monotonic() - preparation_started), 1
-        )
+# Text can veto a skip only when the alert declares a posting identifier.
+_EXPLICIT_REQUISITION = re.compile(
+    r"\b(?:requisition|req\.?)(?:[ \t_-]+(?:id|no\.?|number|reference))?"
+    r"[ \t]*[:#][ \t]*([a-z0-9]+(?:[._-][a-z0-9]+)*)(?![\w-])", re.I | re.M,
+)
 
-    database_started = time.monotonic()
+
+def _register_enrichment_posting_status(connection):
+    _register_posting_associations(connection)
+    _register_effective_application_status(connection, include_posting_context=True)
+    connection.execute("""
+        CREATE OR REPLACE TEMP VIEW enrichment_posting_status AS
+        SELECT a.record_key, a.local_key, a.application_status_group, a.application_status,
+               a.application_status_conflict, a.application_status_record_key,
+               a.conflicting_posting_identity, a.sharing_scope,
+               r.source, r.apply_url, r.title, r.description,
+               action.apply_url AS action_apply_url, action.title AS action_title,
+               action.description AS action_description,
+               e.requested_url AS previous_requested_url, e.status AS previous_status,
+               e.official_url_status
+        FROM effective_application_status a
+        JOIN raw_jobs r USING(record_key)
+        LEFT JOIN raw_jobs action ON action.record_key = a.application_status_record_key
+        LEFT JOIN job_enrichment_attempts e ON e.record_key = a.record_key
+    """)
+
+
+def _posting_locators(url):
+    try:
+        return _source_url_locations(str(url or "").strip()) - {""}
+    except (TypeError, ValueError):
+        return set()
+
+
+def _declared_requisitions(title, description, url):
+    return url_requisition_ids(url or "") | {
+        value.casefold() for value in _EXPLICIT_REQUISITION.findall(
+            f"{title or ''}\n{description or ''}")
+    }
+
+
+def automatic_enrichment_exclusion(job):
+    """Use P5's status and let unresolved incoming evidence reach validation."""
+    status = job.get("application_status")
+    if status not in ("applied", "removed") or not job.get("application_status_record_key"):
+        return None
+    if job.get("application_status_conflict") or job.get("conflicting_posting_identity"):
+        # Handled records keep their own status. No disputed alias is skipped.
+        return status if job["application_status_record_key"] == job["record_key"] else None
+    if job.get("previous_status") == "resolution_rejected" or job.get("official_url_status") in (
+        OFFICIAL_AMBIGUOUS, OFFICIAL_INSUFFICIENT_IDENTITY, OFFICIAL_MATCHED_UNVERIFIED,
+    ):
+        return None
+    if (job.get("official_url_status") == OFFICIAL_FOUND_VERIFIED and not job.get("sharing_scope")
+            or job.get("requires_trusted_posting_key") and not job.get("sharing_scope")):
+        return None
+    url = job["apply_url"]
+    locator = _posting_locators(url)
+    if len(locator) != 1:
+        return None
+    if job.get("sharing_scope") and any("|tenant:" in value for value in locator):
+        if locator != {job["sharing_scope"]}:
+            return None
+    if job.get("previous_requested_url") and locator != _posting_locators(job["previous_requested_url"]):
+        return None
+    if locator != _posting_locators(job["action_apply_url"]):
+        # A scoped link already independently accepted on this row can also
+        # corroborate a different alert locator. This never grants ownership.
+        if not job.get("sharing_scope") or locator != {job["sharing_scope"]}:
+            return None
+    try:
+        incoming = _declared_requisitions(job["title"], job["description"], url)
+        recorded = _declared_requisitions(job["action_title"], job["action_description"], job["action_apply_url"])
+    except ValueError:
+        return None
+    return status if not incoming or (len(incoming) == 1 and incoming == recorded) else None
+
+
+def _note_handled_skip(skips, job, status):
+    if skips is not None and not (job["application_status_conflict"] or job["conflicting_posting_identity"]):
+        skips[job["record_key"]] = (job["source"], status, job["application_status_group"])
+
+
+def handled_skip_diagnostics(skips, route):
+    counts = {}
+    groups = {}
+    for source, status, group in skips.values():
+        entry = counts.setdefault(source, {}).setdefault(status, {"observations": 0})
+        entry["observations"] += 1
+        distinct = groups.setdefault((source, status), set())
+        distinct.add(group)
+        entry["distinct_postings"] = len(distinct)
+    return dict(route=route, observations=len(skips),
+                distinct_postings=len({group for _, _, group in skips.values()}), by_source=counts)
+
+
+def skip_automatic_enrichment_dispatch(job, skips, *, connection=None):
+    # Callers supplying a low-level job without an automatic plan retain their
+    # existing behavior. A real plan always carries the P5 group.
+    if "application_status_group" not in job:
+        return False
+    if connection is None:
+        with get_connection() as connection:
+            return skip_automatic_enrichment_dispatch(job, skips, connection=connection)
+    _register_enrichment_posting_status(connection)
+    cursor = connection.execute(
+        "SELECT * FROM enrichment_posting_status WHERE record_key = ?", [job["record_key"]],
+    )
+    row = cursor.fetchone()
+    if row is None:
+        return False
+    current = dict(zip((column[0] for column in cursor.description), row))
+    if current["apply_url"] != job["apply_url"]:
+        # The selected posting URL is stale. A future plan must use the new URL.
+        return True
+    current["requires_trusted_posting_key"] = job.get("requires_trusted_posting_key")
+    status = automatic_enrichment_exclusion(current)
+    if status:
+        _note_handled_skip(skips, current, status)
+    elif skips is not None:
+        skips.pop(job["record_key"], None)
+    return status is not None
+
+
+def _load_enrichment_rows(resume_hash, targeted_retry_only):
     with get_connection() as connection:
-        _register_posting_associations(connection)
-        _register_effective_application_status(connection)
+        _register_enrichment_posting_status(connection)
         cursor = connection.execute(
     """
     WITH all_jobs AS (
-        -- Keep historical score joins complete even when output jobs are scoped.
-        SELECT record_key, description_updated_at,
-            association_source_identity(source, source_job_id, apply_url, record_key)
-                AS posting_status_key
-        FROM raw_jobs
+        -- Score joins stay local to the same scoped source identity.
+        SELECT r.record_key, r.description_updated_at, p.local_key AS posting_status_key
+        FROM raw_jobs r JOIN posting_associations p USING(record_key)
     ),
     jobs AS (
         SELECT raw_jobs.*,
@@ -1686,6 +1784,14 @@ def load_jobs_to_enrich(
         jobs.description_updated_at,
         application.application_status,
         application.application_status_conflict,
+        application.application_status_group,
+        application.application_status_record_key,
+        application.conflicting_posting_identity,
+        application.sharing_scope,
+        application.action_apply_url,
+        application.action_title,
+        application.action_description,
+        application.previous_requested_url,
         COALESCE(
             jobs.title_classification,
             CASE
@@ -1759,7 +1865,7 @@ def load_jobs_to_enrich(
            matches.record_key
        AND matches.match_rank = 1
 
-    JOIN effective_application_status AS application ON application.record_key = jobs.record_key
+    JOIN enrichment_posting_status AS application ON application.record_key = jobs.record_key
 
     LEFT JOIN scored_jobs
         ON jobs.exact_posting_key = scored_jobs.exact_posting_key
@@ -1774,23 +1880,11 @@ def load_jobs_to_enrich(
             [targeted_retry_only, resume_hash, resume_hash, MATCHER_PROMPT_VERSION, EXCLUDED_TITLE_SQL_REGEX],
     )
 
-        columns = [
-            description[0]
-            for description
-            in cursor.description
-        ]
+        columns = [column[0] for column in cursor.description]
+        return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
-        rows = cursor.fetchall()
 
-    if load_timing is not None:
-        load_timing["load_sql_ms"] = round(
-            1000 * (time.monotonic() - database_started), 1
-        )
-    transform_started = time.monotonic()
-    jobs = [
-        dict(zip(columns, row))
-        for row in rows
-    ]
+def _classify_enrichment_rows(jobs):
     # Active user pastes: protects them from unverified refetches and applies
     # the narrow resolution_rejected exception to description_state.
     from src.description_attachment import annotate_description_attachments
@@ -1808,18 +1902,95 @@ def load_jobs_to_enrich(
         )
         job["description_state"] = description_state(job)
 
+
+def current_enrichment_groups(record_keys):
+    if not record_keys:
+        return set()
+    with get_connection() as connection:
+        _register_posting_associations(connection)
+        _register_effective_application_status(connection)
+        rows = connection.execute(
+            "SELECT application_status_group FROM effective_application_status "
+            "WHERE record_key IN (SELECT unnest(?))", [list(record_keys)],
+        ).fetchall()
+    return {group for group, in rows}
+
+
+def _handled_enrichment_exclusions(jobs, guarded):
+    return {
+        job["record_key"]: status for job in jobs
+        if (status := automatic_enrichment_exclusion(job))
+    } if guarded else {}
+
+
+def load_jobs_to_enrich(
+    limit: int,
+    minimum_words: int,
+    source: str | None,
+    retry_failed: bool,
+    force: bool,
+    resume_hash: str | None = None,
+    never_attempted_only: bool = False,
+    deduplicate: bool = True,
+    retry_official_search: bool = False,
+    targeted_retry_only: bool = False,
+    load_timing: dict[str, float] | None = None,
+    inventory_only: bool = False,
+    handled_skips: dict | None = None,
+    automatic: bool = True,
+    lensa_cap: int | None = None,
+) -> list[dict[str, Any]]:
+    # Use the exact existing Python selection/identity checks. This optional
+    # SQL prefilter only removes records the targeted transient queue could
+    # never select, before materializing their JDs/admission evaluations.
+    preparation_started = time.monotonic()
+    initialize_enrichment_tables()
+    if load_timing is not None:
+        load_timing["initialize_tables_ms"] = round(
+            1000 * (time.monotonic() - preparation_started), 1
+        )
+
+    database_started = time.monotonic()
+    jobs = _load_enrichment_rows(resume_hash, targeted_retry_only)
+
+    if load_timing is not None:
+        load_timing["load_sql_ms"] = round(
+            1000 * (time.monotonic() - database_started), 1
+        )
+    transform_started = time.monotonic()
+    _classify_enrichment_rows(jobs)
+
     if load_timing is not None:
         load_timing["description_classification_ms"] = round(
             1000 * (time.monotonic() - transform_started), 1
         )
     metadata_started = time.monotonic()
     candidate_phases = {} if load_timing is not None else None
+    guarded = automatic and not (force or inventory_only)
+    excluded = _handled_enrichment_exclusions(jobs, guarded)
     if not inventory_only:
-        prepare_verified_candidate_metadata_before_queue(
-            jobs=jobs,
+        metadata = prepare_verified_candidate_metadata_before_queue(
+            jobs=[job for job in jobs if job["record_key"] not in excluded],
             minimum_words=minimum_words,
             timing=candidate_phases,
         )
+        if metadata and metadata.get("offline_reused"):
+            # One committed attachment can change identity and inherited
+            # status on other rows. Re-read P5 and the partitioned score join
+            # together, retaining read-only hints from preparation.
+            refresh_started = time.monotonic()
+            prepared = {job["record_key"]: job for job in jobs}
+            jobs = [
+                prepared[row["record_key"]] | row
+                for row in _load_enrichment_rows(resume_hash, targeted_retry_only)
+                if row["record_key"] in prepared
+            ]
+            _classify_enrichment_rows(jobs)
+            excluded = _handled_enrichment_exclusions(jobs, guarded)
+            if candidate_phases is not None:
+                candidate_phases["posting_projection_refresh_ms"] = round(
+                    1000 * (time.monotonic() - refresh_started), 1
+                )
     if load_timing is not None:
         load_timing["verified_candidate_details"] = candidate_phases
         load_timing["prepare_candidate_metadata_ms"] = round(
@@ -1888,19 +2059,14 @@ def load_jobs_to_enrich(
 
     selected: list[dict[str, Any]] = []
     selected_exact_keys: set[str] = set()
-    selected_duplicate_keys: set[str] = set()
     selected_lensa = 0
     # P1c-1: a matched-but-unverified job with a complete description is the
     # lowest priority. It may use an otherwise unfilled slot, never displace an
     # eligible unresolved job. Ordering among all other candidates is unchanged.
-    complete_matched_backfill: list[tuple[dict[str, Any], str, str]] = []
+    complete_matched_backfill: list[tuple[dict[str, Any], str]] = []
 
     for job in jobs:
-        exact_key = str(
-            job.get("exact_posting_key")
-            or job.get("record_key")
-            or ""
-        )
+        exact_key = job["application_status_group"]
 
         if never_attempted_only and (job.get("previous_status") or int(job.get("attempt_count") or 0) > 0):
             continue
@@ -1913,14 +2079,6 @@ def load_jobs_to_enrich(
             continue
 
         if deduplicate and exact_key in selected_exact_keys:
-            continue
-
-        duplicate_key = str(
-            job.get("duplicate_fingerprint")
-            or exact_key
-        )
-
-        if deduplicate and duplicate_key in selected_duplicate_keys:
             continue
 
         if (
@@ -1954,23 +2112,28 @@ def load_jobs_to_enrich(
             if lensa_cap is not None and is_lensa(job) and selected_lensa >= lensa_cap:
                 continue
 
+        if status := excluded.get(job["record_key"]):
+            # The first-attempt drain only processes rows needing a JD.
+            if not never_attempted_only or (needs_description and job["description_state"] != "FULL_JD"):
+                _note_handled_skip(handled_skips, job, status)
+            continue
+
         if is_complete_matched_job(job):
-            complete_matched_backfill.append((job, exact_key, duplicate_key))
+            complete_matched_backfill.append((job, exact_key))
             continue
 
         job["enrichment_queue_rank"] = len(selected) + 1
         selected.append(job)
         selected_lensa += is_lensa(job)
         selected_exact_keys.add(exact_key)
-        selected_duplicate_keys.add(duplicate_key)
 
         if len(selected) >= limit:
             break
 
-    for job, exact_key, duplicate_key in complete_matched_backfill:
+    for job, exact_key in complete_matched_backfill:
         if len(selected) >= limit:
             break
-        if deduplicate and (exact_key in selected_exact_keys or duplicate_key in selected_duplicate_keys):
+        if deduplicate and exact_key in selected_exact_keys:
             continue
         # Backfill shares the route's Lensa cap with the main queue.
         if not force and lensa_cap is not None and is_lensa(job) and selected_lensa >= lensa_cap:
@@ -1979,7 +2142,6 @@ def load_jobs_to_enrich(
         selected.append(job)
         selected_lensa += is_lensa(job)
         selected_exact_keys.add(exact_key)
-        selected_duplicate_keys.add(duplicate_key)
 
     return selected
 
@@ -2123,6 +2285,9 @@ def process_enrichment_batch(
     emit=None,
     search_circuit=None,
     rate_limit_guard=None,
+    *,
+    force=False,
+    route="daily enrichment",
 ) -> EnrichmentBatchSummary:
     """Process a bounded batch and keep going after per-job failures."""
     totals = default_enrichment_totals()
@@ -2140,6 +2305,7 @@ def process_enrichment_batch(
         if emit:
             emit(message)
 
+    handled_skips = {}
     for index, job in enumerate(jobs, start=1):
         if (
             max_seconds is not None
@@ -2152,6 +2318,8 @@ def process_enrichment_batch(
             )
             break
 
+        if not force and skip_automatic_enrichment_dispatch(job, handled_skips):
+            continue
         log(
             "Enriching "
             f"{index}/{len(jobs)}: "
@@ -2291,6 +2459,9 @@ def process_enrichment_batch(
             f"| newly complete {counts['newly_recovered_complete']} "
             f"| newly verified {counts['newly_verified']} "
             f"| newly matched (not verified) {counts['newly_matched']}")
+    if handled_skips:
+        log("Automatic handled-posting skips before dispatch: "
+            + str(handled_skip_diagnostics(handled_skips, route)))
     return EnrichmentBatchSummary(
         jobs_selected=len(jobs),
         jobs_processed=processed_count,
@@ -3659,6 +3830,8 @@ def main() -> None:
         print("--max-seconds must be greater than 0.")
         raise SystemExit(1)
 
+    handled_skips = {}
+    route = "standalone retry" if arguments.retry_failed else "standalone enrichment"
     queue_jobs = load_jobs_to_enrich(
         limit=max(
             arguments.limit,
@@ -3669,7 +3842,11 @@ def main() -> None:
         retry_failed=arguments.retry_failed,
         force=arguments.force,
         lensa_cap=None if arguments.force or arguments.source else lensa_slot_cap("STANDALONE"),
+        handled_skips=handled_skips,
     )
+    if handled_skips:
+        print("Automatic handled-posting skips at selection: "
+              + str(handled_skip_diagnostics(handled_skips, route)))
     jobs = queue_jobs[:arguments.limit]
 
     if not jobs:
@@ -3702,6 +3879,8 @@ def main() -> None:
             delay_seconds=arguments.delay,
             max_seconds=arguments.max_seconds,
             emit=print,
+            force=arguments.force,
+            route=route,
         )
 
     print("\nEnrichment complete")
