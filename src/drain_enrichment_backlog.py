@@ -17,7 +17,8 @@ from src.enrich_jobs import (
     create_http_client, failed_processing_result, load_jobs_to_enrich,
     process_enrichment_job, save_enrichment_attempt, summarize_enrichment_queue,
     prepare_verified_candidate_metadata_before_queue, existing_description_result,
-    EnrichmentProcessingResult,
+    EnrichmentProcessingResult, current_enrichment_groups, handled_skip_diagnostics,
+    skip_automatic_enrichment_dispatch,
 )
 from src.enrichment.official_job_resolver import (
     OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED, PublicSearchCircuit,
@@ -53,17 +54,20 @@ def pending_jobs(queue):
             and job.get('description_state') != 'FULL_JD']
 
 
-def load_queue(retry_official_search=False):
+def load_queue(retry_official_search=False, *, handled_skips=None):
     # Cover the full inventory, rather than truncating diagnostics at 10,000.
     with get_connection() as connection:
         size = connection.execute('SELECT count(*) FROM raw_jobs').fetchone()[0]
     return load_jobs_to_enrich(limit=max(1, size), minimum_words=80,
                               source=None, retry_failed=False, force=False,
                               never_attempted_only=not retry_official_search,
-                              deduplicate=False, retry_official_search=retry_official_search)
+                              deduplicate=False, retry_official_search=retry_official_search,
+                              handled_skips=handled_skips)
 
 
-def process_one(job, client, search_circuit=None):
+def process_one(job, client, search_circuit=None, *, handled_skips=None):
+    if skip_automatic_enrichment_dispatch(job, handled_skips):
+        return None
     # Refresh verified candidates between records in a batch, so newly recovered
     # authoritative descriptions can be reused under the existing provenance rules.
     metadata_started = time.monotonic()
@@ -76,6 +80,8 @@ def process_one(job, client, search_circuit=None):
             stored_error=None, identity_validation=None, official_resolution=None,
             updated=True,
         )
+    if skip_automatic_enrichment_dispatch(job, handled_skips):
+        return None
     try:
         options = {"search_circuit": search_circuit} if search_circuit is not None else {}
         processed = process_enrichment_job(job=job, client=client, **options)
@@ -107,13 +113,21 @@ def write_report(path, report):
 def drain(client, *, batch_size=250, delay=0.5, max_jobs=None,
           emit=print, checkpoint=None, loader=load_queue, processor=process_one,
           guard=None, sleeper=time.sleep, search_circuit=None, retry_official_search=False,
-          stop_on_search_unavailable=False):
+          stop_on_search_unavailable=False, handled_skips=None, processor_checks_dispatch=False):
+    # The targeted reporting wrapper delegates both checks to process_one.
+    # Other custom processors still receive a guard at this boundary.
     started = time.monotonic()
     guard = guard or RateLimitGuard()
     search_circuit = search_circuit or PublicSearchCircuit()
     database_loader = loader is load_queue
-    if retry_official_search and loader is load_queue:
-        loader = lambda: load_queue(retry_official_search=True)
+    if handled_skips is None:
+        handled_skips = {}
+    route = "targeted retry" if not database_loader else (
+        "drain official retry" if retry_official_search else "enrichment drain"
+    )
+    if database_loader:
+        loader = lambda: load_queue(retry_official_search, handled_skips=handled_skips)
+
     def candidates(queue):
         return queue if retry_official_search else pending_jobs(queue)
     queue = loader()
@@ -128,12 +142,14 @@ def drain(client, *, batch_size=250, delay=0.5, max_jobs=None,
     emit('Starting queue: ' + json.dumps(report['starting']))
     emit(f"Never-attempted jobs needing a JD: {report['starting_never_attempted_needing_jd']}")
     seen = set()
+    processed_with_identity = set()
     limited_jobs = 0
 
     def persist():
         report['elapsed_seconds'] = round(time.monotonic() - started, 2)
         report['rate_limit_responses'] = guard.total
         report['search_circuit'] = search_circuit.summary()
+        report['automatic_handled_skips'] = handled_skip_diagnostics(handled_skips, route)
         metrics = provider_metrics(client) if client is not None else {}
         report['provider_metrics'] = metrics
         report['public_search_requests'] = sum(
@@ -148,7 +164,17 @@ def drain(client, *, batch_size=250, delay=0.5, max_jobs=None,
     persist()
     try:
         while candidates(queue):
-            jobs = [job for job in candidates(queue) if job["record_key"] not in seen][:batch_size]
+            # A save or the loader's offline reuse can change a P5 group.
+            # Reconcile processed physical rows against the reloaded queue.
+            processed_groups = current_enrichment_groups(processed_with_identity)
+            group_candidates = {}
+            for job in candidates(queue):
+                group = job.get("application_status_group") or job["record_key"]
+                if job["record_key"] not in seen and group not in processed_groups:
+                    group_candidates.setdefault(group, job)
+                if len(group_candidates) == batch_size:
+                    break
+            jobs = list(group_candidates.values())
             if max_jobs is not None:
                 jobs = jobs[:max_jobs - report['processed']]
             if not jobs:
@@ -173,10 +199,17 @@ def drain(client, *, batch_size=250, delay=0.5, max_jobs=None,
                 before_429 = guard.total
                 emit(f"Processing {report['processed'] + 1}: {job['title']} | {job['company_name']} | {key}")
                 if processor is process_one:
-                    processed = processor(job, client, search_circuit=search_circuit)
+                    processed = processor(job, client, search_circuit=search_circuit,
+                                          handled_skips=handled_skips)
                 else:
+                    if not processor_checks_dispatch and skip_automatic_enrichment_dispatch(job, handled_skips):
+                        continue
                     processed = processor(job, client)
+                if processed is None:
+                    continue
                 seen.add(key)
+                if job.get("application_status_group"):
+                    processed_with_identity.add(key)
                 report['processed'] += 1
                 batch_processed += 1
                 batch_updated += int(processed.updated)
