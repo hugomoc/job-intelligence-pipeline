@@ -1,5 +1,6 @@
 """Explicit per-session ownership; no global or cross-user recommendation cache."""
 from dataclasses import replace
+from src.similar_role_history import HistoryIndex, HistorySummary, read_history_records, role_key
 from src.repositories.recommendation_repository import (
     classify_job_review_bucket, calculate_enrichment_priority, reviewable_job_metrics,
     prepare_job_display,
@@ -14,6 +15,7 @@ def invalidate_data(state, reason):
     state['jobs_snapshot_invalidation_reason'] = reason
     state.pop('scoring_backlog_snapshot', None)
     state.pop('operations_snapshot', None)
+    state.pop('similar_role_snapshot', None)
 
 
 def jobs_snapshot(state, resume_hash, loader, dataset_token=None):
@@ -21,6 +23,7 @@ def jobs_snapshot(state, resume_hash, loader, dataset_token=None):
             or state.get('jobs_snapshot_resume_hash') != resume_hash
             or state.get('jobs_candidate_token') != dataset_token):
         jobs = loader(resume_hash=resume_hash)
+        state.pop('similar_role_snapshot', None)
         state['jobs_candidate_token'] = dataset_token
         state['jobs_snapshot'] = jobs
         state['jobs_snapshot_resume_hash'] = resume_hash
@@ -58,6 +61,7 @@ def patch_status(state, record_key, status, writer):
         job['enrichment_priority_tier'] = priority.tier
         job['enrichment_priority_reason'] = priority.reason
     if change.record_keys:
+        _patch_history_action(state, record_key, status, overlays.get(record_key))
         state['jobs_snapshot_version'] = state.get('jobs_snapshot_version', 0) + 1
     if change.refresh_snapshot:
         # A dispute can make previously collapsed source records visible.
@@ -120,3 +124,43 @@ def display_snapshot(state):
         state['jobs_display_snapshot'] = prepare_job_display(state.get('jobs_snapshot', []))
         state['jobs_display_version'] = version
     return state.get('jobs_display_snapshot', [])
+
+
+def _load_history_index():
+    from src.database import get_connection
+
+    with get_connection() as connection:
+        records = read_history_records(connection)
+    return HistoryIndex(records)
+
+
+def _patch_history_action(state, key, status, overlay):
+    cache = state.get('similar_role_snapshot')
+    if cache is None:
+        return
+    if (overlay and overlay.get('application_status_record_key') == key
+            and cache['index'].update_action(key, status, overlay['application_status_updated_at'],
+                                             overlay['application_status_conflict'])):
+        cache['summaries'].clear()
+    else:
+        state.pop('similar_role_snapshot', None)
+
+
+def similar_role_summaries(state, jobs):
+    """Build one physical history index per session dataset. Compare visible cards on demand."""
+    candidates = [job['record_key'] for job in jobs
+                  if job.get('application_status') == 'new' and job.get('application_status_group')
+                  and not job.get('application_status_conflict') and not job.get('conflicting_posting_identity')
+                  and role_key(job.get('company_name'), job.get('title'), job.get('location'))]
+    if not candidates:
+        return {}
+    cache = state.get('similar_role_snapshot')
+    if cache is None:
+        cache = {'index': _load_history_index(), 'summaries': {}}
+        state['similar_role_snapshot'] = cache
+    summaries = cache['summaries']
+    for key in candidates:
+        if key not in summaries:
+            matches = cache['index'].find(key)
+            summaries[key] = HistorySummary.from_matches(matches) if matches else None
+    return {key: summaries[key] for key in candidates if summaries[key] is not None}
