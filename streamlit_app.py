@@ -70,7 +70,7 @@ from src.description_attachment import (
 
 from src.ui.jobs_snapshot import (
     invalidate_data, jobs_snapshot, display_snapshot, scoring_snapshot,
-    patch_status, actionability_saved, operation_snapshot,
+    patch_status, actionability_saved, operation_snapshot, similar_role_summaries,
 )
 
 
@@ -456,7 +456,7 @@ def render_assessment_badges(job: dict, pipeline_label: str) -> None:
     )
 
 
-def render_job_listing(job: dict) -> None:
+def render_job_listing(job: dict, similar_role=None) -> None:
     record_key = job["record_key"]
     application_status = job.get(
         "application_status",
@@ -545,6 +545,20 @@ def render_job_listing(job: dict) -> None:
             st.warning(f"Residency restriction — {restriction}")
         if job.get("similar_job_previously_removed"):
             notes.append("Similar job previously removed")
+        if similar_role:
+            if similar_role.removed and "Similar job previously removed" in notes:
+                notes.remove("Similar job previously removed")
+            earlier = similar_role.applied + similar_role.removed
+            posting = "posting" if earlier == 1 else "postings"
+            notes.extend((
+                "Previously seen similar role",
+                f"{earlier} earlier {posting}",
+                f"{similar_role.applied} Applied",
+                f"{similar_role.removed} Removed",
+                f"Matching stored descriptions: {similar_role.matching}",
+                f"Description comparison unavailable: {earlier - similar_role.matching}",
+                f"Most recent recorded prior action · {pacific_date(similar_role.latest)}",
+            ))
         if job.get("application_status_scope") == "verified_posting":
             notes.append(
                 f"Previously {application_status} via "
@@ -1657,8 +1671,9 @@ with jobs_tab:
     if not filtered_jobs:
         st.info("No jobs match the selected filters.")
 
+    page_history = similar_role_summaries(st.session_state, page.items)
     for job in page.items:
-        render_job_listing(job)
+        render_job_listing(job, page_history.get(job["record_key"]))
 
 with pending_verification_tab:
     st.subheader("Pending Verification")
