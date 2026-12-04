@@ -40,6 +40,7 @@ from src.ui.daily_workflow_service import automatic_enrichment_limit
 from src.verified_posting_identity import (
     VERIFIED_KEY_SOURCE_EMPLOYER_OWNERSHIP,
     VERIFIED_KEY_SOURCE_OFFICIAL_FOUND_VERIFIED,
+    verified_posting_key_from_url,
     VERIFIED_KEY_TRUST_TRUSTED,
     description_hash,
 )
@@ -1129,6 +1130,15 @@ def test_same_duplicate_from_multiple_sources_is_selected_once() -> None:
                 """
             )
 
+        assert set(selected_record_keys()) == {"linkedin-copy", "lensa-copy"}
+
+        posting_url = GREENHOUSE_MONZO_URL
+        for record_key, source in (("linkedin-copy", "linkedin"), ("lensa-copy", "lensa")):
+            insert_attempt(
+                record_key, source=source, status="enriched",
+                official_status=OFFICIAL_FOUND_VERIFIED, official_url=posting_url,
+                verified_posting_key=verified_posting_key_from_url(posting_url),
+            )
         assert len(selected_jobs()) == 1
 
     with_temp_database(scenario)
