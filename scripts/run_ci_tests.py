@@ -95,6 +95,8 @@ CI_TESTS = [
     "src/test_joblookup_parser.py",
     "src/test_jobot_parser.py",
     "src/test_jobright_parser.py",
+    "src/test_jobright_card_binding.py",
+    "src/test_jobright_card_binding_safety.py",
     "src/test_ladders_parser.py",
     "src/test_lensa_identity_validation.py",
     "src/test_lensa_matching.py",
@@ -187,6 +189,13 @@ def isolated_database_environment(environment: dict[str, str], scratch_dir: str)
     return environment
 
 
+# These regression modules use pytest fixtures and parametrized tests.
+PYTEST_IN_LEGACY = {
+    "src/test_jobright_card_binding.py",
+    "src/test_jobright_card_binding_safety.py",
+}
+
+
 def run_test(test_path: str, scratch_dir: str) -> None:
     print(f"\n=== Running {test_path} ===", flush=True)
     environment = isolated_database_environment(os.environ.copy(), scratch_dir)
@@ -199,7 +208,8 @@ def run_test(test_path: str, scratch_dir: str) -> None:
     environment["PUBLIC_SEARCH_PROVIDER"] = "duckduckgo"
 
     subprocess.run(
-        [sys.executable, test_path],
+        [sys.executable, "-m", "pytest", "-q", test_path]
+        if test_path in PYTEST_IN_LEGACY else [sys.executable, test_path],
         cwd=REPO_ROOT,
         env=environment,
         check=True,
