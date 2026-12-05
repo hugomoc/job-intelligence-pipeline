@@ -1,11 +1,28 @@
 """Parser for Jobright job-alert emails."""
 
+from collections import defaultdict
+import logging
 import re
 from typing import Any
 from urllib.parse import urlparse
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString, Tag
 
+
+LOGGER = logging.getLogger(__name__)
+JOBRIGHT_HOSTS = {"jobright.ai", "www.jobright.ai"}
+POSTING_PREFIX = "/jobs/info/"
+POSTING_PATH = re.compile(r"/jobs/info/([0-9a-fA-F]{24})/?")
+WORK_ARRANGEMENTS = {
+    "remote": "remote",
+    "hybrid": "hybrid",
+    "on-site": "onsite",
+    "onsite": "onsite",
+    "in-office": "onsite",
+    "in office": "onsite",
+}
+COMPANY_STAGE = re.compile(r"(?:[a-z]+(?:[ -][a-z]+)* stage|public|private)", re.IGNORECASE)
+JOB_LINK_LABELS = {"apply", "apply now", "view job", "view details"}
 
 URL_PATTERN = re.compile(r"https?://[^\s\])]+", re.IGNORECASE)
 
@@ -71,53 +88,27 @@ def normalize_lines(text: str, html: str | None) -> list[str]:
     ]
 
 
-def extract_urls(
-    text: str,
-    html: str | None,
-    links: list[str] | None,
-) -> list[str]:
-    urls: list[str] = []
-    seen: set[str] = set()
+def extract_source_job_id(url: str) -> str | None:
+    try:
+        parsed = urlparse(url)
+        default_port = {"http": 80, "https": 443}.get(parsed.scheme)
+        if (
+            default_port is None
+            or parsed.hostname not in JOBRIGHT_HOSTS
+            or parsed.username is not None
+            or parsed.port not in (None, default_port)
+            or parsed.params
+        ):
+            return None
+    except ValueError:
+        return None
 
-    for value in URL_PATTERN.findall(text):
-        normalized = clean_text(value)
-
-        if normalized in seen:
-            continue
-
-        seen.add(normalized)
-        urls.append(normalized)
-
-    if html:
-        soup = BeautifulSoup(html, "html.parser")
-
-        for anchor in soup.find_all("a", href=True):
-            href = clean_text(anchor["href"])
-
-            if not href or href in seen:
-                continue
-
-            seen.add(href)
-            urls.append(href)
-
-    for link in links or []:
-        if not link or link in seen:
-            continue
-
-        seen.add(link)
-        urls.append(link)
-
-    return urls
+    match = POSTING_PATH.fullmatch(parsed.path)
+    return match[1] if match else None
 
 
 def is_jobright_job_url(value: str) -> bool:
-    parsed = urlparse(value)
-
-    return (
-        parsed.scheme in {"http", "https"}
-        and parsed.netloc.casefold().endswith("jobright.ai")
-        and parsed.path.startswith("/jobs/info/")
-    )
+    return extract_source_job_id(value) is not None
 
 
 def is_jobot_click_url(value: str) -> bool:
@@ -130,15 +121,6 @@ def is_jobot_click_url(value: str) -> bool:
     )
 
 
-def extract_source_job_id(url: str) -> str | None:
-    parsed = urlparse(url)
-
-    if not is_jobright_job_url(url):
-        return None
-
-    return parsed.path.rstrip("/").rsplit("/", maxsplit=1)[-1]
-
-
 def is_salary(value: str | None) -> bool:
     return bool(SALARY_PATTERN.fullmatch(clean_text(value)))
 
@@ -147,120 +129,244 @@ def is_location(value: str | None) -> bool:
     return bool(LOCATION_PATTERN.fullmatch(clean_text(value)))
 
 
-def is_posted_age(value: str | None) -> bool:
-    normalized = clean_text(value).casefold()
-
-    return "ago" in normalized and normalized.endswith("·")
-
-
-def trim_jobright_segment(segment: list[str]) -> list[str]:
-    ignored_prefixes = (
-        "hi ",
-        "here are",
-        "you are invited",
-        "why jobright",
-    )
-    trimmed = [
-        line
-        for line in segment
-        if not any(
-            line.casefold().startswith(prefix)
-            for prefix in ignored_prefixes
-        )
-        and "early applicant" not in line.casefold()
-        and line not in JOBRIGHT_MARKERS
-    ]
-
-    while trimmed and (
-        URL_PATTERN.search(trimmed[0])
-        or trimmed[0].casefold() in {"jobs", "recommend"}
-    ):
-        trimmed = trimmed[1:]
-
-    return trimmed
+def is_posted_age(value: str) -> bool:
+    return bool(re.fullmatch(
+        r"(?:just now|today|yesterday|\d+ (?:minute|hour|day|week|month)s? ago)(?: ·)?",
+        value, re.IGNORECASE,
+    ))
 
 
-def parse_jobright_ai_segment(
-    segment: list[str],
-    apply_url: str,
-) -> dict[str, Any] | None:
-    lines = trim_jobright_segment(segment)
-
-    if len(lines) < 3:
+def card_fields(lines: list[str]) -> dict[str, str | None] | None:
+    salary = next((line for line in lines if is_salary(line)), None)
+    modes = {}
+    locations = {}
+    for line in lines:
+        name = line.casefold()
+        if mode := WORK_ARRANGEMENTS.get(name):
+            modes.setdefault(mode, line)
+        elif is_location(line):
+            locations.setdefault(name, line)
+    if len(modes) > 1 or len(locations) > 1:
         return None
 
-    if "early applicant" in lines[0].casefold():
-        return None
+    arrangement = next(iter(modes.values()), None)
+    location = next(iter(locations.values()), None)
+    if location and arrangement:
+        location = f"{location} ({arrangement})"
+    elif not location:
+        location = modes.get("remote")
 
-    company_name = lines[0]
-    title_index = 2 if "·" in lines[1] else 1
-
-    if title_index >= len(lines):
-        return None
-
-    title = lines[title_index]
-    salary_text = None
-    location = None
-    posted_age_text = None
-
-    for candidate in lines[title_index + 1 : title_index + 6]:
-        if salary_text is None and is_salary(candidate):
-            salary_text = candidate
-            continue
-
-        if location is None and is_location(candidate):
-            location = candidate
-            continue
-
-        if posted_age_text is None and is_posted_age(candidate):
-            posted_age_text = candidate
-
-    if not company_name or not title or not location:
-        return None
+    age = None
+    for index, line in enumerate(lines):
+        if is_posted_age(line):
+            age = line + " ·" if lines[index + 1:index + 2] == ["·"] else line
+            break
 
     return {
-        "source": "jobright",
-        "source_job_id": extract_source_job_id(apply_url),
-        "title": title,
-        "company_name": company_name,
+        "salary_text": salary,
         "location": location,
-        "salary_text": salary_text,
-        "description": None,
-        "apply_url": apply_url,
-        "posted_age_text": posted_age_text,
+        "work_arrangement": arrangement,
+        "posted_age_text": age,
     }
 
 
-def parse_jobright_ai_email(
-    lines: list[str],
-    urls: list[str],
-) -> list[dict[str, Any]]:
-    job_urls = [
-        url
-        for url in urls
-        if is_jobright_job_url(url)
-    ]
-    jobs: list[dict[str, Any]] = []
-    segment_start = 0
+def posting_record(company: str, title: str, url: str, fields: list[str]) -> dict[str, Any] | None:
+    job_id = extract_source_job_id(url)
+    metadata = card_fields(fields)
+    if not (company and title and job_id and metadata and metadata["location"]):
+        return None
+    return {
+        "source": "jobright",
+        "source_job_id": job_id,
+        "title": title,
+        "company_name": company,
+        "description": None,
+        "apply_url": url,
+        **metadata,
+    }
 
+
+def deduplicate_postings(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    groups = defaultdict(list)
+    for job in jobs:
+        groups[job["source_job_id"]].append(job)
+
+    accepted = []
+    fields = ("title", "company_name", "location", "salary_text", "work_arrangement")
+    for cards in groups.values():
+        if all(len({card[field] for card in cards if card[field]}) <= 1 for field in fields):
+            accepted.append(cards[0])
+    ambiguous = len(groups) - len(accepted)
+    if ambiguous:
+        LOGGER.warning("Skipping %d JobRight posting(s) with conflicting card evidence", ambiguous)
+    return accepted
+
+
+def posting_shaped_url(url: str) -> bool:
+    # Include invalid posting links when bounding cards or legacy slots.
+    try:
+        return urlparse(url).path.startswith(POSTING_PREFIX)
+    except ValueError:
+        return False
+
+
+def posting_anchor(anchor: Tag) -> bool:
+    return posting_shaped_url(anchor["href"])
+
+
+def anchor_label(anchor: Tag) -> str:
+    return clean_text(anchor.get_text(" ", strip=True))
+
+
+def title_anchor(anchor: Tag) -> bool:
+    return (
+        anchor.find("a") is None
+        and bool(label := anchor_label(anchor))
+        and label.casefold() not in JOB_LINK_LABELS
+    )
+
+
+def card_boundary(apply_link: Tag) -> Tag | None:
+    # Observed alerts wrap each entire card in a posting anchor.
+    wrapper = apply_link.find_parent("a", href=True)
+    if wrapper is not None and posting_anchor(wrapper):
+        return wrapper
+
+    # Reconstructed and legacy HTML cards put both links in their own table.
+    # The nearest table owns the CTA, even when its title is missing.
+    table = apply_link.find_parent("table")
+    if table is not None and all(
+        link.find_parent("table") is table
+        for link in table.find_all("a", href=True)
+        if posting_anchor(link)
+    ):
+        return table
+    return None
+
+
+def is_industry_stage(value: str) -> bool:
+    industry, separator, stage = value.partition("·")
+    return bool(industry.strip() and separator and COMPANY_STAGE.fullmatch(stage.strip()))
+
+
+def wrapped_card_company(title: Tag) -> str:
+    # In both captured layouts the details cell starts with a nested
+    # advertiser paragraph followed by its industry/stage paragraph.
+    title_cell = title.find_parent("td")
+    first = title_cell.find("p") if title_cell is not None else None
+    if first is None or title in first.descendants:
+        return ""
+    paragraphs = first.parent.find_all("p", recursive=False)
+    if len(paragraphs) != 2 or paragraphs[0] is not first:
+        return ""
+    industry, separator, stage = anchor_label(paragraphs[1]).partition("·")
+    if not (industry.strip() and separator and stage.strip()):
+        return ""
+    return anchor_label(first)
+
+
+def unwrapped_card_company(before: list[str]) -> str:
+    if not before or is_industry_stage(before[0]):
+        return ""
+    # The split industry and stage format requires an advertiser before both.
+    if len(before) == 2 and COMPANY_STAGE.fullmatch(before[1]):
+        return ""
+    return before[0]
+
+
+def parse_html_card(card: Tag) -> dict[str, Any] | None:
+    anchors = [a for a in card.find_all("a", href=True) if posting_anchor(a)]
+    if card.name == "a":
+        anchors.insert(0, card)
+    ids = {extract_source_job_id(anchor["href"]) for anchor in anchors}
+    titles = [anchor for anchor in anchors if title_anchor(anchor)]
+    if len(ids) != 1 or None in ids or len({anchor_label(a) for a in titles}) != 1:
+        return None
+
+    title = titles[0]
+    # Use the actual title node as the field boundary. Splitting the
+    # displayed label in a text list would confuse repeated text or badges.
+    before, after = [], []
+    lines = before
+    for node in card.descendants:
+        if node is title:
+            lines = after
+        elif type(node) is NavigableString and (value := clean_text(node)):
+            lines.append(value)
+
+    company = wrapped_card_company(title) if card.name == "a" else unwrapped_card_company(before)
+    if not company or is_salary(company) or is_location(company) or re.fullmatch(r"\d+\s*%?", company):
+        return None
+    title_parts = sum(bool(clean_text(node)) for node in title.strings)
+    return posting_record(company, anchor_label(title), anchors[0]["href"], after[title_parts:])
+
+
+def parse_jobright_html(html: str) -> list[dict[str, Any]] | None:
+    soup = BeautifulSoup(html, "html.parser")
+    anchors = [anchor for anchor in soup.find_all("a", href=True) if posting_anchor(anchor)]
+    if not anchors:
+        return None
+    jobs = []
+    seen_cards = set()
+    for anchor in anchors:
+        if anchor_label(anchor).casefold() != "apply now":
+            continue
+        card = card_boundary(anchor)
+        if card is not None and id(card) not in seen_cards:
+            seen_cards.add(id(card))
+            if job := parse_html_card(card):
+                jobs.append(job)
+    return deduplicate_postings(jobs)
+
+
+def parse_jobright_legacy(text: str, lines: list[str], links: list[str]) -> list[dict[str, Any]]:
+    # A rejected text segment still occupies its original slot. A missing
+    # or additional URL makes the whole positional correspondence ambiguous.
+    urls = {}
+    for url in [*URL_PATTERN.findall(text), *links]:
+        if posting_shaped_url(url):
+            urls.setdefault(extract_source_job_id(url) or url, url)
+
+    segments = []
+    start = 0
     for index, line in enumerate(lines):
-        if line != "APPLY NOW":
+        if line == "APPLY NOW":
+            segments.append(lines[start:index])
+            start = index + 1
+    if len(segments) != len(urls):
+        return []
+
+    jobs = []
+    for segment, url in zip(segments, urls.values(), strict=True):
+        # A leading link list is supported by legacy alerts. Once the card
+        # text begins, its own explicit posting links must agree with its slot.
+        segment_copy = "\n".join(segment).lstrip()
+        while match := URL_PATTERN.match(segment_copy):
+            segment_copy = segment_copy[match.end():].lstrip()
+        local_urls = [link for link in URL_PATTERN.findall(segment_copy) if posting_shaped_url(link)]
+        if any(extract_source_job_id(link) != extract_source_job_id(url) for link in local_urls):
             continue
 
-        if len(jobs) >= len(job_urls):
-            break
-
-        job = parse_jobright_ai_segment(
-            segment=lines[segment_start:index],
-            apply_url=job_urls[len(jobs)],
-        )
-
-        if job:
+        fields = [
+            line for line in segment
+            if not line.casefold().startswith(("hi ", "here are", "you are invited", "why jobright"))
+            and not URL_PATTERN.search(line) and line not in JOBRIGHT_MARKERS
+        ]
+        if not fields or is_industry_stage(fields[0]):
+            continue
+        title_index = 2 if len(fields) > 1 and "·" in fields[1] else 1
+        if len(fields) <= title_index + 1:
+            continue
+        title = fields[title_index]
+        next_field = fields[title_index + 1]
+        if (
+            is_location(title) or is_salary(title) or re.fullmatch(r"\d+\s*%?", title)
+            or not (is_salary(next_field) or is_location(next_field) or next_field.casefold() in WORK_ARRANGEMENTS)
+        ):
+            continue
+        if job := posting_record(fields[0], title, url, fields[title_index + 1:]):
             jobs.append(job)
-
-        segment_start = index + 1
-
-    return jobs
+    return deduplicate_postings(jobs)
 
 
 def extract_jobot_metadata(
@@ -381,12 +487,9 @@ def parse_jobright_email(
     html: str | None = None,
     links: list[str] | None = None,
 ) -> list[dict[str, Any]]:
+    if html and (structured_jobs := parse_jobright_html(html)) is not None:
+        return structured_jobs
+
     lines = normalize_lines(text=text, html=html)
-    urls = extract_urls(text=text, html=html, links=links)
-
-    jobs = parse_jobright_ai_email(lines=lines, urls=urls)
-
-    if jobs:
-        return jobs
-
-    return parse_jobot_alert_email(lines=lines)
+    jobs = parse_jobright_legacy(text, lines, links or [])
+    return jobs or parse_jobot_alert_email(lines)
