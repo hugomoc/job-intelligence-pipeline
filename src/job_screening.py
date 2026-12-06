@@ -137,6 +137,10 @@ def should_switch_to_openai(error: ResumeMatcherError) -> bool:
     )
 
 
+from src.workflow_observability import CURRENT, cli, stage
+
+
+@stage("screening")
 def screen_unscreened_jobs(
     resume_hash: str,
     resume_profile: ResumeProfile,

@@ -158,11 +158,20 @@ def read_messages(
     unread_only: bool = False,
     username_env: str = "YAHOO_EMAIL",
     password_env: str = "YAHOO_APP_PASSWORD",
+    observer=None,
 ) -> list[dict[str, Any]]:
-    email_address, app_password = load_credentials(
-        username_env=username_env,
-        password_env=password_env,
-    )
+    from src.ingestion_observer import notify
+    notify(observer, "progress", "missing_credentials")
+    try:
+        email_address, app_password = load_credentials(
+            username_env=username_env,
+            password_env=password_env,
+        )
+    except ValueError:
+        notify(observer, "metric", credentials=0)
+        raise
+    notify(observer, "metric", credentials=1)
+    notify(observer, "progress", "connect_failed")
     timeout_seconds = float(
         os.getenv(
             "YAHOO_IMAP_TIMEOUT_SECONDS",
@@ -180,8 +189,12 @@ def read_messages(
             YAHOO_IMAP_PORT,
             timeout=timeout_seconds,
         ) as mailbox:
+            notify(observer, "metric", connected=1)
+            notify(observer, "progress", "auth_failed")
             mailbox.login(email_address, app_password)
 
+            notify(observer, "metric", authenticated=1)
+            notify(observer, "progress", "folder_failed")
             status, _ = mailbox.select(
                 folder_name,
                 readonly=True,
@@ -194,6 +207,8 @@ def read_messages(
 
             search_filter = "UNSEEN" if unread_only else "ALL"
 
+            notify(observer, "metric", folder_selected=1, **{"search_" + search_filter.lower(): 1})
+            notify(observer, "progress", "search_failed")
             status, search_data = mailbox.search(
                 None,
                 search_filter,
@@ -209,53 +224,71 @@ def read_messages(
             # Read the newest messages first.
             selected_ids = list(reversed(message_ids[-limit:]))
 
+            notify(observer, "metric", matches=len(message_ids), selected=len(selected_ids),
+                   outside_limit=len(message_ids)-len(selected_ids))
+            notify(observer, "progress", "partial")
             for message_id in selected_ids:
-                status, message_data = mailbox.fetch(
-                    message_id,
-                    "(RFC822)",
-                )
+                notify(observer, "metric", fetch_attempts=1)
+                try:
+                    status, message_data = mailbox.fetch(
+                        message_id,
+                        "(RFC822)",
+                    )
+                except Exception:
+                    notify(observer, "metric", fetch_failures=1)
+                    raise
 
                 if status != "OK" or not message_data:
+                    notify(observer, "metric", fetch_failures=1)
                     continue
 
                 raw_email = None
 
                 for response_part in message_data:
                     if isinstance(response_part, tuple):
+                        notify(observer, "fetched_metadata", mailbox, message_id, response_part[0])
                         raw_email = response_part[1]
                         break
 
                 if not raw_email:
+                    notify(observer, "metric", fetch_failures=1)
                     continue
 
-                message = message_from_bytes(raw_email)
+                notify(observer, "metric", fetched=1, mime_started=1)
+                try:
+                    message = message_from_bytes(raw_email)
 
-                text, html = extract_email_content(message)
-                links = extract_links(html, text)
+                    text, html = extract_email_content(message)
+                    links = extract_links(html, text)
 
-                messages.append(
-                    {
-                        "message_id": message_id.decode(),
-                        "email_message_id": decode_header_value(
-                            message.get("Message-ID")
-                        ),
-                        "folder": folder_name,
-                        "subject": decode_header_value(
-                            message.get("Subject")
-                        ),
-                        "sender": decode_header_value(
-                            message.get("From")
-                        ),
-                        "recipient": decode_header_value(
-                            message.get("To")
-                        ),
-                        "mailbox_account": email_address,
-                        "date": message.get("Date", ""),
-                        "text": text,
-                        "html": html,
-                        "links": links,
-                    }
-                )
+                    messages.append(
+                        {
+                            "message_id": message_id.decode(),
+                            "email_message_id": decode_header_value(
+                                message.get("Message-ID")
+                            ),
+                            "folder": folder_name,
+                            "subject": decode_header_value(
+                                message.get("Subject")
+                            ),
+                            "sender": decode_header_value(
+                                message.get("From")
+                            ),
+                            "recipient": decode_header_value(
+                                message.get("To")
+                            ),
+                            "mailbox_account": email_address,
+                            "date": message.get("Date", ""),
+                            "text": text,
+                            "html": html,
+                            "links": links,
+                        }
+                    )
+                except Exception:
+                    notify(observer, "metric", mime_failures=1)
+                    notify(observer, "progress", "mime_failed")
+                    raise
+                notify(observer, "metric", normalized=1)
     except (
         imaplib.IMAP4.error,
         OSError,

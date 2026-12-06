@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -540,13 +541,13 @@ def association_source_identity(source, source_job_id, apply_url, record_key):
     return fallback
 
 
-def _register_posting_associations(connection, *, has_attempts=True):
+def _register_posting_associations(connection, *, has_attempts=True, materialize=False):
     """Use one scoped identity graph for SQL readers and status writes."""
     register_exact_posting_identity_function(connection)
     scope = """NULLIF(posting_association_scope(e.verified_posting_key, e.official_job_url,
                    e.verified_posting_key_source, e.verified_posting_key_trust, e.official_url_status), '')"""
     connection.execute("""
-        CREATE OR REPLACE TEMP VIEW posting_associations AS
+        CREATE OR REPLACE TEMP {relation} posting_associations AS
         WITH inputs AS MATERIALIZED (
             SELECT r.record_key,
                 exact_posting_identity(r.source, r.source_job_id, r.apply_url, r.record_key) AS canonical_key,
@@ -569,7 +570,7 @@ def _register_posting_associations(connection, *, has_attempts=True):
         )
         SELECT *, count(DISTINCT local_key) OVER (PARTITION BY canonical_key) = 1 AS canonical_join_safe
         FROM local
-    """.format(scope=scope if has_attempts else "NULL::VARCHAR",
+    """.format(relation="TABLE" if materialize else "VIEW", scope=scope if has_attempts else "NULL::VARCHAR",
                attempts="LEFT JOIN job_enrichment_attempts e USING(record_key)" if has_attempts else ""))
 
 
@@ -1375,22 +1376,23 @@ def initialize_job_eligibility_table() -> None:
             connection.execute(statement)
 
 
-def load_latest_cached_resume_hash() -> str | None:
+def load_latest_cached_resume_hash(*, snapshot=None) -> str | None:
     """Return the newest cached resume profile for display-only fallbacks."""
-    initialize_database()
-
-    with get_connection() as connection:
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS resume_profiles (
-                resume_hash VARCHAR PRIMARY KEY,
-                filename VARCHAR NOT NULL,
-                model_name VARCHAR NOT NULL,
-                profile_json VARCHAR NOT NULL,
-                created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    if snapshot is None:
+        initialize_database()
+    with (nullcontext(snapshot) if snapshot is not None else get_connection()) as connection:
+        if snapshot is None:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS resume_profiles (
+                    resume_hash VARCHAR PRIMARY KEY,
+                    filename VARCHAR NOT NULL,
+                    model_name VARCHAR NOT NULL,
+                    profile_json VARCHAR NOT NULL,
+                    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+                )
+                """
             )
-            """
-        )
         result = connection.execute(
             """
             SELECT resume_hash
@@ -1407,33 +1409,34 @@ def load_latest_cached_resume_hash() -> str | None:
 
 
 def resolve_display_resume_hash(
-    resume_hash: str | None,
+    resume_hash: str | None, *, snapshot=None,
 ) -> str:
     """Use the active resume when present, otherwise the latest cached one."""
     if resume_hash:
         return resume_hash
 
     from src.candidate_assessments import tables_exist, CandidateIdentityError
-    with get_connection() as connection:
+    with (nullcontext(snapshot) if snapshot is not None else get_connection()) as connection:
         if tables_exist(connection):
             candidates = connection.execute('SELECT active_resume_hash FROM candidates ORDER BY created_at,candidate_id').fetchall()
             if len(candidates) == 1:
                 return candidates[0][0] or ''
             if len(candidates) > 1:
                 raise CandidateIdentityError('Select a candidate before loading saved jobs')
-    return load_latest_cached_resume_hash() or ""
+    return load_latest_cached_resume_hash(snapshot=snapshot) or ""
 
 
 def load_resume_profile_payload(
-    resume_hash: str | None,
+    resume_hash: str | None, *, snapshot=None,
 ) -> dict[str, Any] | None:
     """Load the cached profile JSON used by the deterministic admission gate."""
     if not resume_hash:
         return None
 
-    initialize_database()
+    if snapshot is None:
+        initialize_database()
 
-    with get_connection() as connection:
+    with (nullcontext(snapshot) if snapshot is not None else get_connection()) as connection:
         profile_table = connection.execute(
             """
             SELECT COUNT(*)
@@ -1494,6 +1497,7 @@ def apply_admission_gate(
     include_low_priority: bool = True,
     keep_filtered_out: bool = False,
     preserve_conflicting_actions: bool = False,
+    snapshot=None,
 ) -> list[dict[str, Any]]:
     """Attach resume-aware fit metadata and remove hard mismatches.
 
@@ -1501,7 +1505,7 @@ def apply_admission_gate(
     must not resurrect explicit hard exclusions such as critical title
     specializations missing from the production resume.
     """
-    resume_profile = load_resume_profile_payload(resume_hash)
+    resume_profile = load_resume_profile_payload(resume_hash, snapshot=snapshot)
 
     if resume_profile is None:
         for job in jobs:
@@ -1678,13 +1682,17 @@ def save_job_eligibility_decision(
 def load_all_jobs(
     resume_hash: str | None = None,
     for_session_snapshot: bool = False,
+    *, snapshot=None, evaluation=None,
 ) -> list[dict[str, Any]]:
     """Load reviewable UI jobs for one resume with fit/status metadata."""
-    initialize_job_eligibility_table()
-    selected_resume_hash = resolve_display_resume_hash(resume_hash)
+    if snapshot is None:
+        initialize_job_eligibility_table()
+        selected_resume_hash = resolve_display_resume_hash(resume_hash)
+    else:
+        selected_resume_hash = resume_hash
 
-    with get_connection() as connection:
-        _register_posting_associations(connection)
+    with (nullcontext(snapshot) if snapshot is not None else get_connection()) as connection:
+        _register_posting_associations(connection, materialize=snapshot is not None)
         _register_effective_application_status(connection)
         cursor = connection.execute(
             """
@@ -2088,13 +2096,13 @@ def load_all_jobs(
 
     jobs = [dict(zip(columns, row)) for row in rows]
     from src.candidate_assessments import overlay_saved_scores
-    with get_connection() as connection:
+    with (nullcontext(snapshot) if snapshot is not None else get_connection()) as connection:
         overlay_saved_scores(connection, selected_resume_hash, jobs)
     from src.actionability import attach_cached
-    with get_connection() as connection:
+    with (nullcontext(snapshot) if snapshot is not None else get_connection()) as connection:
         attach_cached(jobs, connection)
     from src.description_attachment import annotate_description_attachments
-    with get_connection() as connection:
+    with (nullcontext(snapshot) if snapshot is not None else get_connection()) as connection:
         annotate_description_attachments(connection, jobs)
 
 
@@ -2153,7 +2161,7 @@ def load_all_jobs(
         for job in jobs:
             job['application_status'] = 'new'
         trusted_source_keys = {job['record_key'] for job in jobs if passes_source_trust_gate(job)}
-        admitted = apply_admission_gate(jobs=jobs, resume_hash=selected_resume_hash,
+        admitted = apply_admission_gate(snapshot=snapshot, jobs=jobs, resume_hash=selected_resume_hash,
             preserve_statuses=("applied", "removed"))
         admitted_keys = {job['record_key'] for job in admitted}
         for job in jobs:
@@ -2169,7 +2177,7 @@ def load_all_jobs(
         )
 
     from src.actionability import settings as actionability_settings, now_utc
-    actionability_config, actionability_now = actionability_settings(), now_utc()
+    actionability_config, actionability_now = evaluation or (actionability_settings(), now_utc())
     candidate_residency = configured_residency()
     for job in jobs:
         residency_description = job.pop("residency_description")
@@ -2241,14 +2249,16 @@ def verified_display_representative_rank(job: dict[str, Any]) -> tuple:
     )
 
 
+def job_admitted_for_display(job):
+    # Employer verification supplies card context. Admission is relevance-based.
+    return (job.get("application_status", "new") in {"applied", "removed"}
+            or _conflicting_status_action(job)
+            or job.get("_snapshot_new_admitted", True))
+
+
 def prepare_job_display(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Choose trusted representatives before existing display ordering/dedup."""
-    # Visibility = relevance (admission/title gate), from every source.
-    # Employer verification is shown on the card, never used to hide a job.
-    jobs = [job for job in jobs if (
-        job.get('application_status', 'new') in {'applied', 'removed'}
-        or _conflicting_status_action(job)
-        or job.get('_snapshot_new_admitted', True))]
+    jobs = [job for job in jobs if job_admitted_for_display(job)]
     # Fingerprints can suggest prior history, but never establish identity.
     removed_alerts: dict[tuple[str, str], list[tuple[tuple[str, ...], datetime]]] = {}
     for job in jobs:

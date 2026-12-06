@@ -97,6 +97,7 @@ CI_TESTS = [
     "src/test_jobright_parser.py",
     "src/test_jobright_card_binding.py",
     "src/test_jobright_card_binding_safety.py",
+    "src/test_workflow_observability.py",
     "src/test_ladders_parser.py",
     "src/test_lensa_identity_validation.py",
     "src/test_lensa_matching.py",
@@ -120,6 +121,7 @@ CI_TESTS = [
 # These modules use pytest fixtures and parametrization. The deterministic
 # pytest run executes them in full.
 PYTEST_ONLY = {
+    "src/test_ingestion_persistence_boundaries.py",
     "src/test_p2_p3a_enrichment_queue.py",
     "src/test_p5b_duplicate_identity.py",
     "src/test_p5c1_independent_review.py",
@@ -193,6 +195,7 @@ def isolated_database_environment(environment: dict[str, str], scratch_dir: str)
 PYTEST_IN_LEGACY = {
     "src/test_jobright_card_binding.py",
     "src/test_jobright_card_binding_safety.py",
+    "src/test_workflow_observability.py",
 }
 
 

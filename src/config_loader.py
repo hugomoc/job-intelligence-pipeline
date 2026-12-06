@@ -32,6 +32,14 @@ def load_yaml(filename: str) -> dict[str, Any]:
 def load_sources() -> list[dict[str, Any]]:
     config = load_yaml("sources.yml")
 
+    from src.workflow_observability import CURRENT, CURRENT_STAGE
+    if CURRENT.get() is not None and CURRENT_STAGE.get() in {None, "ingestion"}:
+        from src.ingest_all import PARSERS
+        from src.ingestion_observer import route_for, notify
+        for route in config.get("sources", []):
+            if not route.get("enabled", True):
+                notify(route_for(route, route.get("source_id") in PARSERS), "finish", "disabled")
+
     return [
         source
         for source in config.get("sources", [])

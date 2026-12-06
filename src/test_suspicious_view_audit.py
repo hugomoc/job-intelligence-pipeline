@@ -17,9 +17,10 @@ JD=('Responsibilities include building reliable SQL analytics pipelines and data
 class AuditTests(unittest.TestCase):
     def test_actual_streamlit_filter_nodes_reproduce_expected_fixture(self):
         m=ast.parse(Path('streamlit_app.py').read_text())
-        titles=next(n for n in m.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='TITLE_FIT_LABELS' for t in n.targets))
-        # Job dates are America/Los_Angeles calendar dates (src.ui.date_filters.pacific_date).
-        scope={'date':date,'pacific_date':pacific_date};exec(compile(ast.Module(body=[titles],type_ignores=[]),'streamlit_app.py','exec'),scope)
+        from src.ui.date_filters import TITLE_FIT_LABELS, matches_title_categories
+        # These names are imported by the app around the extracted filter block.
+        scope = dict(date=date, pacific_date=pacific_date, TITLE_FIT_LABELS=TITLE_FIT_LABELS,
+                     matches_title_categories=matches_title_categories, review_evaluation=None)
         fixture=[dict(record_key=str(i),application_status='new',sent_at=datetime(2026,10,6+i%7,18,tzinfo=timezone.utc),title_classification=('STRONG_MATCH','POSSIBLE_MATCH','FILTERED_OUT')[i%3]) for i in range(67)]
         extra=[dict(record_key='applied',application_status='applied',sent_at=date(2026,10,8)),dict(record_key='old',application_status='new',sent_at=datetime(2026,10,5,18,tzinfo=timezone.utc)),dict(record_key='future',application_status='new',sent_at=datetime(2026,10,13,18,tzinfo=timezone.utc)),
                # 00:30 UTC Oct 6 is 17:30 PDT Oct 5: before the Pacific Start date.

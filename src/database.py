@@ -294,10 +294,12 @@ def mark_email_processed(
 def insert_jobs(
     jobs: list[dict[str, Any]],
     email_metadata: dict[str, Any],
+    *, observer=None,
 ) -> tuple[int, int]:
     """Insert parsed jobs while preserving idempotency per source email."""
     initialize_database()
 
+    from src.workflow_observability import observe
     inserted = 0
     skipped = 0
 
@@ -328,6 +330,7 @@ def insert_jobs(
             ).fetchone()
 
             if existing:
+                observe(observer, "existing", record_key)
                 skipped += 1
                 continue
 
@@ -342,55 +345,61 @@ def insert_jobs(
                     f"Reason: {title_classification.reason}"
                 )
 
-            connection.execute(
-                """
-                INSERT INTO raw_jobs (
-                    record_key,
-                    job_fingerprint,
-                    source,
-                    source_job_id,
-                    title,
-                    company_name,
-                    location,
-                    salary_text,
-                    description,
-                    posted_age_text,
-                    apply_url,
-                    email_message_id,
-                    email_subject,
-                    email_date,
-                    source_folder,
-                    normalized_title,
-                    title_classification,
-                    title_match_score,
-                    title_filter_reason,
-                    title_matched_pattern
+            observe(observer, "attempted", record_key)
+            try:
+                connection.execute(
+                    """
+                    INSERT INTO raw_jobs (
+                        record_key,
+                        job_fingerprint,
+                        source,
+                        source_job_id,
+                        title,
+                        company_name,
+                        location,
+                        salary_text,
+                        description,
+                        posted_age_text,
+                        apply_url,
+                        email_message_id,
+                        email_subject,
+                        email_date,
+                        source_folder,
+                        normalized_title,
+                        title_classification,
+                        title_match_score,
+                        title_filter_reason,
+                        title_matched_pattern
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        record_key,
+                        job_fingerprint,
+                        job.get("source"),
+                        job.get("source_job_id"),
+                        job.get("title"),
+                        job.get("company_name"),
+                        job.get("location"),
+                        job.get("salary_text"),
+                        job.get("description"),
+                        job.get("posted_age_text"),
+                        job.get("apply_url"),
+                        email_message_id,
+                        email_metadata.get("subject"),
+                        email_metadata.get("date"),
+                        email_metadata.get("folder"),
+                        title_classification.normalized_title,
+                        title_classification.category,
+                        title_classification.score,
+                        title_classification.reason,
+                        title_classification.matched_pattern,
+                    ],
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    record_key,
-                    job_fingerprint,
-                    job.get("source"),
-                    job.get("source_job_id"),
-                    job.get("title"),
-                    job.get("company_name"),
-                    job.get("location"),
-                    job.get("salary_text"),
-                    job.get("description"),
-                    job.get("posted_age_text"),
-                    job.get("apply_url"),
-                    email_message_id,
-                    email_metadata.get("subject"),
-                    email_metadata.get("date"),
-                    email_metadata.get("folder"),
-                    title_classification.normalized_title,
-                    title_classification.category,
-                    title_classification.score,
-                    title_classification.reason,
-                    title_classification.matched_pattern,
-                ],
-            )
+            except Exception:
+                observe(observer, "write_failed", record_key)
+                raise
+            observe(observer, "committed", record_key)
 
             inserted += 1
 
