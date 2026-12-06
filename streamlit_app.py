@@ -8,6 +8,7 @@ and AI scoring live in src/ so they can be tested without Streamlit.
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import contextmanager
 from datetime import date, timedelta
 from html import escape
 
@@ -23,7 +24,8 @@ from src.repositories.recommendation_repository import (
 )
 from src.resume.extractor import ResumeExtractionError, create_resume_hash
 from src.scoring_run_repository import load_latest_completed_ingestion_run, load_latest_scoring_run
-from src.ui.date_filters import apply_latest_ingestion_end_date, pacific_date, pacific_today
+from src.ui.date_filters import (apply_latest_ingestion_end_date, pacific_date, pacific_today,
+    TITLE_FIT_LABELS, matches_title_categories)
 from src.ui.daily_workflow_service import (
     DailyWorkflowError,
     all_unscored_choice_label,
@@ -226,12 +228,6 @@ APPLICATION_STATUS_LABELS = {
     "removed": "Removed",
 }
 
-TITLE_FIT_LABELS = {
-    "STRONG_MATCH": "Strong",
-    "POSSIBLE_MATCH": "Possible",
-    "FILTERED_OUT": "Filtered out",
-}
-
 DESCRIPTION_STATE_LABELS = {
     "FULL_JD": "Full JD",
     "PARTIAL_JD": "Partial JD",
@@ -268,22 +264,9 @@ def format_seen_date(value: object) -> str | None:
     return value_text.split()[0]
 
 
-def default_date_range(
-    job_dates: list[date],
-    days: int = 7,
-) -> tuple[date, date]:
-    """Default to the complete inventory; only explicit user filters restrict age."""
-    if not job_dates:
-        today = pacific_today()
-        return today, today
-
-    min_job_date = min(job_dates)
-    max_job_date = max(job_dates)
-
-    return (
-        min_job_date,
-        max_job_date,
-    )
+def default_date_range(job_dates: list[date], days: int = 7) -> tuple[date, date]:
+    from src.ui.date_filters import default_date_range as inventory_range
+    return inventory_range(job_dates, days)
 
 
 def get_city(location: str | None) -> str:
@@ -795,6 +778,39 @@ run_daily_clicked = st.sidebar.button(
     type="primary",
     disabled=not screening_config_valid,
 )
+from src.workflow_observability import Workflow, bind, stage
+workflow_kind = next((kind for clicked, kind in (
+    (run_daily_clicked, "daily"), (run_ingestion_clicked, "ingestion"),
+    (enrich_descriptions_clicked, "enrichment"), (score_backlog_clicked, "scoring")
+) if clicked), None)
+observed_workflow = Workflow(workflow_kind, recent_hidden_recovery) if workflow_kind else None
+def show_workflow_recording(evaluation=None):
+    if observed_workflow is None:
+        return
+    status = observed_workflow.finish(resume=st.session_state.get("resume_hash"), ui=True, evaluation=evaluation)
+    if observed_workflow.health in {"degraded", "unavailable"}:
+        st.warning(status)
+    else:
+        st.caption(status)
+
+
+@contextmanager
+def preserve_workflow_on_error(stage_name=None, *, handled=()):
+    try:
+        yield
+    except handled:
+        raise
+    except BaseException as error:
+        if observed_workflow is not None:
+            outcome = "failed" if isinstance(error, Exception) else "interrupted"
+            observed_workflow.outcome = outcome
+            if stage_name:
+                observed_workflow.event("stage_finished", stage=stage_name, outcome=outcome, metrics={})
+            observed_workflow.projection = {"status": "unavailable", "reason": "ui_workflow_incomplete"}
+            show_workflow_recording()
+        raise
+
+
 show_saved_jobs_clicked = st.sidebar.button(
     "Show saved jobs",
 )
@@ -815,135 +831,136 @@ actionability_requested = False
 check_current_postings_clicked = st.sidebar.button("Check current postings")
 
 from src.ui.candidate_identity import candidates as registered_candidates, cache_token as candidate_cache_token
-candidate_choices = registered_candidates()
-if len(candidate_choices) == 1:
-    st.session_state['candidate_id'] = candidate_choices[0][0]
-    if not st.session_state.get('resume_hash'):
-        st.session_state['resume_hash'] = candidate_choices[0][3]
-elif candidate_choices:
-    chosen_candidate = st.sidebar.selectbox('Candidate', candidate_choices,
-        format_func=lambda row: f"{row[1]} {row[2]} ({row[0][:8]})")
-    if st.session_state.get('candidate_id') != chosen_candidate[0]:
-        invalidate_data(st.session_state, 'candidate changed')
-        st.session_state['candidate_id'] = chosen_candidate[0]
-        st.session_state['resume_hash'] = chosen_candidate[3]
-else:
-    with st.sidebar.form('register_candidate'):
-        st.caption('Register your identity once. Updated resumes stay linked to this candidate.')
-        candidate_first = st.text_input('First name')
-        candidate_last = st.text_input('Last name')
-        candidate_linkedin = st.text_input('LinkedIn profile URL (optional)')
-        confirm_identity = st.checkbox('I confirm this candidate identity')
-        register_clicked = st.form_submit_button('Register candidate')
-    if register_clicked and confirm_identity:
-        from src.ui.candidate_identity import register
-        try:
-            st.session_state['candidate_id'] = register(candidate_first, candidate_last, candidate_linkedin)
-            st.rerun()
-        except ValueError as exc:
-            st.error(str(exc))
+with preserve_workflow_on_error("resume_preparation"):
+    candidate_choices = registered_candidates()
+    if len(candidate_choices) == 1:
+        st.session_state['candidate_id'] = candidate_choices[0][0]
+        if not st.session_state.get('resume_hash'):
+            st.session_state['resume_hash'] = candidate_choices[0][3]
+    elif candidate_choices:
+        chosen_candidate = st.sidebar.selectbox('Candidate', candidate_choices,
+            format_func=lambda row: f"{row[1]} {row[2]} ({row[0][:8]})")
+        if st.session_state.get('candidate_id') != chosen_candidate[0]:
+            invalidate_data(st.session_state, 'candidate changed')
+            st.session_state['candidate_id'] = chosen_candidate[0]
+            st.session_state['resume_hash'] = chosen_candidate[3]
+    else:
+        with st.sidebar.form('register_candidate'):
+            st.caption('Register your identity once. Updated resumes stay linked to this candidate.')
+            candidate_first = st.text_input('First name')
+            candidate_last = st.text_input('Last name')
+            candidate_linkedin = st.text_input('LinkedIn profile URL (optional)')
+            confirm_identity = st.checkbox('I confirm this candidate identity')
+            register_clicked = st.form_submit_button('Register candidate')
+        if register_clicked and confirm_identity:
+            from src.ui.candidate_identity import register
+            try:
+                st.session_state['candidate_id'] = register(candidate_first, candidate_last, candidate_linkedin)
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
 
-uploaded_file = st.file_uploader(
-    "Upload a resume",
-    type=["pdf", "docx"],
-    accept_multiple_files=False,
-    disabled=not bool(st.session_state.get("candidate_id")),
-)
-
-resume_preparation_succeeded = True
-score_uploaded_clicked = False
-
-if uploaded_file:
-    score_uploaded_clicked = st.button(
-        "Score jobs",
-        type="primary",
-        disabled=not screening_config_valid,
+    uploaded_file = st.file_uploader(
+        "Upload a resume",
+        type=["pdf", "docx"],
+        accept_multiple_files=False,
+        disabled=not bool(st.session_state.get("candidate_id")),
     )
 
-    uploaded_resume_hash = create_resume_hash(
-        uploaded_file.getvalue()
-    )
+    resume_preparation_succeeded = True
+    score_uploaded_clicked = False
 
-    if not score_uploaded_clicked:
-        try:
-            if (
-                st.session_state.get("prepared_resume_hash")
-                != uploaded_resume_hash
-            ):
-                with st.status(
-                    "Preparing resume...",
-                    expanded=False,
-                ) as status:
-                    prepared_resume = prepare_resume_upload(
-                        uploaded_file, candidate_id=st.session_state.get("candidate_id")
-                    )
-                    status.update(
-                        label="Resume ready for scoring",
-                        state="complete",
-                    )
+    if uploaded_file:
+        score_uploaded_clicked = st.button(
+            "Score jobs",
+            type="primary",
+            disabled=not screening_config_valid,
+        )
 
+        uploaded_resume_hash = create_resume_hash(
+            uploaded_file.getvalue()
+        )
+
+        if not score_uploaded_clicked:
+            try:
                 if (
+                    st.session_state.get("prepared_resume_hash")
+                    != uploaded_resume_hash
+                ):
+                    with st.status(
+                        "Preparing resume...",
+                        expanded=False,
+                    ) as status:
+                        prepared_resume = prepare_resume_upload(
+                            uploaded_file, candidate_id=st.session_state.get("candidate_id")
+                        )
+                        status.update(
+                            label="Resume ready for scoring",
+                            state="complete",
+                        )
+
+                    if (
+                        st.session_state.get("resume_hash")
+                        != prepared_resume.resume.resume_hash
+                    ):
+                        invalidate_data(
+                            st.session_state,
+                            "uploaded resume changed",
+                        )
+
+                    st.session_state["resume_hash"] = (
+                        prepared_resume.resume.resume_hash
+                    )
+                    st.session_state["prepared_resume_hash"] = (
+                        prepared_resume.resume.resume_hash
+                    )
+
+                    render_scoring_backlog_status(
+                        placeholder=backlog_status_placeholder,
+                        resume_hash=st.session_state.get("resume_hash"),
+                        minimum_rule_score=int(daily_minimum_rule_score),
+                    )
+
+                elif (
                     st.session_state.get("resume_hash")
-                    != prepared_resume.resume.resume_hash
+                    != uploaded_resume_hash
                 ):
                     invalidate_data(
                         st.session_state,
-                        "uploaded resume changed",
+                        "uploaded resume reactivated",
+                    )
+                    st.session_state["resume_hash"] = (
+                        uploaded_resume_hash
+                    )
+                    render_scoring_backlog_status(
+                        placeholder=backlog_status_placeholder,
+                        resume_hash=st.session_state.get("resume_hash"),
+                        minimum_rule_score=int(daily_minimum_rule_score),
                     )
 
-                st.session_state["resume_hash"] = (
-                    prepared_resume.resume.resume_hash
-                )
-                st.session_state["prepared_resume_hash"] = (
-                    prepared_resume.resume.resume_hash
+                st.caption(
+                    "Uploaded resume is active for backlog scoring."
                 )
 
-                render_scoring_backlog_status(
-                    placeholder=backlog_status_placeholder,
-                    resume_hash=st.session_state.get("resume_hash"),
-                    minimum_rule_score=int(daily_minimum_rule_score),
+            except ResumeExtractionError:
+                resume_preparation_succeeded = False
+                st.error(
+                    "The resume could not be read. "
+                    "Please upload a readable PDF or DOCX."
                 )
 
-            elif (
-                st.session_state.get("resume_hash")
-                != uploaded_resume_hash
-            ):
-                invalidate_data(
-                    st.session_state,
-                    "uploaded resume reactivated",
-                )
-                st.session_state["resume_hash"] = (
-                    uploaded_resume_hash
-                )
-                render_scoring_backlog_status(
-                    placeholder=backlog_status_placeholder,
-                    resume_hash=st.session_state.get("resume_hash"),
-                    minimum_rule_score=int(daily_minimum_rule_score),
+            except JobRecommendationServiceError:
+                resume_preparation_succeeded = False
+                st.error(
+                    "The resume could not be prepared for scoring. "
+                    "Please try again later."
                 )
 
-            st.caption(
-                "Uploaded resume is active for backlog scoring."
-            )
-
-        except ResumeExtractionError:
-            resume_preparation_succeeded = False
-            st.error(
-                "The resume could not be read. "
-                "Please upload a readable PDF or DOCX."
-            )
-
-        except JobRecommendationServiceError:
-            resume_preparation_succeeded = False
-            st.error(
-                "The resume could not be prepared for scoring. "
-                "Please try again later."
-            )
-
-        except Exception:
-            resume_preparation_succeeded = False
-            st.error(
-                "Something went wrong while preparing the resume."
-            )
+            except Exception:
+                resume_preparation_succeeded = False
+                st.error(
+                    "Something went wrong while preparing the resume."
+                )
 
 if uploaded_file and score_uploaded_clicked:
     try:
@@ -1011,7 +1028,8 @@ if run_ingestion_clicked or run_daily_clicked:
     ingestion_succeeded = False
 
     try:
-        with st.status("Reading email folders...", expanded=True) as status:
+        with preserve_workflow_on_error(handled=(DailyWorkflowError,)), bind(observed_workflow), \
+                st.status("Reading email folders...", expanded=True) as status:
             ingestion_result = run_email_ingestion()
             if ingestion_result.inserted_jobs:
                 invalidate_data(st.session_state, "ingestion changed jobs")
@@ -1035,6 +1053,8 @@ if run_ingestion_clicked or run_daily_clicked:
             )
 
     except DailyWorkflowError:
+        if observed_workflow is not None:
+            observed_workflow.outcome = "failed"
         invalidate_data(st.session_state, "pipeline workflow error; possible partial writes")
         st.error("Email ingestion could not be completed. Please try again later.")
 
@@ -1042,7 +1062,8 @@ if enrich_descriptions_clicked or (run_daily_clicked and ingestion_succeeded):
     enrichment_succeeded = False
 
     try:
-        with st.status("Visiting job pages...", expanded=True) as status:
+        with preserve_workflow_on_error(handled=(DailyWorkflowError,)), bind(observed_workflow), \
+                st.status("Visiting job pages...", expanded=True) as status:
             enrichment_result = run_description_enrichment(
                 limit=int(enrichment_limit),
                 minimum_words=80,
@@ -1109,6 +1130,8 @@ if enrich_descriptions_clicked or (run_daily_clicked and ingestion_succeeded):
             )
 
     except DailyWorkflowError:
+        if observed_workflow is not None:
+            observed_workflow.outcome = "failed"
         invalidate_data(st.session_state, "pipeline workflow error; possible partial writes")
         st.error("Job descriptions could not be enriched. Please try again later.")
 
@@ -1121,7 +1144,8 @@ if resume_preparation_succeeded and (
     )
 ):
     try:
-        with st.status("Scoring unscored jobs...", expanded=True) as status:
+        with preserve_workflow_on_error(handled=(DailyWorkflowError,)), bind(observed_workflow), \
+                st.status("Scoring unscored jobs...", expanded=True) as status:
             backlog_result = run_unscored_job_backlog(
                 resume_hash=st.session_state.get("resume_hash"),
                 limit=daily_score_limit,
@@ -1177,12 +1201,13 @@ if resume_preparation_succeeded and (
             )
 
     except DailyWorkflowError:
+        if observed_workflow is not None:
+            observed_workflow.outcome = "failed"
         invalidate_data(st.session_state, "pipeline workflow error; possible partial writes")
         st.error("Unscored jobs could not be scored. Please try again later.")
 
-render_persisted_scoring_log(
-    st.session_state.get("resume_hash")
-)
+with preserve_workflow_on_error():
+    render_persisted_scoring_log(st.session_state.get("resume_hash"))
 
 # A manual posting check first resolves missing trusted identities using the
 # SAME bounded queue, then reloads saved metadata before checking activity.
@@ -1215,36 +1240,53 @@ jobs_tab, pending_verification_tab, operations_tab = st.tabs(
 with jobs_tab:
     st.subheader("Jobs")
 
-    if check_current_postings_clicked:
-        st.session_state["show_saved_jobs"] = True
-    if not st.session_state["show_saved_jobs"]:
-        st.info(
-            "Start with the sidebar daily run controls, upload a resume, "
-            "or choose Show saved jobs."
-        )
-        all_jobs = []
-    else:
-        jobs_snapshot(st.session_state, st.session_state.get("resume_hash"),
-            lambda **kwargs: load_all_jobs(**kwargs, for_session_snapshot=True),
-            dataset_token=candidate_cache_token(st.session_state.get("resume_hash")))
-        all_jobs = display_snapshot(st.session_state)
-        # Network checks require a completed scoring workflow or explicit refresh.
-        from src.actionability import refresh_daily
-        if actionability_requested or check_current_postings_clicked:
-            try:
-                with st.spinner("Checking current posting actionability…"):
-                    activity_jobs = (all_jobs if recovery_activity_keys is None else
-                        [job for job in all_jobs if job["record_key"] in recovery_activity_keys])
-                    actionability_metrics = refresh_daily(activity_jobs)
-                if actionability_metrics["checks"]:
-                    actionability_saved(st.session_state)
-                    all_jobs = display_snapshot(st.session_state)
-                st.caption("Current posting checks: " + "; ".join(
-                    f"{key}: {value}" for key, value in actionability_metrics.items()))
-            except Exception:
-                invalidate_data(st.session_state, "actionability error; possible partial writes")
-                st.warning("Current posting checks could not complete. Unchecked jobs remain in Needs review.")
+    with preserve_workflow_on_error("jobs_display"):
+        if check_current_postings_clicked:
+            st.session_state["show_saved_jobs"] = True
+        if not st.session_state["show_saved_jobs"]:
+            st.info(
+                "Start with the sidebar daily run controls, upload a resume, "
+                "or choose Show saved jobs."
+            )
+            all_jobs = []
+        else:
+            if observed_workflow:
+                observed_workflow.event("stage_started", stage="jobs_display")
+            jobs_snapshot(st.session_state, st.session_state.get("resume_hash"),
+                lambda **kwargs: load_all_jobs(**kwargs, for_session_snapshot=True),
+                dataset_token=candidate_cache_token(st.session_state.get("resume_hash")))
+            all_jobs = display_snapshot(st.session_state)
+            if observed_workflow:
+                observed_workflow.event("stage_finished", stage="jobs_display", outcome="completed", metrics={})
+            # Network checks require a completed scoring workflow or explicit refresh.
+            from src.actionability import refresh_daily
+            if actionability_requested or check_current_postings_clicked:
+                try:
+                    with st.spinner("Checking current posting actionability…"):
+                        activity_jobs = (all_jobs if recovery_activity_keys is None else
+                            [job for job in all_jobs if job["record_key"] in recovery_activity_keys])
+                        with bind(observed_workflow):
+                            actionability_metrics = stage("actionability")(refresh_daily)(activity_jobs)
+                    if actionability_metrics["checks"]:
+                        actionability_saved(st.session_state)
+                        all_jobs = display_snapshot(st.session_state)
+                    st.caption("Current posting checks: " + "; ".join(
+                        f"{key}: {value}" for key, value in actionability_metrics.items()))
+                except Exception:
+                    invalidate_data(st.session_state, "actionability error; possible partial writes")
+                    st.warning("Current posting checks could not complete. Unchecked jobs remain in Needs review.")
 
+    with preserve_workflow_on_error("jobs_display"):
+        from src.actionability import now_utc, settings
+        review_evaluation = (settings(), now_utc())
+
+    if observed_workflow:
+        if not resume_preparation_succeeded and workflow_kind in {"daily", "scoring"}:
+            failed = observed_workflow.outcome == "failed"
+            observed_workflow.event("stage_finished", stage="resume_preparation", outcome="failed", metrics={})
+            if not failed:
+                observed_workflow.outcome = "partial" if workflow_kind == "daily" else "failed"
+        show_workflow_recording(review_evaluation)
 
     job_dates = [
         job_date
@@ -1448,14 +1490,12 @@ with jobs_tab:
         ]
 
     if start_date and end_date:
+        from src.ui.date_filters import matches_date_range
         filtered_jobs = [
             job
             for job in filtered_jobs
             if (
-                pacific_date(job.get("sent_at")) is not None
-                and start_date
-                <= pacific_date(job.get("sent_at"))
-                <= end_date
+                matches_date_range(job, start_date, end_date)
             )
         ]
 
@@ -1511,17 +1551,16 @@ with jobs_tab:
     filtered_jobs = [
         job
         for job in filtered_jobs
-        if job.get("title_classification", "POSSIBLE_MATCH")
-        in selected_title_categories
+        if matches_title_categories(job, selected_title_categories)
     ]
 
     pre_review_visibility_jobs = filtered_jobs
     review_bucket_counts = count_job_review_buckets(
-        pre_review_visibility_jobs
+        pre_review_visibility_jobs, evaluation=review_evaluation
     )
     filtered_jobs = filter_jobs_by_review_filter(
         pre_review_visibility_jobs,
-        review_visibility_filter,
+        review_visibility_filter, evaluation=review_evaluation,
     )
 
     visible_applied_count = sum(
@@ -1680,11 +1719,10 @@ with pending_verification_tab:
     if not st.session_state["show_saved_jobs"]:
         st.info("Choose Show saved jobs to load pending discovery listings.")
     else:
-        from datetime import datetime, timezone
         from src.ui.pending_verification import pending_verification_rows, render_pending_verification
         pending_days = st.number_input("Discovery window (days)", min_value=1, max_value=30, value=5,
                                       help="Uses first discovery across proven posting aliases, not the last enrichment attempt.")
-        pending_now = datetime.now(timezone.utc)
+        pending_now = review_evaluation[1]
         pending_key = (st.session_state.get("jobs_snapshot_version", 0), int(pending_days),
                        pending_now.replace(minute=0, second=0, microsecond=0))
         pending_cached = st.session_state.get("pending_verification_snapshot")

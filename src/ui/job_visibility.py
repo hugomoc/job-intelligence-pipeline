@@ -208,10 +208,10 @@ def classify_job_review_bucket(job, actionability_config=None, now=None):
 
 
 def count_job_review_buckets(
-    jobs: list[dict[str, Any]],
+    jobs: list[dict[str, Any]], *, evaluation=None,
 ) -> dict[str, int]:
     from src.actionability import settings, now_utc
-    config, now = settings(), now_utc()
+    config, now = evaluation or (settings(), now_utc())
     counts = {
         REVIEW_BUCKET_RECOMMENDED: 0,
         REVIEW_BUCKET_NEEDS_REVIEW: 0,
@@ -248,10 +248,10 @@ def is_visible_for_review_filter(
 
 def filter_jobs_by_review_filter(
     jobs: list[dict[str, Any]],
-    review_filter: str,
+    review_filter: str, *, evaluation=None,
 ) -> list[dict[str, Any]]:
     from src.actionability import settings, now_utc
-    config, now = settings(), now_utc()
+    config, now = evaluation or (settings(), now_utc())
     return [
         job
         for job in jobs
