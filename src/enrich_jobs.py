@@ -2340,6 +2340,10 @@ def log_identity_diagnostics(log, job: dict, url: Any, source: Any, reason: Any)
         log("  " + name + "=" + safe_enrichment_log_message(value or "<none>"))
 
 
+from src.workflow_observability import CURRENT, cli, stage, stage_counts
+
+
+@stage("enrichment_batch")
 def process_enrichment_batch(
     jobs: list[dict[str, Any]],
     client,
@@ -2382,6 +2386,7 @@ def process_enrichment_batch(
             break
 
         if not force and skip_automatic_enrichment_dispatch(job, handled_skips):
+            stage_counts("enrichment_batch",handled_skips=1)
             continue
         log(
             "Enriching "
@@ -2392,6 +2397,7 @@ def process_enrichment_batch(
 
         try:
             options = {"search_circuit": search_circuit} if search_circuit is not None else {}
+            stage_counts("enrichment_batch",attempts=1)
             processed = process_enrichment_job(
                 job=job,
                 client=client,
@@ -2438,6 +2444,8 @@ def process_enrichment_batch(
 
         if processed.official_resolution:
             official = processed.official_resolution
+            if official.status in OFFICIAL_RETRY_STATUSES and official.status != OFFICIAL_MATCHED_UNVERIFIED:
+                stage_counts("enrichment_batch", unresolved_retrieval=1)
             log(
                 "Official resolution: "
                 f"{official.status}; "
@@ -2491,6 +2499,9 @@ def process_enrichment_batch(
         else:
             updated = bool(saved and saved.description_updated)
             if saved:
+                stage_counts("enrichment_batch", committed_enrichment=1)
+                if job.get("reused_description") and updated:
+                    stage_counts("enrichment_batch",reused_description=1)
                 stored_status = saved.status
                 outcomes["descriptions_updated"] += updated
                 outcomes["newly_recovered_complete"] += saved.newly_recovered_complete
@@ -3795,6 +3806,8 @@ def print_result(
         )
 
 
+@cli("enrichment")
+@stage("enrichment")
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
@@ -3908,9 +3921,11 @@ def main() -> None:
         handled_skips=handled_skips,
     )
     if handled_skips:
+        stage_counts("enrichment_batch", handled_selection_skips=len(handled_skips))
         print("Automatic handled-posting skips at selection: "
               + str(handled_skip_diagnostics(handled_skips, route)))
     jobs = queue_jobs[:arguments.limit]
+    stage_counts("enrichment", jobs_selected=len(jobs))
 
     if not jobs:
         print(

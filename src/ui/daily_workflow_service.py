@@ -174,6 +174,10 @@ def capture_stdout_lines(function, *args, **kwargs):
     return result, log_lines
 
 
+from src.workflow_observability import CURRENT, stage, stage_counts
+
+
+@stage("ingestion")
 def run_email_ingestion() -> IngestionSummary:
     """Read configured folders, parse emails, store jobs, and refresh rules."""
     try:
@@ -294,6 +298,7 @@ def load_daily_enrichment_plan(*, limit, minimum_words=80, source=None,
     return selected, stats
 
 
+@stage("enrichment")
 def run_description_enrichment(
     limit: int,
     minimum_words: int = 80,
@@ -348,6 +353,7 @@ def run_description_enrichment(
         counts = provider_metrics(client)
         tavily_calls = int(counts.get("tavily", {}).get("search_requests", 0))
         serper_calls = int(counts.get("serper", {}).get("search_requests", 0))
+        stage_counts("enrichment", search_tavily=tavily_calls, search_serper=serper_calls)
         circuit_statistics = circuit.summary()
         # Historical circuit.calls counts logical invocations (including cache
         # hits), while the dispatch budget counts actual provider requests.
@@ -426,6 +432,7 @@ def _scoring_limit_lines(mode, requested, effective, eligible, cap):
     return (f"Scoring limit: {requested} (explicit selection); effective limit: {effective}",)
 
 
+@stage("backlog")
 def run_unscored_job_backlog(
     resume_hash: str | None,
     limit: int | None,
@@ -466,6 +473,9 @@ def run_unscored_job_backlog(
         else None
     )
 
+    observer = CURRENT.get()
+    if observer is not None and run_id:
+        observer.event("stage_id", stage="scoring", ledger_id=run_id)
     try:
         if enrichment_summary is None:
             enrichment_summary = run_description_enrichment(

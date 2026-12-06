@@ -101,6 +101,7 @@ CI_TESTS = [
     "src/test_jobright_parser.py",
     "src/test_jobright_card_binding.py",
     "src/test_jobright_card_binding_safety.py",
+    "src/test_workflow_observability.py",
     "src/test_ladders_parser.py",
     "src/test_lensa_identity_validation.py",
     "src/test_lensa_matching.py",
@@ -126,6 +127,7 @@ CI_TESTS = [
 # pytest run executes them in full.
 PYTEST_ONLY = {
     "src/test_p2_p3a_dispatch_membership.py",
+    "src/test_ingestion_persistence_boundaries.py",
     "src/test_p2_p3a_enrichment_queue.py",
     "src/test_p5b_duplicate_identity.py",
     "src/test_p5c1_independent_review.py",
@@ -201,6 +203,7 @@ PYTEST_IN_LEGACY = {
     "src/test_p1c1_pr94_interactions.py",
     "src/test_jobright_card_binding.py",
     "src/test_jobright_card_binding_safety.py",
+    "src/test_workflow_observability.py",
 }
 
 

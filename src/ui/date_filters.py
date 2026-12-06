@@ -91,3 +91,37 @@ def apply_latest_ingestion_end_date(state, *, key: str, available_dates: list[da
     state[key] = target
     state[END_DATE_RUN_MARKER_KEY] = {"run_id": run_id, "applied": target}
     return True
+
+
+def default_date_range(
+    job_dates: list[date],
+    days: int = 7,
+) -> tuple[date, date]:
+    """Default to the complete inventory; only explicit user filters restrict age."""
+    if not job_dates:
+        today = pacific_today()
+        return today, today
+
+    min_job_date = min(job_dates)
+    max_job_date = max(job_dates)
+
+    return (
+        min_job_date,
+        max_job_date,
+    )
+
+
+TITLE_FIT_LABELS = {
+    "STRONG_MATCH": "Strong",
+    "POSSIBLE_MATCH": "Possible",
+    "FILTERED_OUT": "Filtered out",
+}
+
+
+def matches_date_range(job, start, end):
+    day = pacific_date(job.get("sent_at"))
+    return day is not None and start <= day <= end
+
+
+def matches_title_categories(job, categories):
+    return job.get("title_classification", "POSSIBLE_MATCH") in categories

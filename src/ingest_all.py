@@ -11,6 +11,8 @@ from typing import Any
 
 from dotenv import load_dotenv
 
+from src.ingestion_observer import notify, route_for
+from src.workflow_observability import cli, stage
 from src.config_loader import load_sources
 from src.connectors.yahoo_imap import ENV_PATH, read_messages
 from src.database import (
@@ -238,6 +240,17 @@ def ingest_source(
     source: dict[str, Any],
 ) -> tuple[int, int, int]:
     """Ingest one configured mailbox folder without deleting source emails."""
+    route = route_for(source, source["source_id"] in PARSERS)
+    try:
+        result = _ingest_source(source, route)
+    except BaseException:
+        notify(route, "finish", "failed")
+        raise
+    notify(route, "finish")
+    return result
+
+
+def _ingest_source(source, route):
     source_id = source["source_id"]
     source_name = source["source_name"]
     folder_name = source["mailbox_folder"]
@@ -245,6 +258,7 @@ def ingest_source(
     parser = PARSERS.get(source_id)
 
     if parser is None:
+        notify(route, "progress", "parser_unavailable")
         print(
             f"\nSkipping {source_name}: "
             "parser not implemented."
@@ -264,8 +278,10 @@ def ingest_source(
         )
     )
 
+    notify(route, "metric", limit=email_limit)
     try:
         messages = read_messages(
+            **({"observer": route} if route else {}),
             folder_name=folder_name,
             limit=email_limit,
             unread_only=False,
@@ -285,6 +301,8 @@ def ingest_source(
         print(f"Skipping {source_name}: {error}")
         return 0, 0, 0
 
+    notify(route, "progress", "completed")
+    notify(route, "prepare", messages)
     if not messages:
         print("No emails found.")
         return 0, 0, 0
@@ -294,16 +312,20 @@ def ingest_source(
     source_emails_skipped = 0
 
     for message in messages:
+        notify(route, "begin", message)
         if is_email_processed(
             source=source_id,
             email_metadata=message,
         ):
+            notify(route, "message", "marker_hit", marker_hits=1)
             source_emails_skipped += 1
             continue
 
+        notify(route, "message", "started", dispatched=1)
         try:
             jobs = parser(message)
         except Exception as error:
+            notify(route, "message", "parser_exception", parser_exceptions=1)
             print(
                 "\nUnable to parse email: "
                 f"{message['subject']}"
@@ -314,7 +336,9 @@ def ingest_source(
             # They can be retried after fixing the parser.
             continue
 
+        notify(route, "diagnose", parser, message, jobs)
         if not jobs:
+            notify(route, "message", "zero_output", zero_output=1)
             print(
                 "\nNo jobs extracted from email: "
                 f"{message['subject']}"
@@ -324,15 +348,20 @@ def ingest_source(
             # could indicate a parser problem.
             continue
 
+        notify(route, "parsed", jobs)
         inserted, duplicates = insert_jobs(
+            **({"observer": route.row} if route else {}),
             jobs=jobs,
             email_metadata=message,
         )
 
-        mark_email_processed(
-            source=source_id,
-            email_metadata=message,
-        )
+        notify(route, "message", "positive", marker_attempts=1)
+        try:
+            mark_email_processed(source=source_id, email_metadata=message)
+        except Exception:
+            notify(route, "message", "failed", marker_failures=1)
+            raise
+        notify(route, "message", "completed", marker_completed=1)
 
         source_inserted += inserted
         source_duplicates += duplicates
@@ -354,6 +383,8 @@ def ingest_source(
     )
 
 
+@cli("ingestion")
+@stage("ingestion")
 def main() -> None:
     sources = load_sources()
 
