@@ -22,6 +22,7 @@ from src.database import (
 )
 from src.parsers.builtin import parse_builtin_email
 from src.parsers.bebee import parse_bebee_email
+from src.parsers.dice import parse_dice_email
 from src.parsers.glassdoor import parse_glassdoor_email
 from src.parsers.indeed import parse_indeed_email
 from src.parsers.jobleads import parse_jobleads_email
@@ -97,6 +98,16 @@ def parse_bebee_message(
     message: dict[str, Any],
 ) -> list[dict[str, Any]]:
     return parse_bebee_email(
+        text=message.get("text", ""),
+        html=message.get("html"),
+        links=message.get("links", []),
+    )
+
+
+def parse_dice_message(
+    message: dict[str, Any],
+) -> list[dict[str, Any]]:
+    return parse_dice_email(
         text=message.get("text", ""),
         html=message.get("html"),
         links=message.get("links", []),
@@ -207,6 +218,7 @@ PARSERS: dict[str, ParserFunction] = {
     "indeed": parse_indeed_message,
     "glassdoor": parse_glassdoor_message,
     "bebee": parse_bebee_message,
+    "dice": parse_dice_message,
     "jobleads": parse_jobleads_message,
     "joblookup": parse_joblookup_message,
     "jobright": parse_jobright_message,

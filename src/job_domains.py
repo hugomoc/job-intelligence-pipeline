@@ -8,12 +8,12 @@ from urllib.parse import urlsplit
 
 BUILT_IN_DOMAINS = frozenset({"builtin.com", "builtinsf.com"})
 THIRD_PARTY_DOMAINS = frozenset({
-    "bebee.com", "glassdoor.com", "jobleads.com", "joblookup.com",
+    "bebee.com", "dice.com", "glassdoor.com", "jobleads.com", "joblookup.com",
     "jobright.ai", "lensa.com",
 }) | BUILT_IN_DOMAINS
 
 def is_domain_in(url, domains):
-    try: host = (urlsplit(str(url or "")).hostname or "").casefold()
+    try: host = (urlsplit(str(url or "")).hostname or "").casefold().rstrip(".")
     except ValueError: return False
     return any(host == domain or host.endswith("." + domain) for domain in domains)
 

@@ -2,6 +2,7 @@ from src.parsers.builtin import parse_builtin_email
 from src.parsers.glassdoor import parse_glassdoor_email
 from src.parsers.indeed import parse_indeed_email
 from src.parsers.bebee import parse_bebee_email
+from src.parsers.dice import parse_dice_email
 from src.parsers.jobleads import parse_jobleads_email
 from src.parsers.joblookup import parse_joblookup_email
 from src.parsers.jobright import parse_jobright_email
@@ -19,6 +20,7 @@ from src.parsers.ziprecruiter import parse_ziprecruiter_email
 __all__ = [
     "parse_builtin_email",
     "parse_bebee_email",
+    "parse_dice_email",
     "parse_glassdoor_email",
     "parse_indeed_email",
     "parse_jobleads_email",
