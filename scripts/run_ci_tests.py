@@ -89,6 +89,7 @@ CI_TESTS = [
     "src/test_lensa_identity_validation.py",
     "src/test_lensa_matching.py",
     "src/test_lensa_parser.py",
+    "src/test_levels_parser.py",
     "src/test_linkedin_parser.py",
     "src/test_official_job_resolver.py",
     "src/test_pagination.py",
