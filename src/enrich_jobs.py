@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+
 from src.database import (
     get_connection,
     initialize_database,
@@ -56,6 +57,7 @@ from src.enrichment.official_job_resolver import (
     should_attempt_official_resolution,
 )
 from src.enrichment.retrieval_policy import POLICY_SKIPPED, redact_lensa_url, redact_lensa_urls_in_text
+from src.enrichment_dispatch_membership import ASSOCIATION_COLUMNS, PostingMembership
 from src.job_title_filter import EXCLUDED_TITLE_SQL_REGEX
 from src.repositories.recommendation_repository import (
     _register_effective_application_status,
@@ -1584,11 +1586,8 @@ _EXPLICIT_REQUISITION = re.compile(
 )
 
 
-def _register_enrichment_posting_status(connection):
-    _register_posting_associations(connection)
-    _register_effective_application_status(connection, include_posting_context=True)
-    connection.execute("""
-        CREATE OR REPLACE TEMP VIEW enrichment_posting_status AS
+_ENRICHMENT_POSTING_STATUS_SQL = """
+        CREATE OR REPLACE TEMP VIEW {view} AS
         SELECT a.record_key, a.local_key, a.application_status_group, a.application_status,
                a.application_status_conflict, a.application_status_record_key,
                a.conflicting_posting_identity, a.sharing_scope,
@@ -1597,11 +1596,82 @@ def _register_enrichment_posting_status(connection):
                action.description AS action_description,
                e.requested_url AS previous_requested_url, e.status AS previous_status,
                e.official_url_status
-        FROM effective_application_status a
-        JOIN raw_jobs r USING(record_key)
-        LEFT JOIN raw_jobs action ON action.record_key = a.application_status_record_key
+        FROM {effective} a
+        JOIN {raw_jobs} r USING(record_key)
+        LEFT JOIN {raw_jobs} action ON action.record_key = a.application_status_record_key
         LEFT JOIN job_enrichment_attempts e ON e.record_key = a.record_key
-    """)
+    """
+
+
+def _register_enrichment_posting_status(connection):
+    _register_posting_associations(connection)
+    _register_effective_application_status(connection, include_posting_context=True)
+    connection.execute(_ENRICHMENT_POSTING_STATUS_SQL.format(
+        view="enrichment_posting_status", effective="effective_application_status", raw_jobs="raw_jobs"))
+
+
+# P5 group membership for dispatch checks: revalidated against a fingerprint of the current
+# association inputs at every check and refreshed incrementally when the fingerprint changes.
+# Equal fingerprints can collide. Application status is always read fresh for the group's members.
+DISPATCH_MEMBERSHIP_COLUMNS = ASSOCIATION_COLUMNS
+_DISPATCH_MEMBERSHIP = PostingMembership()
+
+
+def dispatch_membership():
+    return _DISPATCH_MEMBERSHIP
+
+
+def dispatch_membership_stats():
+    return dict(_DISPATCH_MEMBERSHIP.stats)
+
+
+def reset_dispatch_membership_cache():
+    _DISPATCH_MEMBERSHIP.reset()
+
+
+def _current_dispatch_posting_status(record_key):
+    """Evaluate one posting's current P5 group in a fresh, guard-owned snapshot.
+
+    Every row the status SQL reads belongs to a group member: actions join members, the selected
+    action record is a member, and the result row is the target. So the members' current raw_jobs and
+    application_status rows (read in the same snapshot, never cached) give the full-table result.
+    """
+    with get_connection() as connection:
+        connection.execute("BEGIN TRANSACTION")
+        try:
+            members = _DISPATCH_MEMBERSHIP.members(connection, record_key)
+            if not members:
+                return None
+            keys = [row[0] for row in members]
+            placeholders = ", ".join(["?"] * len(keys))
+            for name, table in (("enrichment_guard_raw_jobs", "raw_jobs"),
+                                ("enrichment_guard_application_status", "application_status")):
+                connection.execute(f"CREATE OR REPLACE TEMP TABLE {name} AS "
+                                   f"SELECT * FROM {table} WHERE record_key IN ({placeholders})", keys)
+            connection.execute("""
+                CREATE OR REPLACE TEMP TABLE enrichment_guard_associations (
+                    record_key VARCHAR, canonical_key VARCHAR, source_key VARCHAR, local_key VARCHAR,
+                    sharing_scope VARCHAR, conflicting_posting_identity BOOLEAN, canonical_join_safe BOOLEAN)
+            """)
+            connection.execute(
+                "INSERT INTO enrichment_guard_associations VALUES "
+                + ", ".join(["(?, ?, ?, ?, ?, ?, ?)"] * len(members)),
+                [value for row in members for value in row],
+            )
+            _register_effective_application_status(
+                connection, include_posting_context=True, associations="enrichment_guard_associations",
+                view="enrichment_guard_effective_status", application_status="enrichment_guard_application_status",
+                raw_jobs="enrichment_guard_raw_jobs")
+            connection.execute(_ENRICHMENT_POSTING_STATUS_SQL.format(
+                view="enrichment_guard_posting_status", effective="enrichment_guard_effective_status",
+                raw_jobs="enrichment_guard_raw_jobs"))
+            cursor = connection.execute(
+                "SELECT * FROM enrichment_guard_posting_status WHERE record_key = ?", [record_key],
+            )
+            row = cursor.fetchone()
+            return None if row is None else dict(zip((column[0] for column in cursor.description), row))
+        finally:
+            connection.execute("ROLLBACK")  # Discard the guard's temporary relations.
 
 
 def _posting_locators(url):
@@ -1673,22 +1743,15 @@ def handled_skip_diagnostics(skips, route):
                 distinct_postings=len({group for _, _, group in skips.values()}), by_source=counts)
 
 
-def skip_automatic_enrichment_dispatch(job, skips, *, connection=None):
+def skip_automatic_enrichment_dispatch(job, skips):
+    """Check current status using a short-lived connection owned by the guard."""
     # Callers supplying a low-level job without an automatic plan retain their
     # existing behavior. A real plan always carries the P5 group.
     if "application_status_group" not in job:
         return False
-    if connection is None:
-        with get_connection() as connection:
-            return skip_automatic_enrichment_dispatch(job, skips, connection=connection)
-    _register_enrichment_posting_status(connection)
-    cursor = connection.execute(
-        "SELECT * FROM enrichment_posting_status WHERE record_key = ?", [job["record_key"]],
-    )
-    row = cursor.fetchone()
-    if row is None:
+    current = _current_dispatch_posting_status(job["record_key"])
+    if current is None:
         return False
-    current = dict(zip((column[0] for column in cursor.description), row))
     if current["apply_url"] != job["apply_url"]:
         # The selected posting URL is stale. A future plan must use the new URL.
         return True

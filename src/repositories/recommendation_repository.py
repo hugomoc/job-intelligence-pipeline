@@ -2406,25 +2406,34 @@ def _has_enrichment_attempts(connection):
     """).fetchone()[0])
 
 
-def _register_effective_application_status(connection, *, include_posting_context=False):
-    """Project recorded actions over the approved posting association graph."""
+def _register_effective_application_status(connection, *, include_posting_context=False,
+                                           associations="posting_associations",
+                                           view="effective_application_status",
+                                           application_status="application_status",
+                                           raw_jobs="raw_jobs"):
+    """Project recorded actions over the approved posting association graph.
+
+    The relation names let the enrichment dispatch guard evaluate these same rules over the
+    association, action and record rows of one P5 group's members (see
+    src/enrichment_dispatch_membership.py). The defaults read the full tables.
+    """
     # Enrichment needs these P5 fields with status from the same view read.
     posting_context = ", m.sharing_scope, m.conflicting_posting_identity" if include_posting_context else ""
     connection.execute("""
-        CREATE OR REPLACE TEMP VIEW effective_application_status AS
+        CREATE OR REPLACE TEMP VIEW {view} AS
         WITH links AS (
             SELECT record_key, local_key, sharing_scope, conflicting_posting_identity,
                    max(sharing_scope) OVER (PARTITION BY local_key) AS group_scope
-            FROM posting_associations
+            FROM {associations}
         ), members AS MATERIALIZED (
             SELECT *, CASE WHEN group_scope IS NULL THEN 'exact:' || local_key
                            ELSE 'scoped:' || group_scope END AS application_status_group
             FROM links
         ), actions AS MATERIALIZED (
             SELECT m.*, s.status, s.updated_at, r.source
-            FROM application_status s
+            FROM {application_status} s
             JOIN members m USING(record_key)
-            JOIN raw_jobs r USING(record_key)
+            JOIN {raw_jobs} r USING(record_key)
         ), group_actions AS (
             SELECT *, count(DISTINCT status) OVER (PARTITION BY application_status_group) > 1 AS conflict
             FROM actions
@@ -2454,7 +2463,8 @@ def _register_effective_application_status(connection, *, include_posting_contex
         LEFT JOIN group_actions v ON v.application_status_group = m.application_status_group AND NOT v.conflict
                                   AND v.status IN ('applied', 'removed')
                                   AND o.record_key IS NULL AND l.record_key IS NULL
-    """.format(posting_context=posting_context))
+    """.format(posting_context=posting_context, associations=associations, view=view,
+               application_status=application_status, raw_jobs=raw_jobs))
 
 
 def _effective_status_rows(connection, record_keys=None, *, changed_record_key=None):
