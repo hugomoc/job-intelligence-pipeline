@@ -64,6 +64,8 @@ CI_TESTS = [
     "src/test_pinpoint_rippling_ats.py",
     "src/test_locale_career_job_detail.py",
     "src/test_database_isolation.py",
+    "src/test_dice_parser.py",
+    "src/test_dice_ingestion.py",
     "src/test_drain_enrichment_backlog.py",
     "src/test_enrich_jobs_official_retry.py",
     "src/test_glassdoor_parser.py",

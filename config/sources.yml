@@ -80,6 +80,11 @@ sources:
     mailbox_folder: jobs/Bebee
     enabled: true
 
+  - source_id: dice
+    source_name: Dice
+    mailbox_folder: jobs/Dice
+    enabled: true
+
   - source_id: wellfound
     source_name: Wellfound
     mailbox_folder: jobs/Wellfound
