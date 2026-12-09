@@ -32,6 +32,8 @@ CI_TESTS = [
     "src/test_v9_frozen_inputs.py",
     "src/test_resolution_graph_equivalence.py",
     "src/test_status_performance.py",
+    "src/test_similar_role_history.py",
+    "src/test_p6c_independent_review.py",
     "src/test_actionability.py",
     "src/test_residency_eligibility.py",
     "src/test_suspicious_view_audit.py",
@@ -121,12 +123,14 @@ CI_TESTS = [
 ]
 
 # These modules use pytest fixtures and parametrization. The deterministic
-# pytest run executes them in full, including the tracked P5c-2 failures.
+# pytest run executes them in full.
 PYTEST_ONLY = {
     "src/test_p5b_duplicate_identity.py",
     "src/test_p5c1_independent_review.py",
     "src/test_p5c1_posting_association.py",
     "src/test_p5c2_status_conflicts.py",
+    "src/test_p6b_similar_role_history.py",
+    "src/test_p6c_history_integration.py",
 }
 
 
