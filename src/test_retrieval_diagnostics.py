@@ -129,7 +129,8 @@ class CandidateDiagnosticsTests(unittest.TestCase):
 
     def test_verified_and_identity_rejected_candidates(self):
         out, [entry] = self.resolve({WD: (200, posting_html(WD), {})})
-        self.assertEqual(out.status, resolver.OFFICIAL_FOUND_VERIFIED)
+        # P1c-1: accepted identity on an ownership-unverified ATS tenant -> matched.
+        self.assertEqual(out.status, resolver.OFFICIAL_MATCHED_UNVERIFIED)
         self.assertEqual((entry['failure'], entry['description_quality']), (None, 'full'))
         self.assertTrue(entry['identity'].startswith('accepted'))
         self.assertGreater(entry['word_count'], 80)

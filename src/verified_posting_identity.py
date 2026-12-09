@@ -80,8 +80,14 @@ VERIFIED_KEY_SOURCE_EMBEDDED_OFFICIAL_DESTINATION = (
 VERIFIED_KEY_SOURCE_ACCEPTED_DIRECT_CANDIDATE = "accepted_direct_candidate"
 VERIFIED_KEY_SOURCE_EXPLICIT_REQUISITION_ID = "explicit_requisition_id"
 VERIFIED_KEY_SOURCE_VERIFIED_REUSE = "verified_reuse"
+# P1c-1: the only ownership-grade key provenance. Written forward-only when the
+# employer's ownership of the recruitment destination was independently attested
+# (A -> B/C chain from an independent corporate root). Historical labels above
+# remain trusted posting identity, never ownership evidence.
+VERIFIED_KEY_SOURCE_EMPLOYER_OWNERSHIP = "employer_ownership_verified"
 
 TRUSTED_VERIFIED_KEY_SOURCES = {
+    VERIFIED_KEY_SOURCE_EMPLOYER_OWNERSHIP,
     VERIFIED_KEY_SOURCE_OFFICIAL_FOUND_VERIFIED,
     VERIFIED_KEY_SOURCE_DIRECT_ATS_SOURCE,
     VERIFIED_KEY_SOURCE_SOURCE_REDIRECT_VERIFIED,
@@ -359,14 +365,162 @@ def hosted_tenant_url_matches(url: str | None, platform: str, tenant: str) -> bo
     return False
 
 
-HOSTED_TENANT_PROVENANCE_BASES = frozenset({
-    'fetched_corporate_brand_and_published_careers_link',
-    'fetched_reciprocal_employer_careers_link',
-    'previously_verified_employer',
-})
+# P1c-1: hosted tenants (Pinpoint, Rippling, Breezy) require an independently
+# attested chain. Reciprocal links from a posting-declared website and proofs
+# reconstructed from stored records are discovery evidence only.
+OWNERSHIP_CHAIN_BASIS = 'fetched_corporate_brand_and_published_careers_link'
+HOSTED_TENANT_PROVENANCE_BASES = frozenset({OWNERSHIP_CHAIN_BASIS})
 
 
 EMPLOYER_POSTING_HOST_BASIS = 'fetched_employer_posting_host'
+
+# Roots established without a search result, posting or stored record.
+INDEPENDENT_ROOT_SOURCES = frozenset({'generated', 'company_domain_hint'})
+
+# Company evidence reported by the ATS itself for the exact fetched posting.
+# Posting text (e.g. an EEO statement) and values copied from the alert onto a
+# discovery candidate are not company evidence.
+ATS_COMPANY_EVIDENCE_SOURCES = frozenset({
+    'jobposting_json_ld',          # ATS-hosted JobPosting.hiringOrganization
+    'greenhouse_remix_jobPost',    # Greenhouse page data bound to the posting URL
+    'greenhouse_job_board_api',    # Greenhouse Job Board API detail
+})
+
+
+class OwnershipEvidenceError(ValueError):
+    """A save or verification claimed employer ownership without qualified proof."""
+
+
+# Multi-tenant recruiting platforms without a supported tenant parser. Their
+# hostname is shared by every customer, so host scope proves nothing about which
+# employer owns a posting. Classification only: no adapter, no employer list.
+SHARED_RECRUITING_PLATFORM_DOMAINS = ('ultipro.com',)
+
+
+def is_shared_recruiting_platform(url):
+    """Hostname-boundary match (``ultipro.com`` or ``*.ultipro.com`` only)."""
+    try:
+        host = (urlsplit(str(url or '')).hostname or '').casefold()
+    except ValueError:
+        return False
+    return any(host == domain or host.endswith('.' + domain) for domain in SHARED_RECRUITING_PLATFORM_DOMAINS)
+
+
+def is_ats_hosted_posting(url):
+    """ATS or hosted-tenant posting URL, whose host says nothing about the employer."""
+    from src.enrichment.official_job_resolver import ats_type_for_url
+    text = str(url or '')
+    host = (urlsplit(text).hostname or '').casefold() if text else ''
+    return bool(ats_type_for_url(text) or hosted_tenant_posting_scope(text)
+                or breezy_posting_scope(text) or host == 'breezy.hr' or host.endswith('.breezy.hr')
+                or is_hosted_tenant_board_host(host) or is_shared_recruiting_platform(text))
+
+
+def recruitment_scope(url):
+    """(provider, tenant) for ATS/hosted URLs, else ('host', hostname)."""
+    from src.enrichment.official_job_resolver import ats_type_for_url
+    text = str(url or '')
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return ('', '')
+    host = (parts.hostname or '').casefold()
+    segments = [s for s in parts.path.split('/') if s]
+    if is_shared_recruiting_platform(text):
+        # Unvalidatable: no supported tenant boundary on a shared host.
+        return ('shared_platform', '')
+    hosted = hosted_tenant_posting_scope(text)
+    if hosted:
+        return (hosted[0], hosted[1].casefold())
+    if host == RIPPLING_ATS_HOST and segments:
+        return ('rippling', segments[0].casefold())
+    if host.endswith('.pinpointhq.com'):
+        return ('pinpoint', host)
+    if host.endswith('.breezy.hr'):
+        return ('breezy', host)
+    provider = ats_type_for_url(text)
+    if provider == 'greenhouse':
+        if host.startswith('boards-api') and len(segments) >= 3 and segments[:2] == ['v1', 'boards']:
+            return ('greenhouse', segments[2].casefold())
+        return ('greenhouse', segments[0].casefold() if segments else '')
+    if provider in ('lever', 'ashby', 'smartrecruiters'):
+        return (provider, segments[0].casefold() if segments else '')
+    if provider:
+        return (provider, host)  # Workday, iCIMS and other host-scoped tenants
+    return ('host', host)
+
+
+def employer_ownership_attested(proof, url):
+    """True only for an A -> B/C chain from an independent root covering ``url``.
+
+    A: structured organization evidence on an independently established root
+    (generated or company-domain hint; redirects keep the root's class).
+    B/C: the published careers link (or its redirect chain) led to the exact
+    recruitment destination that hosts ``url``. Search-dependent roots, records
+    and posting-declared websites never qualify.
+    """
+    proof = proof or {}
+    if proof.get('basis') not in (OWNERSHIP_CHAIN_BASIS, EMPLOYER_POSTING_HOST_BASIS):
+        return False
+    if proof.get('root_source') not in INDEPENDENT_ROOT_SOURCES or not proof.get('company'):
+        return False
+    scope = recruitment_scope(url)
+    if not scope[1]:
+        return False
+    if proof.get('basis') == EMPLOYER_POSTING_HOST_BASIS:
+        return not is_ats_hosted_posting(url) and employer_posting_host_in_scope(url, proof)
+    # Only the published careers link or the end of its redirect chain
+    # (published_destination) binds a tenant. An inventory page reached by
+    # following links from another tenant's board is not published by the employer.
+    destinations = [proof.get(field) for field in ('careers_url', 'published_destination') if proof.get(field)]
+    return any(recruitment_scope(link) == scope for link in destinations)
+
+
+def same_specific_posting(left, right):
+    """Same stored posting key AND the same exact recruitment scope.
+
+    Stored keys (e.g. ``icims:5774``, ``greenhouse:101``) carry no tenant, so a
+    key match alone can join postings of different employers. Supported URL
+    aliases of one tenant (boards.greenhouse.io vs job-boards.greenhouse.io)
+    keep the same scope and still match.
+    """
+    left_key, right_key = verified_posting_key_from_url(left), verified_posting_key_from_url(right)
+    scope = recruitment_scope(left)
+    return bool(left_key and left_key == right_key and scope[1] and scope == recruitment_scope(right))
+
+
+def ownership_chain_supports(proof, url, company):
+    """Save-time recheck of an in-process A -> B/C chain for this exact posting.
+
+    The chain must belong to this employer (exact normalized name; a generated
+    or domain-hint root derived from that name), its published destination must
+    cover the posting's recruitment scope, and the posting it was attached to
+    must be this same specific posting.
+    """
+    from src.enrichment.job_identity import normalize_company_name
+    from src.enrichment.employer_careers import corporate_roots
+    proof = proof or {}
+    expected = normalize_company_name(company)
+    if not expected or proof.get('company') != expected:
+        return False
+    if not employer_ownership_attested(proof, url):
+        return False
+    if proof.get('corporate_root') not in corporate_roots(company):
+        return False
+    posting = proof.get('posting_url') or ''
+    return bool(posting and (same_specific_posting(posting, url)
+                             or (proof.get('basis') == EMPLOYER_POSTING_HOST_BASIS
+                                 and posting_urls_equivalent(posting, url))))
+
+
+def ats_company_agrees(alert_company, result):
+    """Exact normalized agreement with the company reported by the ATS itself."""
+    from src.enrichment.job_identity import normalize_company_name
+    expected = normalize_company_name(alert_company)
+    reported = normalize_company_name(getattr(result, 'resolved_company', None))
+    return bool(expected and reported and expected == reported
+                and not getattr(result, 'company_evidence_conflict', False)
+                and getattr(result, 'resolved_company_source', None) in ATS_COMPANY_EVIDENCE_SOURCES)
 
 
 _PHENOM_EMPLOYER_POSTING = re.compile(r'/[a-z]{2}/[a-z]{2}/job/([0-9]+)/[^/]+/?', re.I)
@@ -434,6 +588,8 @@ def fetched_posting_scope_valid(url, result, employer_provenance=None):
     Existing long-form Workday keys retain their historical representation.
     """
     proof = employer_provenance or {}
+    if is_shared_recruiting_platform(url):
+        return False   # no tenant boundary can be validated on a shared host
     if (proof.get('basis') == EMPLOYER_POSTING_HOST_BASIS
             or (is_localized_employer_posting(url) and not is_known_official_or_ats_url(url))):
         from src.enrichment.job_identity import normalize_company_name
@@ -475,11 +631,7 @@ def fetched_posting_scope_valid(url, result, employer_provenance=None):
                     and result.resolved_job_id_source == 'breezy_embedded_position'
                     and proof.get('company') == normalize_company_name(result.resolved_company)
                     and urlsplit(proof.get('careers_url', '')).hostname == scope[0]
-                    and proof.get('basis') in {
-                        'fetched_corporate_brand_and_published_careers_link',
-                        'fetched_reciprocal_employer_careers_link',
-                        'previously_verified_employer',
-                    })
+                    and employer_ownership_attested(proof, url))
     if is_hosted_tenant_board_host(host) and not hosted_tenant_posting_scope(url):
         return False
     hosted = hosted_tenant_posting_scope(url)
@@ -503,7 +655,8 @@ def fetched_posting_scope_valid(url, result, employer_provenance=None):
                     and proof.get('company') == normalize_company_name(result.resolved_company)
                     and (hosted_tenant_url_matches(proof.get('careers_url'), platform, tenant)
                          or hosted_tenant_url_matches(proof.get('inventory_url'), platform, tenant))
-                    and proof.get('basis') in HOSTED_TENANT_PROVENANCE_BASES)
+                    and proof.get('basis') in HOSTED_TENANT_PROVENANCE_BASES
+                    and employer_ownership_attested(proof, url))
     return True
 
 

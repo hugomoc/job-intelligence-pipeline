@@ -23,6 +23,35 @@ def job():
         verified_posting_key_source='official_found_verified', verified_posting_key_trust='trusted',
         official_url_source='ashby', official_url_confidence=1.0)
 
+def persist(j):
+    """Store exactly the verification state this job dict describes (P1c-1 review 2:
+    the refresh reads verification provenance from the persisted record)."""
+    from src import database
+    from src.test_enrich_jobs_official_retry import insert_attempt, insert_raw_job
+    with database.get_connection() as c:
+        exists = c.execute('select count(*) from raw_jobs where record_key=?', [j['record_key']]).fetchone()[0]
+    if not exists:
+        insert_raw_job(j['record_key'], source=j['source'], title=j['title'], company_name=j['company_name'],
+                       apply_url=j['apply_url'], description=j.get('description') or '')
+    insert_attempt(j['record_key'], source=j['source'], status=j.get('previous_status') or 'enriched',
+                   official_status=j.get('official_url_status'), official_url=j.get('official_job_url'),
+                   verified_posting_key=j.get('verified_posting_key'),
+                   official_resolved_company=j.get('official_resolved_company'),
+                   official_resolved_title=j.get('official_resolved_title'))
+    with database.get_connection() as c:
+        c.execute('update job_enrichment_attempts set verified_posting_key_source=?, verified_posting_key_trust=?, '
+                  'official_url_source=? where record_key=?',
+                  [j.get('verified_posting_key_source'), j.get('verified_posting_key_trust'),
+                   j.get('official_url_source'), j['record_key']])
+
+
+def in_db(callback):
+    from src.test_enrich_jobs_official_retry import with_temp_database
+    out = {}
+    with_temp_database(lambda: out.setdefault('value', callback()))
+    return out.get('value')
+
+
 def result(**changes):
     return replace(JobDescriptionResult(requested_url=URL, final_url=URL, status='enriched',
         http_status=200, extraction_method='jobposting_json_ld', description=TEXT,
@@ -33,6 +62,9 @@ def result(**changes):
 
 class VerifiedDescriptionTests(unittest.TestCase):
     def run_job(self, j, static, dynamic=None, updated=True):
+        return in_db(lambda: (persist(j), self._run_job(j, static, dynamic, updated))[1])
+
+    def _run_job(self, j, static, dynamic=None, updated=True):
         with patch.object(resolver, 'fetch_job_description', return_value=static) as fetch, \
              patch.object(resolver, 'fetch_dynamic_job_description', return_value=dynamic) as browser, \
              patch.object(e, 'fetch_job_description', side_effect=AssertionError('source fetch')), \
@@ -89,9 +121,12 @@ class VerifiedDescriptionTests(unittest.TestCase):
         self.assertFalse(outcome.updated); self.assertEqual(j['description_hash'],'old')
 
     def test_read_only_does_not_save(self):
-        with patch.object(e,'fetch_candidate_description',return_value=result()), patch.object(e,'update_job_description') as save:
-            outcome=e.fetch_verified_official_description(job(),object(),persist=False)
-            save.assert_not_called(); self.assertTrue(outcome.identity_validation.accepted)
+        def run():
+            j=job(); persist(j)
+            with patch.object(e,'fetch_candidate_description',return_value=result()), patch.object(e,'update_job_description') as save:
+                outcome=e.fetch_verified_official_description(j,object(),persist=False)
+                save.assert_not_called(); self.assertTrue(outcome.identity_validation.accepted)
+        in_db(run)
 
     def test_short_quality_failure_not_saved(self):
         outcome, _, _, save=self.run_job(job(), result(description='Responsibilities SQL',word_count=2))
@@ -104,6 +139,7 @@ class VerifiedDescriptionTests(unittest.TestCase):
             j=job()
             insert_raw_job(j['record_key'], source=j['source'], title=j['title'],
                            company_name=j['company_name'], apply_url=j['apply_url'], description='')
+            persist(j)
             self.assertNotEqual(description_state(j), 'FULL_JD')
             with patch.object(e, 'fetch_candidate_description', return_value=result()), \
                  patch.object(e, 'resolve_official_job', side_effect=AssertionError('discovery')):
@@ -128,11 +164,13 @@ class VerifiedDescriptionTests(unittest.TestCase):
         self.assertFalse(outcome.updated)
 
     def test_incomplete_previously_enriched_is_eligible(self):
-        j=job(); j.update(description_state='PARTIAL_JD',previous_status='enriched')
-        self.assertTrue(e.needs_description_enrichment(j,80,False))
-        j['previous_status']='blocked'
-        self.assertFalse(e.needs_description_enrichment(j,80,False))
-        self.assertTrue(e.needs_description_enrichment(j,80,True))
+        def run():
+            j=job(); j.update(description_state='PARTIAL_JD',previous_status='enriched'); persist(j)
+            self.assertTrue(e.needs_description_enrichment(j,80,False))
+            j['previous_status']='blocked'
+            self.assertFalse(e.needs_description_enrichment(j,80,False))
+            self.assertTrue(e.needs_description_enrichment(j,80,True))
+        in_db(run)
 
     def test_ashby_uuid_keys_are_exact_and_board_root_is_not_posting(self):
         self.assertEqual(verified_posting_key_from_url(URL), 'ashby:7992391d-a890-41f7-85c8-849e0b878981')
@@ -144,7 +182,7 @@ class VerifiedDescriptionTests(unittest.TestCase):
         from src import database
         def scenario():
             j=job(); j.update(description='page chrome ' * 500, current_word_count=1000, description_word_count=1000)
-            insert_raw_job(j['record_key'], description=j['description'])
+            insert_raw_job(j['record_key'], description=j['description']); persist(j)
             with patch.object(e,'fetch_candidate_description',return_value=result()):
                 outcome=e.process_enrichment_job(j,object())
             self.assertTrue(outcome.updated)
@@ -172,6 +210,7 @@ class VerifiedDescriptionTests(unittest.TestCase):
         def scenario():
             j=job()
             insert_raw_job(j['record_key'],source=j['source'],title=j['title'],company_name=j['company_name'],apply_url=j['apply_url'],description='alert preview')
+            persist(j)
             with patch.object(resolver,'fetch_job_description',return_value=fetched) as http, \
                  patch.object(resolver,'fetch_dynamic_job_description') as browser, \
                  patch.object(e,'resolve_official_job',side_effect=AssertionError('public search')), \

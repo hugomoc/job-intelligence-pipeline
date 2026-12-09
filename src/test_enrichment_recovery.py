@@ -149,7 +149,8 @@ def test_full_jd_source_not_refetched_and_verified_identity_then_activity():
         client.search_request_budget = SearchRequestBudget(1)
         result = enrich_jobs.process_enrichment_job(selected[0], client, resolver.PublicSearchCircuit(),
                                                    defer_description_write=True)
-        assert result.official_resolution.status == 'FOUND_VERIFIED'
+        # P1c-1: the search-found tenant's ownership is not attested -> matched.
+        assert result.official_resolution.status == 'MATCHED_UNVERIFIED'
         enrich_jobs.save_enrichment_attempt(selected[0], result.result,
             status=result.stored_status, official_resolution=result.official_resolution,
             identity_validation=result.identity_validation, description_update=result.pending_description)
@@ -158,12 +159,12 @@ def test_full_jd_source_not_refetched_and_verified_identity_then_activity():
             cursor = connection.execute('SELECT * FROM job_enrichment_attempts WHERE record_key=?', ['a'])
             stored = dict(zip([d[0] for d in cursor.description], cursor.fetchone()))
         selected[0].update(stored)
-        assert trusted_key(selected[0]) == 'greenhouse:123'
-        # A separate fetched activity response is required, never inferred from
-        # lookup success. This mocked page has an actual application control.
+        # A matched posting is not employer-verified: no trusted key, so the
+        # existing actionability rules never mark it ACTIVE from identity alone.
+        assert trusted_key(selected[0]) == ''
         with activity_client(page(company='Example Co')) as activity, duckdb.connect(':memory:') as db:
             metrics = refresh(selected, db, activity, Settings(), NOW)
-        assert metrics['checks'] == 1 and metrics['ACTIVE'] == 1
+        assert metrics['checks'] == 0 and metrics['missing_key'] == 1 and not metrics.get('ACTIVE')
     assert all('lensa' not in url and 'linkedin' not in url for url in calls)
 
 

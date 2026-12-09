@@ -95,7 +95,8 @@ class ResolutionGraphEquivalenceTests(unittest.TestCase):
                     nodes = [entry["node"] for entry in values["trace"]]
                     self.assertEqual(nodes[0], "ats_discovery")
                     self.assertTrue(all(entry["elapsed_ms"] >= 0 for entry in values["trace"]))
-                    if ats and ats_terminal and expected in {resolver.OFFICIAL_FOUND_VERIFIED, resolver.OFFICIAL_AMBIGUOUS,
+                    if ats and ats_terminal and expected in {resolver.OFFICIAL_FOUND_VERIFIED,
+                                           resolver.OFFICIAL_MATCHED_UNVERIFIED, resolver.OFFICIAL_AMBIGUOUS,
                                            resolver.OFFICIAL_SEARCH_DEFERRED}:
                         self.assertNotIn("public_search", nodes)
                 else:
@@ -107,11 +108,13 @@ class ResolutionGraphEquivalenceTests(unittest.TestCase):
         self.assertEqual(outcomes[0], outcomes[1])
         return jobs
 
+    # P1c-1: ATS- and search-found postings without attested tenant ownership are
+    # matched, not verified; graph and resolver agree, and matched is terminal.
     def test_verified_via_ats(self):
-        self._compare(resolver.OFFICIAL_FOUND_VERIFIED, ats=[candidate()], job=analytics_job())
+        self._compare(resolver.OFFICIAL_MATCHED_UNVERIFIED, ats=[candidate()], job=analytics_job())
 
     def test_verified_via_search(self):
-        self._compare(resolver.OFFICIAL_FOUND_VERIFIED)
+        self._compare(resolver.OFFICIAL_MATCHED_UNVERIFIED)
 
     def test_ambiguous_multiple_search_matches(self):
         jobs = self._compare(resolver.OFFICIAL_AMBIGUOUS, urls=(FIRST, SECOND))
@@ -139,13 +142,13 @@ class ResolutionGraphEquivalenceTests(unittest.TestCase):
                       routes=routes_for(FIRST, company="Unrelated Employer"))
 
     def test_ats_error_falls_back_to_search(self):
-        self._compare(resolver.OFFICIAL_FOUND_VERIFIED, ats_error=True)
+        self._compare(resolver.OFFICIAL_MATCHED_UNVERIFIED, ats_error=True)
 
     def test_workday_homepage_lead(self):
         posting = ("https://pfizer.wd1.myworkdayjobs.com/en-US/PfizerCareers/"
                    "job/New-York/Senior-Analytics-Engineer_R123")
         endpoint = "https://pfizer.wd1.myworkdayjobs.com/wday/cxs/pfizer/PfizerCareers/jobs"
-        jobs = self._compare(resolver.OFFICIAL_FOUND_VERIFIED, workday=True,
+        jobs = self._compare(resolver.OFFICIAL_MATCHED_UNVERIFIED, workday=True,
             job=dict(lensa_job(), company_name="Pfizer"), routes={
                 endpoint: httpx.Response(200, json={"jobPostings": [{
                     "title": "Senior Analytics Engineer",
@@ -166,7 +169,7 @@ class ResolutionGraphEquivalenceTests(unittest.TestCase):
 
     def test_ats_not_found_falls_through(self):
         generic = candidate("https://boards.greenhouse.io/seismic")
-        self._compare(resolver.OFFICIAL_FOUND_VERIFIED, ats=[generic], ats_terminal=False)
+        self._compare(resolver.OFFICIAL_MATCHED_UNVERIFIED, ats=[generic], ats_terminal=False)
 
     def test_ats_ambiguity_stops_before_search(self):
         self._compare(resolver.OFFICIAL_AMBIGUOUS, ats=[candidate(), candidate(SECOND)],

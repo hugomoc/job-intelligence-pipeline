@@ -357,10 +357,9 @@ def test_levels_policy_allows_verified_ats_fallback_and_description_save(monkeyp
     job = dict(_queue()[0], source="levels", title="Data Engineer", company_name="Example Co",
                location="Remote", apply_url=LEVELS, needs_official_resolution=True)
     ats_url = "https://boards.greenhouse.io/example/jobs/123"
-    monkeypatch.setattr(employer_careers, "discover_employer_candidates", lambda *a, **kw: [])
-    monkeypatch.setattr(official_job_resolver, "discover_ats_candidates", lambda *a, **kw: [
-        official_job_resolver.OfficialJobCandidate(ats_url, job["title"], "greenhouse"),
-    ])
+    monkeypatch.setattr(employer_careers, "discover_employer_candidates",
+                        lambda *a, **kw: [_employer_attested(ats_url, job["title"])])
+    monkeypatch.setattr(official_job_resolver, "discover_ats_candidates", lambda *a, **kw: [])
     handler = Mock(return_value=httpx.Response(
         200, headers={"content-type": "text/html"}, text=job_posting_html(),
     ))
@@ -387,6 +386,21 @@ NON_POSTING = [ACCOUNT, CAMPAIGN, GATEWAY,
 POSSIBLE_POSTING = [TRACKER, LEVELS]
 
 
+def _employer_attested(url, title="Data Engineer", company="Example Co"):
+    """A candidate whose employer ownership of the ATS tenant is attested (P1c-1).
+
+    Without it, a same-posting ATS match is MATCHED_UNVERIFIED rather than
+    FOUND_VERIFIED; retrieval protection is identical either way.
+    """
+    from src.enrichment.job_identity import normalize_company_name
+    root = employer_careers.corporate_roots(company)[0]
+    board = url.split("/jobs/")[0]
+    proof = dict(company=normalize_company_name(company), basis="fetched_corporate_brand_and_published_careers_link",
+                 root_source="generated", corporate_root=root, corporate_url=root,
+                 careers_url=board, inventory_url=board, posting_url=url)
+    return official_job_resolver.OfficialJobCandidate(url, title, "employer", employer_provenance=proof)
+
+
 def _resolve_candidates(urls, destination=None):
     """REDIRECTING is an accepted ATS candidate whose fetch redirects to `destination`."""
     requested = []
@@ -404,7 +418,7 @@ def _resolve_candidates(urls, destination=None):
 
     job = dict(record_key="resolver", source="linkedin", title="Data Engineer", company_name="Example Co",
                location="Remote", apply_url=PUBLIC)
-    candidates = [official_job_resolver.OfficialJobCandidate(url, "Data Engineer", "greenhouse") for url in urls]
+    candidates = [_employer_attested(url) for url in urls]
     with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
         official_job_resolver.protect_http_client(client)
         result = official_job_resolver._resolve_from_candidates(job, client, candidates, "greenhouse", attempts=[])
@@ -465,11 +479,9 @@ def test_policy_skips_without_a_valid_match_never_verify(monkeypatch, destinatio
 def test_lensa_record_saves_verified_ats_match_beside_protected_destination(monkeypatch, destination):
     job = dict(_queue()[0], title="Data Engineer", company_name="Example Co", location="Remote",
                needs_official_resolution=True)
-    monkeypatch.setattr(employer_careers, "discover_employer_candidates", lambda *a, **kw: [])
-    monkeypatch.setattr(official_job_resolver, "discover_ats_candidates", lambda *a, **kw: [
-        official_job_resolver.OfficialJobCandidate(url, job["title"], "greenhouse")
-        for url in (REDIRECTING, ATS_POSTING)
-    ])
+    monkeypatch.setattr(employer_careers, "discover_employer_candidates", lambda *a, **kw: [
+        _employer_attested(url, job["title"]) for url in (REDIRECTING, ATS_POSTING)])
+    monkeypatch.setattr(official_job_resolver, "discover_ats_candidates", lambda *a, **kw: [])
     requested = []
 
     def handler(request):
@@ -585,6 +597,8 @@ def test_protected_search_results_do_not_displace_verified_ats_candidates(monkey
         candidates = official_job_resolver.search_candidates(job, client, provider="serper")
         assert ATS_POSTING in [candidate.url for candidate in candidates]
         assert not any("lensa.com" in candidate.url for candidate in candidates)
+        # Employer discovery attests the search hit's tenant (P1c-1 ownership).
+        candidates = [_employer_attested(c.url) if c.url == ATS_POSTING else c for c in candidates]
         result = official_job_resolver._resolve_from_candidates(job, client, candidates, "search", attempts=[])
     assert result.status == official_job_resolver.OFFICIAL_FOUND_VERIFIED
     assert result.official_job_url == ATS_POSTING

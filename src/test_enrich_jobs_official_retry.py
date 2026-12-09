@@ -27,6 +27,7 @@ from src.enrichment.job_description import (
 )
 from src.enrichment.official_job_resolver import (
     OFFICIAL_FOUND_VERIFIED,
+    OFFICIAL_MATCHED_UNVERIFIED,
     OFFICIAL_NOT_FOUND,
     OFFICIAL_BLOCKED,
     OfficialJobCandidate,
@@ -37,6 +38,7 @@ from src.enrichment.job_identity import JobIdentityValidation
 from src.ui.job_links import select_job_open_target
 from src.ui.daily_workflow_service import automatic_enrichment_limit
 from src.verified_posting_identity import (
+    VERIFIED_KEY_SOURCE_EMPLOYER_OWNERSHIP,
     VERIFIED_KEY_SOURCE_OFFICIAL_FOUND_VERIFIED,
     VERIFIED_KEY_TRUST_TRUSTED,
     description_hash,
@@ -287,6 +289,28 @@ def insert_attempt(
                 description_hash_value,
             ],
         )
+
+
+def ownership_proof(company: str, careers_url: str, posting_url: str) -> dict:
+    """Independently attested A -> B chain: generated root, published tenant link.
+
+    ``company`` is the employer name; the chain carries its normalized key and a
+    root generated from that name, exactly as discovery records them.
+    """
+    from src.enrichment.employer_careers import corporate_roots
+    from src.enrichment.job_identity import normalize_company_name
+    root = corporate_roots(company)[0]
+    return {"company": normalize_company_name(company), "basis": "fetched_corporate_brand_and_published_careers_link",
+            "root_source": "generated", "corporate_root": root, "corporate_url": root,
+            "careers_url": careers_url, "inventory_url": careers_url, "posting_url": posting_url}
+
+
+def mark_ownership_verified(record_key: str) -> None:
+    """A stored verification written with attested employer ownership (P1c-1)."""
+    with database.get_connection() as connection:
+        connection.execute(
+            "UPDATE job_enrichment_attempts SET verified_posting_key_source = ?, official_url_source = 'employer' "
+            "WHERE record_key = ?", [VERIFIED_KEY_SOURCE_EMPLOYER_OWNERSHIP, record_key])
 
 
 def selected_record_keys() -> list[str]:
@@ -684,7 +708,7 @@ def test_monzo_historical_lensa_record_resolves_official_url_without_refetching_
             return OfficialJobResolutionResult(
                 status=OFFICIAL_FOUND_VERIFIED,
                 official_job_url=GREENHOUSE_MONZO_URL,
-                official_url_source="greenhouse",
+                official_url_source="employer",
                 official_url_resolved_at=datetime.now(timezone.utc),
                 official_url_confidence=1.0,
                 official_url_validation_reason="identity accepted",
@@ -693,6 +717,10 @@ def test_monzo_historical_lensa_record_resolves_official_url_without_refetching_
                 resolved_location="Remote",
                 description_result=description_result,
                 identity_validation=identity_validation,
+                # P1c-1: verification requires independently attested ownership.
+                employer_provenance=ownership_proof("Monzo", "https://boards.greenhouse.io/monzo",
+                                                    GREENHOUSE_MONZO_URL),
+                ownership_attestation="chain",
             )
 
         enrich_jobs.fetch_job_description = forbidden_fetch
@@ -733,7 +761,7 @@ def test_monzo_historical_lensa_record_resolves_official_url_without_refetching_
         assert row[0] == LENSA_MONZO_URL
         assert row[1] == GREENHOUSE_MONZO_URL
         assert row[2] == OFFICIAL_FOUND_VERIFIED
-        assert row[3] == "greenhouse"
+        assert row[3] == "employer"
         assert row[4] == 1.0
 
         target = select_job_open_target(
@@ -893,9 +921,10 @@ def test_linkedin_incomplete_direct_fetch_uses_official_fallback() -> None:
         assert summary.descriptions_updated == 1
         with database.get_connection() as connection:
             assert connection.execute("SELECT description FROM raw_jobs").fetchone() == (DESCRIPTION,)
+            # P1c-1: the ATS tenant's ownership is not attested -> matched posting.
             assert connection.execute(
-                "SELECT official_job_url, official_url_status FROM job_enrichment_attempts"
-            ).fetchone() == (ats_url, OFFICIAL_FOUND_VERIFIED)
+                "SELECT official_job_url, official_url_status, final_url FROM job_enrichment_attempts"
+            ).fetchone() == (None, OFFICIAL_MATCHED_UNVERIFIED, ats_url)
 
     with_temp_database(scenario)
 
@@ -1147,6 +1176,12 @@ def test_glassdoor_blocked_page_uses_verified_official_description() -> None:
                     occupation_match=True,
                     reason="accepted",
                 ),
+                # P1c-1: an ATS-hosted verification requires attested ownership
+                # (here a chain bound to this employer and tenant).
+                employer_provenance=ownership_proof(
+                    "Example Co", "https://boards.greenhouse.io/example",
+                    "https://boards.greenhouse.io/example/jobs/123"),
+                ownership_attestation="chain",
             )
 
         enrich_jobs.resolve_official_job = fake_resolve_official_job
@@ -1496,6 +1531,9 @@ def test_authoritative_official_url_reuses_description_offline() -> None:
             official_resolved_company="Robots and Pencils",
             official_resolved_location="Remote only, United States",
         )
+        # P1c-1: only a stored verification with attested employer ownership may
+        # confer verification by reuse (legacy rows: see the P1b reuse test).
+        mark_ownership_verified("linkedin-robots")
         insert_raw_job(
             "greenhouse-robots",
             source="greenhouse",
@@ -1774,9 +1812,11 @@ def test_source_redirect_to_same_key_verifies_known_candidate() -> None:
                 """
             ).fetchone()
 
+        # P1c-1: the record's own redirect identifies the posting (source-specific
+        # key kept) but is not employer ownership: matched, no official URL.
         assert attempt == (
             verified_key,
-            official_url,
+            None,
             False,
             "linkedin-robots",
         )
@@ -1879,9 +1919,10 @@ def test_source_redirect_to_different_key_overrides_fuzzy_candidate() -> None:
                 """
             ).fetchone()
 
+        # P1c-1: source-specific identity kept; matched, no official URL.
         assert attempt == (
             "greenhouse:222",
-            new_url,
+            None,
             False,
             None,
         )
@@ -1980,6 +2021,20 @@ def test_authoritative_key_requires_accepted_resolved_candidate() -> None:
             "identity_confidence": 0.91,
         }
     ) == ""
+    # P1c-1: a matched-but-ownership-unverified ATS posting (found by discovery or
+    # search) is never a source of cross-source identity, under any label.
+    assert authoritative_verified_key_for_job(
+        {
+            "resolved_candidate_url": official_url,
+            "previous_status": "enriched",
+            "identity_confidence": 0.91,
+            "official_url_status": OFFICIAL_MATCHED_UNVERIFIED,
+        }
+    ) == ""
+    # Source identity is not ownership: no ownership-grade key either way.
+    assert enrich_jobs.ownership_grade_verified_key(
+        {"resolved_candidate_url": official_url, "previous_status": "enriched",
+         "identity_confidence": 0.91}) == ""
 
 
 def test_direct_ats_source_apply_url_is_authoritative() -> None:
@@ -1989,6 +2044,10 @@ def test_direct_ats_source_apply_url_is_authoritative() -> None:
             "apply_url": "https://boards.greenhouse.io/example/jobs/111",
         }
     ) == "greenhouse:111"
+    # P1c-1: the record's own ATS URL remains source-specific posting identity,
+    # but it is not employer-ownership authority.
+    assert enrich_jobs.ownership_grade_verified_key(
+        {"source": "greenhouse", "apply_url": "https://boards.greenhouse.io/example/jobs/111"}) == ""
 
 
 def test_legacy_untrusted_key_does_not_seed_offline_reuse() -> None:
@@ -2265,6 +2324,332 @@ def test_unverified_official_search_cannot_claim_source_description_provenance()
     with_temp_database(scenario)
 
 
+# --------------------------------------------------------------------------
+# P1b (approved P1a contract): save-time enforcement, alternate trust paths,
+# description privileges and per-source counters. Real batch/save/reuse entry
+# points over a temporary database and mocked HTTP; no live search.
+# --------------------------------------------------------------------------
+P1B_COMPANY = "Acme Analytics"
+P1B_TITLE = "Senior Data Engineer"
+P1B_GH = "https://job-boards.greenhouse.io/acmeanalytics/jobs/101"
+P1B_GH_API = "https://boards-api.greenhouse.io/v1/boards/acmeanalytics/jobs?content=true"
+
+
+def p1b_posting(company: str | None = P1B_COMPANY, title: str = P1B_TITLE, text: str = DESCRIPTION) -> str:
+    node = {"@context": "https://schema.org", "@type": "JobPosting", "title": title,
+            "jobLocation": {"@type": "Place", "address": {"addressLocality": "Remote", "addressCountry": "US"}},
+            "description": text * 2}
+    if company:
+        node["hiringOrganization"] = {"@type": "Organization", "name": company}
+    return f"<html><head><script type='application/ld+json'>{json.dumps(node)}</script></head></html>"
+
+
+def p1b_guessed_routes(company_slug: str = "acmeanalytics", posting_id: int = 101,
+                       ats_company: str = P1B_COMPANY) -> dict:
+    url = f"https://job-boards.greenhouse.io/{company_slug}/jobs/{posting_id}"
+    return {f"https://boards-api.greenhouse.io/v1/boards/{company_slug}/jobs?content=true":
+            {"jobs": [{"id": posting_id, "title": P1B_TITLE, "absolute_url": url}]},
+            url: p1b_posting(ats_company)}
+
+
+def p1b_run_batch(record_keys, routes, redirects=None):
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if redirects and url in redirects:
+            return httpx.Response(302, headers={"location": redirects[url]}, request=request)
+        body = routes.get(url)
+        if body is None:
+            return httpx.Response(404, request=request)
+        if isinstance(body, str):
+            return httpx.Response(200, text=body, headers={"content-type": "text/html"}, request=request)
+        return httpx.Response(200, json=body, request=request)
+
+    employer_careers.CAREERS_CACHE.clear()
+    from src.enrichment.ats import ATS_DISCOVERY_CACHE
+    ATS_DISCOVERY_CACHE.clear()
+    jobs = [job for job in selected_jobs() if job["record_key"] in record_keys]
+    assert [job["record_key"] for job in jobs] == list(record_keys)
+    with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True) as client, \
+            patch.object(official_job_resolver, "search_candidates", return_value=[]), \
+            patch.object(official_job_resolver, "fetch_dynamic_job_description", return_value=None):
+        return process_enrichment_batch(jobs, client)
+
+
+def p1b_attempt(record_key: str) -> dict:
+    with database.get_connection() as connection:
+        cursor = connection.execute("SELECT * FROM job_enrichment_attempts WHERE record_key = ?", [record_key])
+        names = [column[0] for column in cursor.description]
+        row = cursor.fetchone()
+    return dict(zip(names, row)) if row else {}
+
+
+def p1b_description(record_key: str) -> str:
+    with database.get_connection() as connection:
+        return connection.execute("SELECT description FROM raw_jobs WHERE record_key = ?",
+                                  [record_key]).fetchone()[0] or ""
+
+
+def p1b_assert_no_cross_source_authority(attempt: dict, label: str) -> None:
+    """No ownership-grade key, and no identity key derivable from the matched URL,
+    under any provenance label (the row as the enrichment loader would see it)."""
+    from src.verified_posting_identity import TRUSTED_VERIFIED_KEY_SOURCES
+    row = dict(attempt, resolved_candidate_url=attempt.get("final_url"),
+               previous_status=attempt.get("status"))
+    assert enrich_jobs.ownership_grade_verified_key(row) == "", f"{label}: ownership-grade key"
+    assert authoritative_verified_key_for_job(row) == "", f"{label}: cross-source identity key"
+    assert not (attempt.get("verified_posting_key_trust") == "trusted"
+                and attempt.get("verified_posting_key_source") in TRUSTED_VERIFIED_KEY_SOURCES), (
+        f"{label}: trusted key {attempt.get('verified_posting_key_source')}")
+
+
+def p1b_assert_no_official_trust(attempt: dict, label: str) -> None:
+    assert attempt.get("official_url_status") != OFFICIAL_FOUND_VERIFIED, (
+        f"{label}: persisted FOUND_VERIFIED from {attempt.get('official_url_source')}")
+    assert attempt.get("verified_posting_key_source") != VERIFIED_KEY_SOURCE_OFFICIAL_FOUND_VERIFIED, (
+        f"{label}: persisted official_found_verified trusted key {attempt.get('verified_posting_key')}")
+
+
+def test_p1b_guessed_tenant_saves_matched_description_without_official_trust() -> None:
+    def scenario() -> None:
+        insert_raw_job("p1b-guessed", source="linkedin", title=P1B_TITLE, company_name=P1B_COMPANY,
+                       apply_url="https://www.linkedin.com/jobs/view/4400000001/")
+        summary = p1b_run_batch(["p1b-guessed"], p1b_guessed_routes())
+        attempt = p1b_attempt("p1b-guessed")
+        outcomes = summary.source_outcomes["linkedin"]
+        # Retained under the approved matched-description policy.
+        assert len(p1b_description("p1b-guessed").split()) >= 80
+        assert (outcomes["descriptions_updated"], outcomes["newly_recovered_complete"]) == (1, 1)
+        assert sum(o["descriptions_updated"] for o in summary.source_outcomes.values()) == summary.descriptions_updated
+        # Not an ownership-verified official posting. Collect every violation.
+        from src.actionability import trusted_key
+        reusable = {row["record_key"] for row in enrich_jobs.load_verified_reuse_candidates(minimum_words=40)}
+        violations = [message for failed, message in (
+            (outcomes["newly_verified"] != 0, "counted as newly verified"),
+            (attempt["official_url_status"] == OFFICIAL_FOUND_VERIFIED,
+             f"persisted FOUND_VERIFIED (source={attempt['official_url_source']})"),
+            (attempt["verified_posting_key_source"] == VERIFIED_KEY_SOURCE_OFFICIAL_FOUND_VERIFIED,
+             "persisted an official_found_verified trusted key"),
+            (bool(trusted_key(attempt)), "actionability trusted_key() treats it as employer-verified"),
+            ("p1b-guessed" in reusable, "became an authoritative cross-source reuse source"),
+        ) if failed]
+        assert not violations, "guessed Greenhouse tenant: " + "; ".join(violations)
+        # P1c-1 positive: an explicitly matched (not verified) posting, counted once.
+        assert attempt["official_url_status"] == OFFICIAL_MATCHED_UNVERIFIED
+        assert attempt["official_job_url"] is None and attempt["final_url"] == P1B_GH
+        assert attempt["description_source"] == enrich_jobs.DESCRIPTION_SOURCE_MATCHED_UNVERIFIED
+        assert outcomes["newly_matched"] == 1
+        p1b_assert_no_cross_source_authority(attempt, "guessed Greenhouse tenant")
+
+    with_temp_database(scenario)
+
+
+def test_p1b_vatica_vida_mismatch_keeps_existing_description_and_saves_nothing_trusted() -> None:
+    existing = " ".join(["Partial source description for the Vatica Health data engineering role."] * 6)
+
+    def scenario() -> None:
+        insert_raw_job("p1b-vatica", source="linkedin", title=P1B_TITLE, company_name="Vatica Health",
+                       description=existing, apply_url="https://www.linkedin.com/jobs/view/4400000002/")
+        summary = p1b_run_batch(["p1b-vatica"], p1b_guessed_routes("vaticahealth", 7, "Vida Health"))
+        attempt = p1b_attempt("p1b-vatica")
+        assert p1b_description("p1b-vatica") == existing, "Vida Health description replaced the Vatica alert's"
+        assert summary.source_outcomes["linkedin"]["newly_verified"] == 0
+        p1b_assert_no_official_trust(attempt, "Vatica Health vs Vida Health")
+        # P1c-1: not even a matched posting, and no key of any grade.
+        assert attempt.get("official_url_status") != OFFICIAL_MATCHED_UNVERIFIED
+        assert summary.source_outcomes["linkedin"]["newly_matched"] == 0
+        assert attempt.get("final_url") != "https://job-boards.greenhouse.io/vaticahealth/jobs/7"
+        p1b_assert_no_cross_source_authority(attempt, "Vatica Health vs Vida Health")
+
+    with_temp_database(scenario)
+
+
+def p1b_found(url: str = P1B_GH, source: str = "greenhouse", company: str = P1B_COMPANY, provenance=None):
+    from src.enrichment.job_description import extract_job_description_from_html
+    from src.enrichment.job_identity import validate_job_identity
+    fetched = extract_job_description_from_html(url, url, 200, p1b_posting(company))
+    identity = validate_job_identity(original_title=P1B_TITLE, original_company=P1B_COMPANY,
+                                     resolved_title=fetched.resolved_title, resolved_company=fetched.resolved_company,
+                                     original_location="Remote", resolved_location=fetched.resolved_location)
+    assert identity.accepted
+    resolution = OfficialJobResolutionResult(
+        status=OFFICIAL_FOUND_VERIFIED, official_job_url=url, official_url_source=source,
+        official_url_resolved_at=datetime.now(timezone.utc), official_url_confidence=identity.confidence,
+        official_url_validation_reason=identity.reason, resolved_title=fetched.resolved_title,
+        resolved_company=fetched.resolved_company, resolved_location=fetched.resolved_location,
+        description_result=fetched, identity_validation=identity, employer_provenance=provenance)
+    return fetched, identity, resolution
+
+
+def p1b_save_found(record_key: str, resolution_source: str, *, provenance=None, attestation=None,
+                   expect_ownership_rejection: bool = True) -> dict:
+    from dataclasses import replace
+    from src.verified_posting_identity import OwnershipEvidenceError
+    insert_raw_job(record_key, source="glassdoor", title=P1B_TITLE, company_name=P1B_COMPANY,
+                   apply_url=f"https://www.glassdoor.com/job-listing/index.htm?jl={record_key}")
+    job = [job for job in selected_jobs() if job["record_key"] == record_key][0]
+    fetched, identity, resolution = p1b_found(source=resolution_source, provenance=provenance)
+    resolution = replace(resolution, ownership_attestation=attestation)
+    raised = None
+    try:
+        save_enrichment_attempt(job=job, result=fetched, status="enriched", identity_validation=identity,
+                                official_resolution=resolution, description_update=fetched)
+    except ValueError as error:
+        raised = error
+    if expect_ownership_rejection:
+        # P1c-1: refused specifically because ownership evidence is missing.
+        assert isinstance(raised, OwnershipEvidenceError), f"unexpected outcome: {raised!r}"
+    else:
+        assert raised is None, f"attested save was refused: {raised!r}"
+    return p1b_attempt(record_key)
+
+
+def test_p1b_save_time_rejects_ats_labelled_verification_without_ownership() -> None:
+    # Independent of the resolver: a resolution object claiming FOUND_VERIFIED
+    # from an ATS-labelled candidate carries no ownership proof.
+    def scenario() -> None:
+        p1b_assert_no_official_trust(p1b_save_found("p1b-save-ats", "greenhouse"),
+                                     "save path accepted ATS-labelled verification")
+
+    with_temp_database(scenario)
+
+
+def test_p1b_save_time_rejects_inherited_employer_label_without_provenance() -> None:
+    def scenario() -> None:
+        p1b_assert_no_official_trust(p1b_save_found("p1b-save-label", "employer"),
+                                     "save path accepted an 'employer' label with no employer provenance")
+
+    with_temp_database(scenario)
+
+
+def test_p1c1_save_time_rejects_search_dependent_and_mismatched_tenant_proof() -> None:
+    # A proof object alone is not attestation: search-dependent root, or a
+    # chain for a different tenant, is still refused for ownership reasons.
+    def scenario() -> None:
+        search_root = ownership_proof("Acme Analytics", "https://job-boards.greenhouse.io/acmeanalytics", P1B_GH)
+        search_root["root_source"] = "search_lead"
+        p1b_assert_no_official_trust(p1b_save_found("p1c1-search-root", "employer", provenance=search_root,
+                                                    attestation="chain"), "search-dependent root")
+        other = ownership_proof("Acme Analytics", "https://job-boards.greenhouse.io/othertenant", P1B_GH)
+        p1b_assert_no_official_trust(p1b_save_found("p1c1-other-tenant", "employer", provenance=other,
+                                                    attestation="chain"), "chain for a different tenant")
+
+    with_temp_database(scenario)
+
+
+def test_p1c1_save_time_accepts_independently_attested_ownership() -> None:
+    def scenario() -> None:
+        proof = ownership_proof("Acme Analytics", "https://job-boards.greenhouse.io/acmeanalytics", P1B_GH)
+        attempt = p1b_save_found("p1c1-attested", "employer", provenance=proof, attestation="chain",
+                                 expect_ownership_rejection=False)
+        assert attempt["official_url_status"] == OFFICIAL_FOUND_VERIFIED
+        assert attempt["official_job_url"] == P1B_GH
+        assert (attempt["verified_posting_key"], attempt["verified_posting_key_source"],
+                attempt["verified_posting_key_trust"]) == ("greenhouse:101", VERIFIED_KEY_SOURCE_EMPLOYER_OWNERSHIP,
+                                                           "trusted")
+        assert enrich_jobs.ownership_grade_verified_key(attempt) == "greenhouse:101"
+
+    with_temp_database(scenario)
+
+
+def p1b_insert_legacy_guessed_record(record_key: str = "p1b-legacy") -> None:
+    # Historical row: FOUND_VERIFIED + trusted key from an ATS-labelled candidate.
+    insert_raw_job(record_key, source="linkedin", title=P1B_TITLE, company_name=P1B_COMPANY,
+                   description=DESCRIPTION, apply_url="https://www.linkedin.com/jobs/view/4400000003/")
+    insert_attempt(record_key, source="linkedin", status="enriched", official_status=OFFICIAL_FOUND_VERIFIED,
+                   official_url=P1B_GH, verified_posting_key="greenhouse:101", official_resolved_title=P1B_TITLE,
+                   official_resolved_company=P1B_COMPANY, official_resolved_location="Remote")
+
+
+def test_p1b_legacy_guessed_record_cannot_verify_another_alert_through_reuse() -> None:
+    from urllib.parse import quote
+
+    def scenario() -> None:
+        p1b_insert_legacy_guessed_record()
+        embedded = "https://www.glassdoor.com/partner/jobListing.htm?dest=" + quote(P1B_GH, safe="")
+        insert_raw_job("p1b-reuse", source="glassdoor", title=P1B_TITLE, company_name=P1B_COMPANY,
+                       apply_url=embedded)
+        selected_jobs()  # the real queue loader runs authoritative offline reuse first
+        assert p1b_attempt("p1b-legacy")["official_url_status"] == OFFICIAL_FOUND_VERIFIED  # history untouched
+        p1b_assert_no_official_trust(p1b_attempt("p1b-reuse"), "reuse from a legacy guessed-origin record")
+
+    with_temp_database(scenario)
+
+
+def test_p1b_known_candidate_source_redirect_is_not_official_verification() -> None:
+    from src.enrichment.job_identity import validate_job_identity
+    job = {"record_key": "p1b-known", "source": "lensa", "title": P1B_TITLE, "company_name": P1B_COMPANY,
+           "location": "Remote", "apply_url": "https://lensa.com/cgw/p1b",
+           "known_official_candidate_status": "single_candidate_needs_verification",
+           "known_official_candidate_key": "greenhouse:101", "known_official_candidate_record_key": "p1b-legacy",
+           "known_official_candidate_source": "linkedin"}
+    source_result = JobDescriptionResult(
+        requested_url=job["apply_url"], final_url=P1B_GH, status="enriched", http_status=200,
+        extraction_method="json_ld", description=DESCRIPTION, word_count=len(DESCRIPTION.split()),
+        error_message=None, resolved_title=P1B_TITLE, resolved_company=P1B_COMPANY, resolved_location="Remote")
+    identity = validate_job_identity(original_title=P1B_TITLE, original_company=P1B_COMPANY,
+                                     resolved_title=P1B_TITLE, resolved_company=P1B_COMPANY)
+    verification = enrich_jobs.verify_known_official_candidate(job, source_result, identity)
+    official = verification.official_resolution
+    assert official is None or official.status != OFFICIAL_FOUND_VERIFIED, (
+        f"source redirect to an ATS posting produced {official.status} ({official.official_url_source})")
+
+
+def test_p1b_source_specific_ats_identity_never_becomes_official_verification() -> None:
+    # Direct ATS URL, embedded destination, aggregator redirect and accepted
+    # direct candidate: source-specific identity only, never FOUND_VERIFIED.
+    from urllib.parse import quote
+    # A public Lensa posting path: protected campaign and tracker paths are never retrieved.
+    lensa = "https://lensa.com/job-v1/acme/remote/data-engineer/p1b-redirect"
+    cases = {
+        "p1b-direct": ("greenhouse", P1B_GH, None),
+        "p1b-builtin": ("builtin", P1B_GH, None),
+        "p1b-embedded": ("linkedin", "https://www.linkedin.com/jobs/view/externalApply/1?url="
+                         + quote(P1B_GH, safe=""), None),
+        "p1b-redirect": ("lensa", lensa, {lensa: P1B_GH}),
+    }
+    for record_key, (source, apply_url, redirects) in cases.items():
+        def scenario() -> None:
+            insert_raw_job(record_key, source=source, title=P1B_TITLE, company_name=P1B_COMPANY,
+                           apply_url=apply_url)
+            summary = p1b_run_batch([record_key], {P1B_GH: p1b_posting(), apply_url: p1b_posting()}, redirects)
+            assert len(p1b_description(record_key).split()) >= 80, record_key
+            assert summary.source_outcomes[source]["newly_verified"] == 0, record_key
+            p1b_assert_no_official_trust(p1b_attempt(record_key), record_key)
+
+        with_temp_database(scenario)
+
+
+def test_p1b_source_specific_identity_cannot_verify_another_alert_through_reuse() -> None:
+    from urllib.parse import quote
+
+    def scenario() -> None:
+        insert_raw_job("p1b-builtin-src", source="builtin", title=P1B_TITLE, company_name=P1B_COMPANY,
+                       apply_url=P1B_GH)
+        p1b_run_batch(["p1b-builtin-src"], {P1B_GH: p1b_posting()})
+        embedded = "https://www.glassdoor.com/partner/jobListing.htm?dest=" + quote(P1B_GH, safe="")
+        insert_raw_job("p1b-builtin-reuse", source="glassdoor", title=P1B_TITLE, company_name=P1B_COMPANY,
+                       apply_url=embedded)
+        try:
+            selected_jobs()
+        except ValueError:
+            pass  # rejecting the reuse at save time is acceptable
+        p1b_assert_no_official_trust(p1b_attempt("p1b-builtin-reuse"), "reuse from source-specific identity")
+
+    with_temp_database(scenario)
+
+
+def test_p1b_batch_preload_does_not_seed_employer_proof_from_guessed_records() -> None:
+    # Third remember_verified_careers call site (prepare_verified_candidate_metadata_before_queue).
+    def scenario() -> None:
+        p1b_insert_legacy_guessed_record()
+        employer_careers.CAREERS_CACHE.clear()
+        enrich_jobs.prepare_verified_candidate_metadata_before_queue([], 40)
+        seeded = {company: proof.get("basis") for company, (_, proof) in employer_careers.CAREERS_CACHE.items()}
+        assert "acme analytics" not in seeded, f"guessed-origin record seeded employer proof: {seeded}"
+
+    with_temp_database(scenario)
+
+
 def main() -> None:
     test_expired_linkedin_redirect_cannot_be_extracted_as_a_job()
     test_expired_linkedin_redirect_rejected_even_if_extractor_reports_enriched()
@@ -2313,6 +2698,17 @@ def main() -> None:
     test_authoritative_key_requires_accepted_resolved_candidate()
     test_direct_ats_source_apply_url_is_authoritative()
     test_legacy_untrusted_key_does_not_seed_offline_reuse()
+    test_p1b_guessed_tenant_saves_matched_description_without_official_trust()
+    test_p1b_vatica_vida_mismatch_keeps_existing_description_and_saves_nothing_trusted()
+    test_p1b_save_time_rejects_ats_labelled_verification_without_ownership()
+    test_p1b_save_time_rejects_inherited_employer_label_without_provenance()
+    test_p1b_legacy_guessed_record_cannot_verify_another_alert_through_reuse()
+    test_p1b_known_candidate_source_redirect_is_not_official_verification()
+    test_p1b_source_specific_ats_identity_never_becomes_official_verification()
+    test_p1b_source_specific_identity_cannot_verify_another_alert_through_reuse()
+    test_p1b_batch_preload_does_not_seed_employer_proof_from_guessed_records()
+    test_p1c1_save_time_rejects_search_dependent_and_mismatched_tenant_proof()
+    test_p1c1_save_time_accepts_independently_attested_ownership()
     print("Official enrichment retry tests passed.")
 
 

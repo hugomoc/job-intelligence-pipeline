@@ -45,9 +45,19 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(verified.validation.company_similarity,1)
 
     def test_chosen_resolution_never_restores_discovery_company(self):
-        with patch('src.enrich_jobs.trusted_identity_proof',return_value={
-            'trusted_original_posting_key':'trusted-exact-key','resolved_posting_key':'trusted-exact-key'}):
-            verified=resolver.validate_candidate_result(self.job,self.candidate,self.result)
+        exact={'trusted_original_posting_key':'trusted-exact-key','resolved_posting_key':'trusted-exact-key'}
+        # P1c-1: on an ownership-unverified ATS tenant, missing ATS-reported company
+        # evidence is insufficient even with exact same-posting proof.
+        with patch('src.enrich_jobs.trusted_identity_proof',return_value=exact):
+            self.assertIsNone(resolver.validate_candidate_result(self.job,self.candidate,self.result))
+        # Existing safeguard for an employer-owned (attested) tenant is retained.
+        owned=replace(self.candidate,source='employer',employer_provenance={
+            'company':'expected','basis':'fetched_corporate_brand_and_published_careers_link',
+            'root_source':'generated','corporate_root':'https://expected.com/',
+            'corporate_url':'https://expected.com/','careers_url':'https://tenant.wd1.myworkdayjobs.com/en-US/careers',
+            'posting_url':self.candidate.url})
+        with patch('src.enrich_jobs.trusted_identity_proof',return_value=exact):
+            verified=resolver.validate_candidate_result(self.job,owned,self.result)
         resolution=resolver.choose_verified_candidate([verified])
         self.assertIsNone(resolution.resolved_company)
         self.assertIsNone(resolution.resolved_location)
@@ -55,11 +65,17 @@ class EvidenceTests(unittest.TestCase):
     def test_verified_reuse_company_is_not_original_record_company(self):
         import src.enrich_jobs as enrichment
         job={'record_key':'new','title':'Data Engineer','company_name':'Expected Company','current_word_count':0}
+        # P1c-1: reuse only from an ownership-grade stored verification.
         candidate={'record_key':'old','verified_posting_key':'trusted-exact-key',
                    'title':'Data Engineer','company_name':'Expected Company',
-                   'official_resolved_title':'Data Engineer','official_resolved_company':None}
+                   'official_resolved_title':'Data Engineer','official_resolved_company':None,
+                   'official_url_status':'FOUND_VERIFIED','official_job_url':'https://exact.example/jobs/1',
+                   'verified_posting_key_source':'employer_ownership_verified','verified_posting_key_trust':'trusted'}
         with patch.object(enrichment,'load_verified_reuse_candidates',return_value=[candidate]), \
              patch.object(enrichment,'authoritative_verified_key_for_job',return_value='trusted-exact-key'), \
+             patch.object(enrichment,'ownership_grade_verified_key',return_value='trusted-exact-key'), \
+             patch.object(enrichment,'ownership_record_supports',return_value=True), \
+             patch.object(enrichment,'same_specific_posting',return_value=True), \
              patch.object(enrichment,'trusted_original_identity_key',return_value='trusted-exact-key'), \
              patch.object(enrichment,'reuse_verified_description') as reuse, \
              patch.object(enrichment,'validate_job_identity',wraps=enrichment.validate_job_identity) as spy:
