@@ -34,7 +34,10 @@ def sanitize_url(value: Any) -> str | None:
     if not value:
         return None
     try:
+        from src.enrichment.retrieval_policy import protected_lensa_url
         from src.verified_posting_identity import JOB_ID_QUERY_PARAMETERS
+        if protected := protected_lensa_url(value):
+            return protected
         parsed = urlsplit(str(value))
         if parsed.scheme.casefold() not in {"http", "https"} or not parsed.hostname:
             return "<malformed>"
@@ -53,6 +56,8 @@ def access_classification(result) -> str:
     status = getattr(result, "status", None)
     signal = str(getattr(result, "access_signal", "") or "")
     http = getattr(result, "http_status", None)
+    if status == "policy_skipped":
+        return "policy_skipped"
     if status == "invalid_url":
         return INVALID_URL
     if signal in {"http_401", "http_403"} or (status == "blocked" and http in (401, 403) and not signal):
@@ -99,6 +104,8 @@ def posting_detail_endpoint_status(url: Any, result=None) -> str:
 
 def failure_category(result, identity: str | None) -> str | None:
     access = access_classification(result)
+    if access == "policy_skipped":
+        return None
     if access != "accessible":
         return access
     if getattr(result, "status", None) == "no_description" or not getattr(result, "word_count", 0):

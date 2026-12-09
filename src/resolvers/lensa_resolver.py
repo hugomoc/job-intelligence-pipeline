@@ -18,6 +18,7 @@ from src.enrichment.job_identity import (
     JobIdentityValidation,
     validate_job_identity,
 )
+from src.enrichment.retrieval_policy import blocked_destination, redact_lensa_url
 from src.resolvers.job_matching import (
     CandidateMatch,
     score_candidate,
@@ -267,6 +268,8 @@ async def resolve_lensa_job_with_client(
     title: str,
     company: str,
 ) -> LensaResolutionResult | None:
+    if blocked_destination(url):
+        return None
     log(f"Resolving Lensa job: {title} / {company}")
     log("Opening Lensa URL")
 
@@ -332,7 +335,7 @@ async def resolve_lensa_job_with_client(
         pass
 
     resolved_url = destination_page.url
-    log(f"Resolved destination: {resolved_url}")
+    log(f"Resolved destination: {redact_lensa_url(resolved_url)}")
 
     job: JobLeadsJob = await extract_jobleads_job(destination_page)
     identity_validation = validate_resolved_jobleads_job(

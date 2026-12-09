@@ -13,6 +13,9 @@ from pathlib import Path
 import time
 
 from src.database import DATABASE_PATH, get_connection
+from src.enrichment.capacity import DEFAULT_LENSA_CAP, is_lensa, lensa_slot_cap, select_with_lensa_cap
+from src.enrichment.retrieval_diagnostics import format_line
+from src.enrichment.retrieval_policy import POLICY_SKIPPED
 from src.enrich_jobs import (
     create_http_client, failed_processing_result, load_jobs_to_enrich,
     process_enrichment_job, save_enrichment_attempt, summarize_enrichment_queue,
@@ -105,7 +108,7 @@ def write_report(path, report):
 def drain(client, *, batch_size=250, delay=0.5, max_jobs=None,
           emit=print, checkpoint=None, loader=load_queue, processor=process_one,
           guard=None, sleeper=time.sleep, search_circuit=None, retry_official_search=False,
-          stop_on_search_unavailable=False):
+          stop_on_search_unavailable=False, lensa_cap=DEFAULT_LENSA_CAP, lensa_probed=()):
     started = time.monotonic()
     guard = guard or RateLimitGuard()
     search_circuit = search_circuit or PublicSearchCircuit()
@@ -125,6 +128,7 @@ def drain(client, *, batch_size=250, delay=0.5, max_jobs=None,
     emit('Starting queue: ' + json.dumps(report['starting']))
     emit(f"Never-attempted jobs needing a JD: {report['starting_never_attempted_needing_jd']}")
     seen = set()
+    used_lensa = set(lensa_probed)
     limited_jobs = 0
 
     def persist():
@@ -145,11 +149,17 @@ def drain(client, *, batch_size=250, delay=0.5, max_jobs=None,
     persist()
     try:
         while candidates(queue):
-            jobs = [job for job in candidates(queue) if job["record_key"] not in seen][:batch_size]
             if max_jobs is not None:
-                jobs = jobs[:max_jobs - report['processed']]
+                limit = min(batch_size, max_jobs - report['processed'])
+            else:
+                limit = batch_size
+            jobs = select_with_lensa_cap(
+                (job for job in candidates(queue) if job["record_key"] not in seen),
+                limit, lensa_cap, used_lensa=used_lensa,
+            )
             if not jobs:
-                report['stop_reason'] = 'max_jobs reached' if max_jobs is not None else None
+                if max_jobs is not None and report['processed'] >= max_jobs:
+                    report['stop_reason'] = 'max_jobs reached'
                 break
             report['batches'] += 1
             statuses = {}
@@ -174,11 +184,18 @@ def drain(client, *, batch_size=250, delay=0.5, max_jobs=None,
                 else:
                     processed = processor(job, client)
                 seen.add(key)
+                if is_lensa(job):
+                    used_lensa.add(key)
                 report['processed'] += 1
                 batch_processed += 1
                 batch_updated += int(processed.updated)
                 report['descriptions_updated'] += int(processed.updated)
                 official = processed.official_resolution
+                for entry in job.get("retrieval_diagnostics", ()):
+                    if entry.get("fetch_status") == POLICY_SKIPPED:
+                        emit(format_line(entry))
+                if processed.stored_status == POLICY_SKIPPED and official:
+                    emit(f"Employer resolution outcome: {official.status}")
                 reused = bool(job.get('drain_verified_reuse'))
                 report['verified_descriptions_reused'] += int(reused)
                 report['official_resolved'] += int(reused or bool(official and official.status == OFFICIAL_FOUND_VERIFIED))
@@ -267,6 +284,7 @@ def main():
         drain(client, batch_size=args.batch_size, delay=args.delay,
               max_jobs=args.max_jobs, checkpoint=report_path, guard=guard,
               search_circuit=search_circuit, retry_official_search=args.retry_official_search,
+              lensa_cap=lensa_slot_cap("DRAIN"),
               emit=lambda line: print(line, flush=True))
 
 

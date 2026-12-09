@@ -6,6 +6,8 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 from src.database import get_connection
 from src.enrich_jobs import load_jobs_to_enrich, create_http_client
+from src.enrichment.capacity import is_lensa, lensa_slot_cap, select_with_lensa_cap
+from src.enrichment.retrieval_policy import POLICY_SKIPPED
 from src.ai.resume_profiler import get_model_name
 from src.score_backlog import load_latest_resume_hash
 from src.targeted_enrichment import select_targeted_retries
@@ -99,6 +101,7 @@ def main():
                 1000 * (time.monotonic() - started), 1
             ))
     jobs=loader()
+    lensa_cap = lensa_slot_cap("TARGETED_RETRY")
     report=dict(resume_hash=rh,targeted_postings=len(jobs),processed=0,
                 descriptions_updated=0,official_resolved=0)
     print(f'Targeted exact postings: {len(jobs)}',flush=True)
@@ -113,13 +116,16 @@ def main():
             healthy,probes = bool(jobs),[]
             report['health_probes_skipped'] = 'single-job live validation'
         else:
-            healthy,probes = probe_search(jobs,client)
+            healthy,probes = probe_search(select_with_lensa_cap(jobs, None, lensa_cap), client)
         report['health_probes']=probes
         report['provider_metrics']=provider_metrics(client)
         if not healthy:
             report['stop_reason']='public search unavailable or probe inconclusive; no retry attempts changed' if jobs else 'targeted queue empty'
             write_report(a.report,report);print(json.dumps(report),flush=True);return
         initial = [jobs]
+        probed_keys = {probe['record_key'] for probe in probes}
+        lensa_probed = {job['record_key'] for job in jobs
+                        if is_lensa(job) and job['record_key'] in probed_keys}
         def queued_loader():
             return initial.pop() if initial else loader()
         def audited_processor(job, client):
@@ -137,6 +143,8 @@ def main():
                 identity_validation=official.official_url_validation_reason if official else
                     (processed.identity_validation.reason if processed.identity_validation else None),
                 candidate_validation=job.get('candidate_validation_trace',[]),
+                retrieval_policy=[entry for entry in job.get('retrieval_diagnostics', ())
+                                  if entry.get('fetch_status') == POLICY_SKIPPED],
                 official_status=official.status if official else None,
                 jd_recovered=bool(processed.updated and description_state({
                     'description':processed.result.description,
@@ -147,6 +155,7 @@ def main():
         result=drain(client,batch_size=a.batch_size,delay=a.delay,checkpoint=None,
                      max_jobs=a.max_jobs,processor=audited_processor,
                      loader=queued_loader,guard=guard,search_circuit=circuit,
+                     lensa_cap=lensa_cap,lensa_probed=lensa_probed,
                      retry_official_search=True,stop_on_search_unavailable=True,emit=lambda line:print(line,flush=True))
         result.update(targeted_postings=report['targeted_postings'],health_probes=probes,
                       jobs=per_job,provider_metrics=provider_metrics(client),

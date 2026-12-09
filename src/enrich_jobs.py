@@ -24,6 +24,7 @@ from src.database import (
     initialize_database,
 )
 from src.description_quality import assess_description_quality
+from src.enrichment.capacity import is_lensa, lensa_slot_cap
 from src.enrichment.job_description import (
     JobDescriptionResult,
     count_words,
@@ -52,6 +53,7 @@ from src.enrichment.official_job_resolver import (
     resolve_official_job,
     should_attempt_official_resolution,
 )
+from src.enrichment.retrieval_policy import POLICY_SKIPPED, redact_lensa_url, redact_lensa_urls_in_text
 from src.job_title_filter import EXCLUDED_TITLE_SQL_REGEX
 from src.repositories.recommendation_repository import (
     apply_admission_gate,
@@ -85,6 +87,7 @@ FAILED_STATUSES = {
     "not_improved",
     "resolution_rejected",
 }
+RETRYABLE_DESCRIPTION_STATUSES = FAILED_STATUSES | {POLICY_SKIPPED}
 
 AGGREGATOR_SOURCES_REQUIRING_IDENTITY = {
     "glassdoor",
@@ -502,12 +505,26 @@ def needs_official_resolution(
     return last_official_attempt <= official_retry_cutoff(now)
 
 
+def policy_skip_cooling(
+    job: dict[str, Any],
+    now: datetime | None = None,
+) -> bool:
+    """A policy skip waits out the same seven-day cooldown as other retries."""
+    attempted_at = as_utc_datetime(job.get("previous_attempted_at"))
+    return (job.get("previous_status") == POLICY_SKIPPED
+            and attempted_at is not None and attempted_at > official_retry_cutoff(now))
+
+
 def needs_description_enrichment(
     job: dict[str, Any],
     minimum_words: int,
     retry_failed: bool,
     force: bool = False,
+    now: datetime | None = None,
+    *,
+    apply_policy_cooldown: bool = True,
 ) -> bool:
+    """Callers that schedule and report cooldowns themselves pass apply_policy_cooldown=False."""
     if force:
         return True
 
@@ -518,6 +535,8 @@ def needs_description_enrichment(
         return False
 
     previous_status = job.get("previous_status")
+    if previous_status == POLICY_SKIPPED:
+        return retry_failed and not (apply_policy_cooldown and policy_skip_cooling(job, now))
 
     # Verified URL identity does not imply that description retrieval completed.
     if (official_status_value(job) == OFFICIAL_FOUND_VERIFIED
@@ -1173,6 +1192,7 @@ def load_jobs_to_enrich(
     targeted_retry_only: bool = False,
     load_timing: dict[str, float] | None = None,
     inventory_only: bool = False,
+    lensa_cap: int | None = None,
 ) -> list[dict[str, Any]]:
     # Use the exact existing Python selection/identity checks. This optional
     # SQL prefilter only removes records the targeted transient queue could
@@ -1497,6 +1517,7 @@ def load_jobs_to_enrich(
     selected: list[dict[str, Any]] = []
     selected_exact_keys: set[str] = set()
     selected_duplicate_keys: set[str] = set()
+    selected_lensa = 0
 
     for job in jobs:
         exact_key = str(
@@ -1546,7 +1567,7 @@ def load_jobs_to_enrich(
             job=job,
             force=force,
         )
-        if retry_official_search and transient_search:
+        if retry_official_search and transient_search and previous_status != POLICY_SKIPPED:
             needs_official = True
         job["needs_description_enrichment"] = needs_description
         job["needs_official_resolution"] = needs_official
@@ -1554,9 +1575,12 @@ def load_jobs_to_enrich(
         if not force:
             if not needs_description and not needs_official:
                 continue
+            if lensa_cap is not None and is_lensa(job) and selected_lensa >= lensa_cap:
+                continue
 
         job["enrichment_queue_rank"] = len(selected) + 1
         selected.append(job)
+        selected_lensa += is_lensa(job)
         selected_exact_keys.add(exact_key)
         selected_duplicate_keys.add(duplicate_key)
 
@@ -1583,18 +1607,11 @@ def summarize_enrichment_queue(
     jobs: list[dict[str, Any]],
 ) -> dict[str, int]:
     """Summarize the active enrichment batch without mutating job state."""
+    attempted = sum(bool(job.get("previous_status") or job.get("attempt_count")) for job in jobs)
     return {
         "eligible_for_enrichment": len(jobs),
-        "never_attempted": sum(
-            1
-            for job in jobs
-            if int(job.get("attempt_count") or 0) == 0
-        ),
-        "previously_attempted": sum(
-            1
-            for job in jobs
-            if int(job.get("attempt_count") or 0) > 0
-        ),
+        "never_attempted": len(jobs) - attempted,
+        "previously_attempted": attempted,
         "needs_description": sum(
             1
             for job in jobs
@@ -1663,6 +1680,7 @@ def safe_posting_url_diagnostic(value: Any) -> str:
     from urllib.parse import parse_qsl, urlencode, urlsplit
     from src.verified_posting_identity import JOB_ID_QUERY_PARAMETERS
     try:
+        value = redact_lensa_url(value)
         parsed = urlsplit(str(value or ""))
         if parsed.scheme.casefold() not in {"http", "https"} or not parsed.hostname:
             return "<absent or malformed>"
@@ -2112,7 +2130,11 @@ def save_enrichment_attempt(
     official_resolution: OfficialJobResolutionResult | None = None,
     description_update: JobDescriptionResult | None = None,
     description_update_trusted: bool = False,
-) -> EnrichmentSaveOutcome:
+) -> EnrichmentSaveOutcome | None:
+    final_status = status or result.status
+    if final_status == POLICY_SKIPPED and official_resolution is None:
+        # No source request completed and no employer work ran.
+        return None
     identity_validation = _validate_official_identity_for_save(
         job, result, identity_validation, official_resolution,
     )
@@ -2120,7 +2142,6 @@ def save_enrichment_attempt(
         job.get("attempt_count") or 0
     )
 
-    final_status = status or result.status
     if (final_status == "enriched"
             and is_unsafe_linkedin_posting_redirect(
                 job.get("apply_url") or result.requested_url, result.final_url
@@ -2130,7 +2151,7 @@ def save_enrichment_attempt(
             "or different LinkedIn posting redirect"
         )
 
-    final_error = (
+    final_error = redact_lensa_urls_in_text(
         error_message
         if error_message is not None
         else result.error_message
@@ -2198,11 +2219,14 @@ def save_enrichment_attempt(
             ensure_attachment_table(connection)
         connection.execute("BEGIN TRANSACTION")
         try:
-            previous_official = connection.execute(
-                "SELECT official_url_status FROM job_enrichment_attempts WHERE record_key = ?",
+            previous_attempt = connection.execute(
+                "SELECT official_url_status, attempt_count FROM job_enrichment_attempts WHERE record_key = ?",
                 [job["record_key"]],
             ).fetchone()
-            previous_official_status = previous_official[0] if previous_official else None
+            previous_official_status = previous_attempt[0] if previous_attempt else None
+            attempt_count = previous_attempt_count + 1
+            if final_status == POLICY_SKIPPED:
+                attempt_count = int(previous_attempt[1] or 0) if previous_attempt else 0
             persisted_official_status = connection.execute(
                 """
                 INSERT OR REPLACE INTO job_enrichment_attempts (
@@ -2260,8 +2284,8 @@ def save_enrichment_attempt(
                 [
                     job["record_key"],
                     job["source"],
-                    result.requested_url,
-                    result.final_url,
+                    redact_lensa_url(result.requested_url),
+                    redact_lensa_url(result.final_url),
                     final_status,
                     result.http_status,
                     result.extraction_method,
@@ -2346,7 +2370,7 @@ def save_enrichment_attempt(
                     job.get("matched_prior_record_key"),
                     job.get("matched_prior_source"),
                     reused_description,
-                    previous_attempt_count + 1,
+                    attempt_count,
                 ],
             ).fetchone()[0]
 
@@ -2797,7 +2821,8 @@ def process_enrichment_job(
     from src.enrichment import retrieval_diagnostics
     retrieval_diagnostics.record(
         job, stage="source", url=job.get("apply_url"), result=source_result,
-        method="http_get" if needs_description else "stored_description",
+        method=("stored_description" if not needs_description else
+                "policy" if source_result.status == POLICY_SKIPPED else "http_get"),
         identity=(None if identity_validation is None else
                   ("accepted: " if identity_validation.accepted else "rejected: ")
                   + str(identity_validation.reason)),
@@ -3038,6 +3063,7 @@ def main() -> None:
         source=arguments.source,
         retry_failed=arguments.retry_failed,
         force=arguments.force,
+        lensa_cap=None if arguments.force or arguments.source else lensa_slot_cap("STANDALONE"),
     )
     jobs = queue_jobs[:arguments.limit]
 

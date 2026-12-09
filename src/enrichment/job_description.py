@@ -123,10 +123,23 @@ class JobDescriptionResult:
     posting_detail: str | None = None  # ATS posting-detail fallback outcome
 
 
+def policy_skipped_result(url: str, destination: str) -> JobDescriptionResult:
+    from src.enrichment.retrieval_policy import POLICY_SKIPPED, redact_lensa_url
+
+    return JobDescriptionResult(
+        requested_url=redact_lensa_url(url), final_url=destination,
+        status=POLICY_SKIPPED, http_status=None, extraction_method=None,
+        description="", word_count=0, error_message=f"Retrieval skipped by policy: {destination}",
+        access_signal=POLICY_SKIPPED,
+    )
+
+
 def create_http_client(
     timeout_seconds: float = 30.0,
 ) -> httpx.Client:
-    return httpx.Client(
+    from src.enrichment.retrieval_policy import protect_http_client
+
+    return protect_http_client(httpx.Client(
         follow_redirects=True,
         timeout=httpx.Timeout(
             timeout_seconds
@@ -147,7 +160,7 @@ def create_http_client(
                 "en-US,en;q=0.9"
             ),
         },
-    )
+    ))
 
 
 def normalize_description_text(
@@ -938,6 +951,10 @@ def fetch_job_description(
     *,
     timeout_seconds: float | None = None,
 ) -> JobDescriptionResult:
+    from src.enrichment.retrieval_policy import (
+        RetrievalPolicySkip, check_retrieval_url, protect_http_client,
+    )
+
     if not is_valid_http_url(url):
         return JobDescriptionResult(
             requested_url=url,
@@ -954,10 +971,15 @@ def fetch_job_description(
         )
 
     try:
+        check_retrieval_url(url)
+        protect_http_client(client)
         # Candidate requests use a short timeout; source/verified URLs keep their
         # existing default unless their caller explicitly opts in.
         response = (client.get(url) if timeout_seconds is None
                     else client.get(url, timeout=timeout_seconds))
+
+    except RetrievalPolicySkip as skip:
+        return policy_skipped_result(url, skip.destination)
 
     except httpx.TimeoutException:
         return JobDescriptionResult(

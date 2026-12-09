@@ -13,6 +13,7 @@ import os
 from dataclasses import dataclass, field
 
 from src.targeted_enrichment import plan_daily_enrichment, plan_recent_hidden_recovery
+from src.enrichment.capacity import lensa_slot_cap
 from src.drain_enrichment_backlog import RateLimitGuard
 from src.enrichment.official_job_resolver import PublicSearchCircuit
 
@@ -269,6 +270,7 @@ def load_daily_enrichment_plan(*, limit, minimum_words=80, source=None,
         retry_failed=retry_failed, force=False, resume_hash=resume_hash,
         deduplicate=False, inventory_only=True,
     )
+    lensa_cap = None if source else lensa_slot_cap("DAILY")
     if recent_hidden_days is not None:
         from src.repositories.recommendation_repository import load_all_jobs, prepare_job_display
         snapshot = load_all_jobs(resume_hash=resume_hash, for_session_snapshot=True)
@@ -277,11 +279,12 @@ def load_daily_enrichment_plan(*, limit, minimum_words=80, source=None,
         from src.ui.job_visibility import passes_source_trust_gate
         visible = [job for job in prepare_job_display(snapshot) if passes_source_trust_gate(job)]
         selected, stats = plan_recent_hidden_recovery(inventory, visible, limit,
-            days=recent_hidden_days, retry_failed=retry_failed, minimum_words=minimum_words)
+            days=recent_hidden_days, retry_failed=retry_failed, minimum_words=minimum_words,
+            lensa_cap=lensa_cap)
     else:
         selected, stats = plan_daily_enrichment(inventory, limit, retry_failed=retry_failed,
                                                minimum_words=minimum_words,
-                                               actionability_only=actionability_only)
+                                               actionability_only=actionability_only, lensa_cap=lensa_cap)
     for configured in load_sources():
         stats['pending_employer_by_source'].setdefault(configured['source_id'], 0)
         stats['pending_employer_all_new_by_source'].setdefault(configured['source_id'], 0)

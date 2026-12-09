@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import os
 import httpx
+from src.enrichment.retrieval_policy import protected_lensa_url
 
 SERPER_URL = "https://google.serper.dev/search"
 TAVILY_URL = "https://api.tavily.com/search"
@@ -103,6 +104,21 @@ def metric(client, provider, name):
     counters[name] = counters.get(name, 0) + 1
 
 
+def _search_hits(rows, url_field):
+    """Protected destinations stay as sanitized audit entries, never actionable URLs."""
+    audit = []
+    actionable = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        url = row.get(url_field, "")
+        protected = protected_lensa_url(url)
+        audit.append({"url": protected or url, "title": "" if protected else row.get("title", "")})
+        if isinstance(url, str) and url and not protected:
+            actionable.append(url)
+    return SearchResponse(tuple(dict.fromkeys(actionable)), len(rows), tuple(audit))
+
+
 def serper_search(query, client):
     key = os.environ.get("SERPER_API_KEY", "").strip()
     if not key:
@@ -146,12 +162,7 @@ def serper_search(query, client):
     organic = payload["organic"]
     if not organic:
         metric(client, "serper", "no_result_searches")
-    # Intentionally discard title, snippet, company and other identity hints.
-    urls = tuple(dict.fromkeys(row["link"] for row in organic
-                             if isinstance(row, dict) and isinstance(row.get("link"), str)))
-    audit = tuple({"url": row.get("link", ""), "title": row.get("title", "")}
-                  for row in organic if isinstance(row, dict))
-    output = SearchResponse(urls, len(organic), audit)
+    output = _search_hits(organic, "link")
     save_cached_response(client, "serper", query, output)
     return output
 
@@ -210,14 +221,6 @@ def tavily_search(query, client):
     hits = payload["results"]
     if not hits:
         metric(client, "tavily", "no_result_searches")
-    urls = tuple(dict.fromkeys(
-        item["url"] for item in hits
-        if isinstance(item, dict) and isinstance(item.get("url"), str)
-    ))
-    audit = tuple(
-        {"url": item.get("url", ""), "title": item.get("title", "")}
-        for item in hits if isinstance(item, dict)
-    )
-    output = SearchResponse(urls, len(hits), audit)
+    output = _search_hits(hits, "url")
     save_cached_response(client, "tavily", query, output)
     return output

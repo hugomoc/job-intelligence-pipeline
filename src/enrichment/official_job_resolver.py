@@ -36,6 +36,11 @@ from src.enrichment.job_description import (
     extract_job_description_from_html,
     fetch_job_description,
     is_valid_http_url,
+    policy_skipped_result,
+)
+from src.enrichment.retrieval_policy import (
+    POLICY_SKIPPED, blocked_destination, protect_http_client, protected_lensa_url, redact_lensa_url,
+    skipped_destination_may_be_posting,
 )
 from src.enrichment.job_identity import (
     JobIdentityValidation,
@@ -609,7 +614,9 @@ def search_candidates(
         for hit in response.untrusted_results:
             url = hit["url"]
             eligible = looks_like_official_or_ats_url(url, company)
-            audit.append({"title": hit["title"], "domain": hostname(url), "url": url,
+            protected = protected_lensa_url(url)
+            audit.append({"title": "" if protected else hit["title"],
+                          "domain": hostname(url), "url": protected or url,
                           "candidate": eligible,
                           "discovery_reason": "candidate-only; requires fetched posting identity" if eligible
                           else "non-official/non-ATS domain or no employer careers/job path"})
@@ -617,7 +624,10 @@ def search_candidates(
             healthy=True, search_results=response.result_count,
             organic_results=audit,
         )
-        record_search_diagnostic(job, provider=provider, query=query, urls=response.urls,
+        # Diagnostics list every result, including sanitized protected destinations.
+        returned = tuple(dict.fromkeys(hit["url"] for hit in response.untrusted_results
+                                       if isinstance(hit["url"], str) and hit["url"]))
+        record_search_diagnostic(job, provider=provider, query=query, urls=returned,
             selected_urls=[c.url for c in candidates], result_count=response.result_count,
             cache_hit=job['public_search_trace']['cache_hit'])
     else:
@@ -629,13 +639,20 @@ def search_candidates(
 async def fetch_dynamic_job_description_async(
     url: str,
 ) -> JobDescriptionResult:
+    if destination := blocked_destination(url):
+        return policy_skipped_result(url, destination)
     async with PlaywrightClient(timeout_ms=20_000) as browser:
         page = await browser.new_page()
-        response = await page.goto(
-            url,
-            wait_until="domcontentloaded",
-            timeout=30_000,
-        )
+        try:
+            response = await page.goto(
+                url,
+                wait_until="domcontentloaded",
+                timeout=30_000,
+            )
+        except Exception:
+            if browser.blocked_document_url:
+                return policy_skipped_result(url, browser.blocked_document_url)
+            raise
 
         try:
             await page.wait_for_load_state(
@@ -705,7 +722,7 @@ def _ats_posting_detail_fallback(candidate, client, result, incomplete):
     Identity, requisition and JD-quality checks still run on the result.
     """
     from dataclasses import replace as _with
-    if result.status in {"blocked", "invalid_url"} or (result.status == "fetch_error" and result.http_status):
+    if result.status in {"blocked", "invalid_url", POLICY_SKIPPED} or (result.status == "fetch_error" and result.http_status):
         return result
     from src.enrichment.ats.greenhouse import fetch_job_board_api_posting, greenhouse_posting_scope
     from src.verified_posting_identity import verified_posting_key_from_url
@@ -766,6 +783,9 @@ def fetch_candidate_description(
 
     if dynamic_result is None:
         return _with(result, browser_fallback="attempted: browser unavailable or failed")
+
+    if dynamic_result.status == POLICY_SKIPPED:
+        return _with(dynamic_result, browser_fallback="stopped: destination skipped by policy")
 
     if dynamic_result.status == "enriched":
         return _with(dynamic_result, browser_fallback="attempted: rendered description used")
@@ -1008,6 +1028,8 @@ def _resolve_from_candidates(
     verified_jobs: list[VerifiedOfficialJob] = []
     blocked_count = 0
     skipped_count = 0
+    policy_skips = 0
+    unchecked_postings = 0
     blocked_hosts: set[str] = set()
     last_rejection_reason: str | None = None
 
@@ -1029,7 +1051,7 @@ def _resolve_from_candidates(
             skipped_count += 1
             timing["blocked_host_skips"] = timing.get("blocked_host_skips", 0) + 1
             job["candidate_validation_trace"].append({
-                "url": candidate.url, "accepted": False,
+                "url": redact_lensa_url(candidate.url), "accepted": False,
                 "fetch_status": "skipped_blocked_host",
                 "reason": "another URL on this host was blocked for this job",
                 "elapsed_ms": 0,
@@ -1061,6 +1083,16 @@ def _resolve_from_candidates(
             timing.get("candidate_fetch_ms", 0) + elapsed_ms, 1
         )
         timing["candidate_fetches"] = timing.get("candidate_fetches", 0) + 1
+        if result.status == POLICY_SKIPPED:
+            policy_skips += 1
+            possible_posting = skipped_destination_may_be_posting(result.final_url)
+            unchecked_postings += possible_posting
+            job["candidate_validation_trace"].append({
+                "url": redact_lensa_url(candidate.url), "final_url": result.final_url,
+                "accepted": False, "fetch_status": POLICY_SKIPPED, "elapsed_ms": elapsed_ms,
+                "reason": result.error_message, "potential_posting": possible_posting,
+            })
+            continue
         if result.status == "blocked":
             job["candidate_validation_trace"].append({"url": candidate.url, "accepted": False,
                 "fetch_status": result.status, "elapsed_ms": elapsed_ms,
@@ -1128,14 +1160,18 @@ def _resolve_from_candidates(
             resolved_title=None, resolved_company=None, resolved_location=None,
         )
 
-    if verified_jobs and skipped_count:
+    if verified_jobs and (unchecked_postings or skipped_count):
         # Do not promote a match when another potentially competing posting
-        # was skipped rather than actually fetched and checked.
+        # was skipped rather than actually fetched and checked. A known
+        # non-posting destination cannot compete.
         return OfficialJobResolutionResult(
             status=OFFICIAL_SEARCH_DEFERRED, official_job_url=None,
             official_url_source=source, official_url_resolved_at=now_utc(),
             official_url_confidence=None,
-            official_url_validation_reason="potential competing posting skipped on blocked host",
+            official_url_validation_reason=(
+                "candidate retrieval skipped by policy"
+                if unchecked_postings else "potential competing posting skipped on blocked host"
+            ),
             resolved_title=None, resolved_company=None, resolved_location=None,
         )
 
@@ -1179,17 +1215,18 @@ def _resolve_from_candidates(
         )
 
     return OfficialJobResolutionResult(
-        status=(OFFICIAL_INSUFFICIENT_IDENTITY if last_rejection_reason
+        status=(OFFICIAL_INSUFFICIENT_IDENTITY if unchecked_postings or (last_rejection_reason
                 and "independent same-posting proof unavailable" in last_rejection_reason
-                and "resolved title missing" not in last_rejection_reason
+                and "resolved title missing" not in last_rejection_reason)
                 else OFFICIAL_NOT_FOUND),
         official_job_url=None,
         official_url_source=source,
         official_url_resolved_at=now_utc(),
         official_url_confidence=None,
         official_url_validation_reason=(
-            last_rejection_reason
-            or "official candidates did not validate as the same job"
+            ("candidate retrieval skipped by policy" if unchecked_postings else last_rejection_reason)
+            or ("non-posting destination skipped by policy" if policy_skips
+                else "official candidates did not validate as the same job")
         ),
         resolved_title=None,
         resolved_company=None,
@@ -1203,6 +1240,7 @@ def resolve_official_job(
     search_circuit: PublicSearchCircuit | None = None,
 ) -> OfficialJobResolutionResult:
     """Discover direct ATS postings first, under a cooperative per-job budget."""
+    protect_http_client(client)
     timing = job.setdefault("enrichment_timing", {})
     deadline = time.monotonic() + OFFICIAL_RESOLUTION_BUDGET_SECONDS
     from src.enrichment.employer_careers import discover_employer_candidates, excluded_corporate_lead

@@ -47,6 +47,7 @@ class PlaywrightClient:
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
+        self.blocked_document_url: str | None = None
 
     async def __aenter__(self) -> PlaywrightClient:
         await self.start()
@@ -61,11 +62,15 @@ class PlaywrightClient:
         await self.close()
 
     async def start(self) -> None:
+        from src.enrichment.retrieval_policy import blocked_destination
+
         self._playwright = await async_playwright().start()
         self._browser = await self._playwright.chromium.launch(
             headless=self.headless,
         )
+        await self._protect_redirects()
         self._context = await self._browser.new_context(
+            service_workers="block",
             viewport={
                 "width": 1440,
                 "height": 1000,
@@ -79,6 +84,13 @@ class PlaywrightClient:
             ),
         )
         self._context.set_default_timeout(self.timeout_ms)
+        # Context routing also catches the first request in frames and popups.
+        async def block(route, request):
+            if request.resource_type == "document":
+                self.blocked_document_url = blocked_destination(request.url)
+            await route.abort()
+
+        await self._context.route(lambda url: blocked_destination(url) is not None, block)
 
     async def new_page(self) -> Page:
         if self._context is None:
@@ -88,6 +100,28 @@ class PlaywrightClient:
         page.set_default_timeout(self.timeout_ms)
 
         return page
+
+    async def _protect_redirects(self) -> None:
+        from src.enrichment.retrieval_policy import blocked_destination
+
+        # Playwright route handlers alone cover only the first hop of an HTTP
+        # redirect. Pause at Chromium's request stage before each destination.
+        # A browser-level session is armed before any page exists, so popups
+        # and frames are covered from their first request.
+        session = await self._browser.new_browser_cdp_session()
+
+        async def before_request(event):
+            params = {"requestId": event["requestId"]}
+            destination = blocked_destination(event["request"]["url"])
+            if destination:
+                if event.get("resourceType") == "Document":
+                    self.blocked_document_url = destination
+                await session.send("Fetch.failRequest", dict(params, errorReason="BlockedByClient"))
+            else:
+                await session.send("Fetch.continueRequest", params)
+
+        session.on("Fetch.requestPaused", before_request)
+        await session.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
 
     async def close(self) -> None:
         if self._context is not None:
