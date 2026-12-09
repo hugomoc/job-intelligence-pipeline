@@ -341,6 +341,7 @@ def run_description_enrichment(
                 max_seconds=max_seconds,
                 search_circuit=circuit,
                 rate_limit_guard=guard,
+                route="recent-hidden enrichment" if recent_hidden_days is not None else "daily enrichment",
             )
 
         from src.enrichment.public_search import provider_metrics

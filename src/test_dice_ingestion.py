@@ -586,16 +586,15 @@ def test_different_native_ids_with_identical_fields_stay_separate_cards():
         assert ingest([single_card_with_new_id(1)]) == (1, 0, 0)
         # Separate postings: separate exact identities and cards, even though the fingerprint matches.
         assert measure() == {"raw": 6, "record_keys": 6, "exact_groups": 6, "fingerprints": 5, "cards": 6,
-                             "new_cards": 6, "default_view": 2, "statuses": ["new"] * 6, "queue": 5}
-        # Existing main limitation: the enrichment queue also skips a same-fingerprint row in one run, so the
-        # second posting is deferred to the next run (it is not merged or dropped).
+                             "new_cards": 6, "default_view": 2, "statuses": ["new"] * 6, "queue": 6}
+        # Distinct exact postings remain independently eligible despite identical fingerprints.
         pages = {posting["apply_url"]: dice_posting_page(posting) for posting in DECEMBER_4}
         pages[SYNTHETIC_DICE_URL] = dice_posting_page(DECEMBER_4[1])
         first, second = [], []
         run_enrichment(pages, first)
         run_enrichment(pages, second)
         pair = {DECEMBER_4[1]["apply_url"], SYNTHETIC_DICE_URL}
-        assert len(pair & set(first)) == 1 and pair & set(second) == pair - set(first)
+        assert pair <= set(first) and not (pair & set(second))
         assert all(description and "data pipelines" in description
                    for (description,) in query("SELECT description FROM raw_jobs"))
 
@@ -618,8 +617,8 @@ def test_repeated_native_id_inherits_the_existing_exact_posting_status():
             assert (before["cards"], before["new_cards"]) == (5, 5 - hidden), status
             assert (after["raw"], after["exact_groups"], after["cards"], after["new_cards"]) == (
                 10, 5, 5, 5 - hidden), status
-            # Existing main behaviour: Applied/Removed postings remain eligible for automatic enrichment.
-            assert (before["queue"], after["queue"]) == (5, 5), status
+            # Safely handled exact postings are excluded from automatic enrichment.
+            assert (before["queue"], after["queue"]) == (5 - hidden, 5 - hidden), status
 
 
 def test_removed_posting_does_not_hide_a_different_native_id_with_identical_fields():

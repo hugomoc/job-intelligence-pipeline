@@ -49,7 +49,7 @@ def select_targeted_retries(jobs):
         bool(j.get('needs_review')),
         j.get('official_url_status') == 'SEARCH_DEFERRED',
     ), reverse=True):
-        key = job.get('exact_posting_key') or job['record_key']
+        key = job.get('application_status_group') or job.get('exact_posting_key') or job['record_key']
         selected.setdefault(key, job)
     return list(selected.values())
 
@@ -57,10 +57,14 @@ def select_targeted_retries(jobs):
 def processing_groups(jobs):
     """Exact aliases first, then only unambiguous trusted identity merging."""
     exact_groups = {}
-    for original in jobs:
-        key = original.get('exact_posting_key') or original['record_key']
-        exact_groups.setdefault(key, []).append(original)
     groups = {}
+    for original in jobs:
+        if group := original.get('application_status_group'):
+            groups.setdefault(group, []).append(original)
+        else:
+            # Keep the pure selector's existing in-memory caller contract.
+            key = original.get('exact_posting_key') or original['record_key']
+            exact_groups.setdefault(key, []).append(original)
     for exact_key, members in exact_groups.items():
         keys = {association_scope(j) for j in members} - {''}
         # Exact aliases stay together even when only ONE email occurrence has
@@ -131,7 +135,8 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
         classification = classify_job_title(job.get('title'))
         if not trusted_key(job):
             all_new_pending_sources[str(job.get('source') or 'unknown')] += 1
-        conflicting_identity = len({association_scope(j) for j in members} - {''}) > 1
+        conflicting_identity = (not job.get('application_status_group')
+                                and len({association_scope(j) for j in members} - {''}) > 1)
         relevant = (not conflicting_identity
                     and classification.category in {'STRONG_MATCH', 'POSSIBLE_MATCH'}
                     and classification.matched_pattern is not None

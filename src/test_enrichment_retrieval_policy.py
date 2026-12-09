@@ -289,7 +289,7 @@ def test_targeted_cli_counts_probes_in_its_own_cap(monkeypatch, tmp_path, drain_
     monkeypatch.setattr(retry_targeted_enrichment, "process_one", process)
     probed = []
 
-    def probe(jobs, _client):
+    def probe(jobs, _client, *, handled_skips=None):
         probed.extend(_ids(jobs)[:2])
         return True, [{"record_key": key} for key in probed]
     monkeypatch.setattr(retry_targeted_enrichment, "probe_search", probe)
