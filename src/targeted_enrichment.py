@@ -1,4 +1,5 @@
 """Select first attempts and transient retries using the shared target-role rules."""
+from src.enrichment.capacity import select_with_lensa_cap
 from src.job_title_filter import classify_job_title
 from src.repositories.recommendation_repository import description_state, job_age_days
 
@@ -70,7 +71,7 @@ def processing_groups(jobs):
 
 
 def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, now=None,
-                          actionability_only=False):
+                          actionability_only=False, lensa_cap=None):
     """One exact-identity queue for execution and diagnostics; no I/O.
 
     Employer verification is independent of description retrieval. Historical
@@ -81,8 +82,8 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
     from collections import Counter
     from datetime import datetime, timezone
     from src.actionability import trusted_key, is_fit_recommended
-    from src.enrich_jobs import (needs_description_enrichment, needs_official_resolution,
-                                FAILED_STATUSES, official_retry_cutoff, as_utc_datetime)
+    from src.enrich_jobs import (needs_description_enrichment, needs_official_resolution, policy_skip_cooling,
+                                RETRYABLE_DESCRIPTION_STATUSES, official_retry_cutoff, as_utc_datetime)
 
     if limit < 0:
         raise ValueError('Batch limit cannot be negative')
@@ -149,14 +150,16 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
         # statuses qualify; unknown historical statuses are not broad retries.
         employer_first = official_due and (not status or status == 'FOUND_VERIFIED')
         historical = official_due and targeted_retry(schedule, include_employer=pending, now=now)
-        description_due = (relevant_missing_jd(job)
-                           and needs_description_enrichment(job, minimum_words, True))
+        # The planner applies the policy-skip cooldown once, so it is also reported.
+        description_wanted = (relevant_missing_jd(job) and needs_description_enrichment(
+            job, minimum_words, True, now=now, apply_policy_cooldown=False))
+        description_due = description_wanted and not policy_skip_cooling(latest, now)
         last_attempt = as_utc_datetime(latest.get('previous_attempted_at'))
         description_retry = (description_due and attempted and bool(trusted_key(job))
-                             and latest.get('previous_status') in FAILED_STATUSES
+                             and latest.get('previous_status') in RETRYABLE_DESCRIPTION_STATUSES
                              and (last_attempt is None or last_attempt <= official_retry_cutoff(now)))
-        if (description_due and attempted and trusted_key(job)
-                and latest.get('previous_status') in FAILED_STATUSES
+        if (description_wanted and attempted and trusted_key(job)
+                and latest.get('previous_status') in RETRYABLE_DESCRIPTION_STATUSES
                 and last_attempt is not None and last_attempt > official_retry_cutoff(now)
                 and not cooling):
             stats['cooldown'] += 1
@@ -209,7 +212,7 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
     for index in range(max(len(fresh), len(retries))):
         if index < len(fresh): ordered.append(fresh[index])
         if index < len(retries): ordered.append(retries[index])
-    selected = ordered[:limit]
+    selected = select_with_lensa_cap(ordered, limit, lensa_cap)
     stats.update(runnable=len(candidates), selected=len(selected),
                  pending_employer_by_source=dict(sorted(pending_sources.items())),
                  pending_employer_all_new_by_source=dict(sorted(all_new_pending_sources.items())),
@@ -218,7 +221,7 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
 
 
 def plan_recent_hidden_recovery(jobs, visible_jobs, limit, *, days=5, now=None,
-                                retry_failed=True, minimum_words=80):
+                                retry_failed=True, minimum_words=80, lensa_cap=None):
     """Pure scoped recovery plan. No historical visibility is inferred.
 
     Hidden means absent from the unrestricted All view now, not merely absent
@@ -259,7 +262,7 @@ def plan_recent_hidden_recovery(jobs, visible_jobs, limit, *, days=5, now=None,
         discovery[key] = first
     inventory = [j for members in hidden.values() for j in members]
     runnable, stats = plan_daily_enrichment(inventory, len(inventory),
-        retry_failed=retry_failed, minimum_words=minimum_words, now=now)
+        retry_failed=retry_failed, minimum_words=minimum_words, now=now, lensa_cap=None)
     # A group attribution is for accounting only, not a source quota or filter.
     record_group = {j['record_key']: key for key, members in hidden.items() for j in members}
     pending_records = []
@@ -279,7 +282,7 @@ def plan_recent_hidden_recovery(jobs, visible_jobs, limit, *, days=5, now=None,
         counts['activity_checks_due'] += relevant and activity_check_due(representative, now=now)
         counts['cooldown'] += item_stats['cooldown'] > 0
     runnable.sort(key=lambda j: (-discovery[record_group[j['record_key']]].timestamp(), str(j['record_key'])))
-    selected = runnable[:limit]
+    selected = select_with_lensa_cap(runnable, limit, lensa_cap)
     selected_groups = {record_group[j['record_key']] for j in selected}
     scope = tuple(sorted(j['record_key'] for key in selected_groups for j in hidden[key]))
     for row in runnable:

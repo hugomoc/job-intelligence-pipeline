@@ -6,6 +6,7 @@ and browser cleanup are controlled consistently from environment variables.
 
 from __future__ import annotations
 
+import logging
 import os
 from types import TracebackType
 
@@ -47,6 +48,7 @@ class PlaywrightClient:
         self._playwright: Playwright | None = None
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
+        self.blocked_document_url: str | None = None
 
     async def __aenter__(self) -> PlaywrightClient:
         await self.start()
@@ -58,14 +60,27 @@ class PlaywrightClient:
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        await self.close()
+        await self.close(error=exc)
 
     async def start(self) -> None:
+        try:
+            await self._start()
+        except BaseException as error:
+            # A failed or cancelled start must not leave the Playwright driver
+            # or an unguarded browser running; the original error is re-raised.
+            await self.close(error=error)
+            raise
+
+    async def _start(self) -> None:
+        from src.enrichment.retrieval_policy import blocked_destination
+
         self._playwright = await async_playwright().start()
         self._browser = await self._playwright.chromium.launch(
             headless=self.headless,
         )
+        await self._protect_redirects()
         self._context = await self._browser.new_context(
+            service_workers="block",
             viewport={
                 "width": 1440,
                 "height": 1000,
@@ -79,6 +94,13 @@ class PlaywrightClient:
             ),
         )
         self._context.set_default_timeout(self.timeout_ms)
+        # Context routing also catches the first request in frames and popups.
+        async def block(route, request):
+            if request.resource_type == "document":
+                self.blocked_document_url = blocked_destination(request.url)
+            await route.abort()
+
+        await self._context.route(lambda url: blocked_destination(url) is not None, block)
 
     async def new_page(self) -> Page:
         if self._context is None:
@@ -89,15 +111,50 @@ class PlaywrightClient:
 
         return page
 
-    async def close(self) -> None:
-        if self._context is not None:
-            await self._context.close()
-            self._context = None
+    async def _protect_redirects(self) -> None:
+        from src.enrichment.retrieval_policy import blocked_destination
 
-        if self._browser is not None:
-            await self._browser.close()
-            self._browser = None
+        # Playwright route handlers alone cover only the first hop of an HTTP
+        # redirect. Pause at Chromium's request stage before each destination.
+        # A browser-level session is armed before any page exists, so popups
+        # and frames are covered from their first request.
+        session = await self._browser.new_browser_cdp_session()
 
-        if self._playwright is not None:
-            await self._playwright.stop()
-            self._playwright = None
+        async def before_request(event):
+            params = {"requestId": event["requestId"]}
+            destination = blocked_destination(event["request"]["url"])
+            if destination:
+                if event.get("resourceType") == "Document":
+                    self.blocked_document_url = destination
+                await session.send("Fetch.failRequest", dict(params, errorReason="BlockedByClient"))
+            else:
+                await session.send("Fetch.continueRequest", params)
+
+        session.on("Fetch.requestPaused", before_request)
+        await session.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
+
+    async def close(self, error: BaseException | None = None) -> None:
+        """Attempt every cleanup step even if an earlier one fails.
+
+        Cleanup failures are attached to an existing ``error`` as notes and
+        logged; otherwise they are raised after all steps have been attempted.
+        """
+        failures = []
+        for name, release in (("_context", "close"), ("_browser", "close"), ("_playwright", "stop")):
+            resource = getattr(self, name)
+            setattr(self, name, None)
+            if resource is None:
+                continue
+            try:
+                await getattr(resource, release)()
+            except Exception as failure:  # cancellation still propagates
+                failures.append(failure)
+        if failures and error is not None:
+            for failure in failures:
+                note = f"PlaywrightClient cleanup also failed: {failure!r}"
+                error.add_note(note)
+                logging.getLogger(__name__).warning(note)
+        elif len(failures) == 1:
+            raise failures[0]
+        elif failures:
+            raise ExceptionGroup("PlaywrightClient cleanup failed", failures)
