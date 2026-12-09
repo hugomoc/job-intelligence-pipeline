@@ -79,10 +79,13 @@ def discover_ats_candidates(
             platforms=list(known[1]['platforms'])))
         return []
 
+    # Discovery only: tenant slugs are guessed from the normalized search name.
+    from src.enrichment.official_job_resolver import discovery_company_name
+    probe_job = dict(job, company_name=discovery_company_name(job))
     for adapter in ADAPTERS:
         try:
             adapter_candidates = adapter.discover_candidates(
-                job=job,
+                job=probe_job,
                 client=client,
             )
         except Exception:

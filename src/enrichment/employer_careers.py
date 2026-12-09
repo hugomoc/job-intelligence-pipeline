@@ -575,6 +575,16 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
             root_sources = dict.fromkeys(leads, 'search_lead')
             # A hostname supplied as the company name is a lead that still
             # requires a published careers link and corroborating inventory.
+            # Discovery only: roots guessed from the normalized search name come
+            # first. They are not independent roots, so they can never attest
+            # ownership or be admitted; brand confirmation keeps the stored name.
+            from src.enrichment.company_search_name import search_company_name
+            search_name = search_company_name(company)
+            if search_name and normalize_company_name(search_name) != key:
+                root_sources.update({root: 'search_name' for root in corporate_roots(search_name)
+                                     if root not in root_sources})
+            # Independent generation from the stored name overrides any lead or
+            # search-name label for the same root.
             root_sources.update({
                 root: 'company_domain_hint' if root == domain_hint else 'generated'
                 for root in corporate_roots(company)

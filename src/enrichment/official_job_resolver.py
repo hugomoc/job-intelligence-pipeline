@@ -327,6 +327,13 @@ def ats_type_for_url(url: str) -> str | None:
     return None
 
 
+def discovery_company_name(job: dict) -> str:
+    """The normalized search name for guesses and queries; the stored name is unchanged."""
+    from src.enrichment.company_search_name import search_company_name
+    stored = str(job.get("company_name") or "").strip()
+    return search_company_name(stored) or stored
+
+
 def company_domain_tokens(company_name: str | None) -> set[str]:
     normalized = normalize_company_name(company_name)
 
@@ -436,7 +443,7 @@ def record_search_diagnostic(job, *, provider, query, urls=(), selected_urls=(),
     seen = set()
     decisions = []
     for url in urls:
-        accepted, reason = discovery_url_decision(url, job.get('company_name'))
+        accepted, reason = discovery_url_decision(url, discovery_company_name(job))
         if url in seen:
             reason = 'duplicate_result'
         elif accepted and url not in selected:
@@ -522,7 +529,7 @@ def duckduckgo_candidates(
     client: httpx.Client,
 ) -> list[OfficialJobCandidate]:
     title = str(job.get("title") or "").strip()
-    company = str(job.get("company_name") or "").strip()
+    company = discovery_company_name(job)
 
     if not title or not company:
         return []
@@ -588,7 +595,8 @@ def search_candidates(
         "healthy": False, "candidates": 0,
     }
     title = str(job.get("title") or "").strip()
-    company = str(job.get("company_name") or "").strip()
+    # Discovery only: queries and result filtering use the normalized search name.
+    company = discovery_company_name(job)
     if not title or not company:
         return []
     if provider == "duckduckgo":
