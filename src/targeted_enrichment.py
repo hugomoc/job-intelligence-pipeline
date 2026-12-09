@@ -1,4 +1,7 @@
 """Select first attempts and transient retries using the shared target-role rules."""
+from datetime import datetime, time, timezone
+from zoneinfo import ZoneInfo
+
 from src.enrichment.capacity import select_with_lensa_cap
 from src.job_title_filter import classify_job_title
 from src.posting_association import association_scope
@@ -7,6 +10,8 @@ from src.repositories.recommendation_repository import description_state, job_ag
 # Deferred employer-lookup retries for postings first discovered this recently
 # are ordered ahead of older retries (newest first). Eligibility is unchanged.
 RECENT_RETRY_DAYS = 14
+# "Newly ingested": first discovered within this window and never attempted.
+NEW_POSTING_HOURS = 48
 
 
 def relevant_missing_jd(job):
@@ -81,6 +86,54 @@ def _unhandled_members(members):
     return []
 
 
+def _representative(members):
+    """Keep a usable JD and authoritative identity when an exact posting has
+    several email occurrences. Only scheduling state is shared otherwise."""
+    from src.actionability import trusted_key
+    from src.enrich_jobs import as_utc_datetime
+    oldest = datetime.min.replace(tzinfo=timezone.utc)
+    return max(members, key=lambda j: (
+        bool(trusted_key(j)), description_state(j) == 'FULL_JD',
+        as_utc_datetime(j.get('description_updated_at')) or oldest,
+        as_utc_datetime(j.get('previous_attempted_at')) or oldest,
+        str(j.get('record_key') or '')))
+
+
+def _relevant_posting(job, members):
+    """Target-role relevance shared by the queue and fresh-coverage reporting."""
+    classification = classify_job_title(job.get('title'))
+    conflicting_identity = (not job.get('application_status_group')
+                            and len({association_scope(j) for j in members} - {''}) > 1)
+    return (not conflicting_identity
+            and classification.category in {'STRONG_MATCH', 'POSSIBLE_MATCH'}
+            and classification.matched_pattern is not None
+            and not job.get('critical_skill_gaps'))
+
+
+FRESH_TIMEZONE = ZoneInfo("America/Los_Angeles")
+
+
+def fresh_cohort(jobs, *, now=None):
+    """Today's (Pacific Time) new relevant postings: {posting key: member record keys}.
+
+    One entry per exact posting (the queue's own identity grouping), fresh by the
+    earliest discovery of any member, with the queue's effective application
+    status and relevance rules. Unknown discovery dates are never fresh.
+    """
+    from src.enrich_jobs import as_utc_datetime
+    reference = as_utc_datetime(now) or datetime.now(timezone.utc)
+    day_start = datetime.combine(reference.astimezone(FRESH_TIMEZONE).date(), time.min, tzinfo=FRESH_TIMEZONE)
+    cohort = {}
+    for key, members in processing_groups(jobs).items():
+        discovered = [as_utc_datetime(j.get('discovered_at')) for j in members]
+        if any(d is None for d in discovered) or min(discovered) < day_start:
+            continue
+        unhandled = _unhandled_members(members)
+        if unhandled and _relevant_posting(_representative(unhandled), members):
+            cohort[str(key)] = tuple(sorted(str(j['record_key']) for j in members))
+    return cohort
+
+
 def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, now=None,
                           actionability_only=False, lensa_cap=None):
     """One exact-identity queue for execution and diagnostics; no I/O.
@@ -94,6 +147,7 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
     from datetime import datetime, timezone
     from src.actionability import trusted_key, is_fit_recommended
     from src.enrich_jobs import (needs_description_enrichment, needs_official_resolution, policy_skip_cooling,
+                                confirmed_expired,
                                 RETRYABLE_DESCRIPTION_STATUSES, official_retry_cutoff, as_utc_datetime)
 
     if limit < 0:
@@ -102,7 +156,7 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
     groups = processing_groups(jobs)
     stats = dict(inventory=len(groups), fresh_description=0, eligible_deferred_retries=0,
                  employer_verification_pending=0, full_jd_employer_pending=0,
-                 fit_recommended_employer_pending=0, cooldown=0, excluded=0,
+                 fit_recommended_employer_pending=0, cooldown=0, excluded=0, expired=0,
                  retry_disabled=0, runnable=0, selected=0)
     pending_sources = Counter({str(j.get('source') or 'unknown'): 0 for j in jobs})
     all_new_pending_sources = pending_sources.copy()
@@ -113,13 +167,7 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
         if not unhandled:
             stats['excluded'] += 1
             continue
-        # Keep a usable JD and authoritative identity when an exact posting has
-        # several email occurrences. Only scheduling state is shared otherwise.
-        job = dict(max(unhandled, key=lambda j: (
-            bool(trusted_key(j)), description_state(j) == 'FULL_JD',
-            as_utc_datetime(j.get('description_updated_at')) or oldest,
-            as_utc_datetime(j.get('previous_attempted_at')) or oldest,
-            str(j.get('record_key') or ''))))
+        job = dict(_representative(unhandled))
         latest = max(members, key=lambda j: (
             as_utc_datetime(j.get('previous_attempted_at')) or oldest,
             as_utc_datetime(j.get('official_url_resolved_at')) or oldest))
@@ -127,6 +175,10 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
         # old posting look recent. Any unknown alias date means unknown.
         discovered = [as_utc_datetime(j.get('discovered_at')) for j in members]
         first_discovered = None if any(d is None for d in discovered) else min(discovered)
+        # A 404/closed signal on the source URL or verified posting ends automatic retry.
+        if any(confirmed_expired(member) for member in members):
+            stats['expired'] += 1
+            continue
         schedule = dict(job)
         if not trusted_key(job):
             for field in ('official_url_status', 'official_url_source',
@@ -135,12 +187,7 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
         classification = classify_job_title(job.get('title'))
         if not trusted_key(job):
             all_new_pending_sources[str(job.get('source') or 'unknown')] += 1
-        conflicting_identity = (not job.get('application_status_group')
-                                and len({association_scope(j) for j in members} - {''}) > 1)
-        relevant = (not conflicting_identity
-                    and classification.category in {'STRONG_MATCH', 'POSSIBLE_MATCH'}
-                    and classification.matched_pattern is not None
-                    and not job.get('critical_skill_gaps')
+        relevant = (_relevant_posting(job, members)
                     and (not job.get('has_current_complete_ai_assessment') or is_fit_recommended(job)))
         if not relevant:
             stats['excluded'] += 1
@@ -199,6 +246,7 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
                    daily_queue_kind=('fresh_description' if fresh_description else
                                      'deferred_retry' if historical else 'employer_first'),
                    daily_queue_last_attempt=latest.get('previous_attempted_at'),
+                   daily_queue_attempted=attempted,
                    daily_queue_first_discovered_at=first_discovered,
                    exact_posting_key=job.get('exact_posting_key') or job['record_key'])
         candidates.append(job)
@@ -220,24 +268,40 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
         if first is not None and recent_cutoff <= first <= reference:
             return (0, -first.timestamp(), *priority(j))
         return (1, 0.0, *priority(j))
-    # P1c-1: complete matched-but-unverified jobs are kept out of the two lanes
-    # and only fill slots no other runnable job needs, so the order of every
-    # other candidate is exactly what it would be without them.
+    new_cutoff = reference - timedelta(hours=NEW_POSTING_HOURS)
+
+    def tier(j):
+        first = j.get('daily_queue_first_discovered_at')
+        if first is None or not recent_cutoff <= first <= reference:
+            return 4  # historical backlog, including unknown discovery dates
+        if not j.get('daily_queue_attempted') and first >= new_cutoff:
+            return 1  # newly ingested, never attempted
+        return 3 if j['daily_queue_kind'] == 'deferred_retry' else 2
+
+    def tier_order(j):
+        t = tier(j)
+        if t in (2, 3):  # recent tiers: newest discovery first
+            return (t, -j['daily_queue_first_discovered_at'].timestamp(), *priority(j))
+        return (t, 0.0, *priority(j))
+    # P1c-1: complete matched-but-unverified jobs are kept out of the tiers and
+    # only fill slots no other runnable job needs, so the order of every other
+    # candidate is exactly what it would be without them.
     from src.enrich_jobs import is_complete_matched_job
     backfill = sorted((j for j in candidates if is_complete_matched_job(j)), key=retry_priority)
-    lanes = [j for j in candidates if not is_complete_matched_job(j)]
-    fresh = sorted((j for j in lanes if j['daily_queue_kind'] != 'deferred_retry'), key=priority)
-    retries = sorted((j for j in lanes if j['daily_queue_kind'] == 'deferred_retry'), key=retry_priority)
-    ordered = []
-    for index in range(max(len(fresh), len(retries))):
-        if index < len(fresh): ordered.append(fresh[index])
-        if index < len(retries): ordered.append(retries[index])
+    # Strict priority within ONE final bound (the per-run limit is unchanged):
+    # 1 new never-attempted, 2 recent unresolved, 3 recent retryable failures,
+    # 4 historical backlog.
+    ordered = sorted((j for j in candidates if not is_complete_matched_job(j)), key=tier_order)
+    for j in ordered:
+        j['daily_queue_tier'] = tier(j)
     ordered.extend(backfill)
     selected = select_with_lensa_cap(ordered, limit, lensa_cap)
     stats.update(runnable=len(candidates), selected=len(selected),
                  pending_employer_by_source=dict(sorted(pending_sources.items())),
                  pending_employer_all_new_by_source=dict(sorted(all_new_pending_sources.items())),
-                 selected_by_source=dict(sorted(Counter(j['source'] for j in selected).items())))
+                 selected_by_source=dict(sorted(Counter(j['source'] for j in selected).items())),
+                 selected_by_tier=dict(sorted(Counter(j.get('daily_queue_tier', 'backfill') for j in selected).items(),
+                                              key=lambda item: str(item[0]))))
     return selected, stats
 
 

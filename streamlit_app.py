@@ -1093,6 +1093,10 @@ if enrich_descriptions_clicked or (run_daily_clicked and ingestion_succeeded):
                 f"{enrichment_result.needs_official_resolution}"
             )
             st.write(f"Descriptions updated: {enrichment_result.descriptions_updated}")
+            recovery_rate = (enrichment_result.descriptions_updated / enrichment_result.jobs_processed
+                             if enrichment_result.jobs_processed else None)
+            st.write("Recovery rate: " + ("n/a" if recovery_rate is None else f"{recovery_rate:.0%}")
+                     + f"; policy-skipped: {enrichment_result.policy_skipped}")
             if enrichment_result.source_outcomes:
                 st.dataframe([
                     {"Source": source, "Processed": counts["jobs_processed"],

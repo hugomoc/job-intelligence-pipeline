@@ -724,7 +724,7 @@ def test_monzo_historical_lensa_record_resolves_official_url_without_refetching_
         def forbidden_fetch(*args, **kwargs):
             raise AssertionError("Lensa page should not be refetched")
 
-        def fake_resolve(job: dict, client: httpx.Client):
+        def fake_resolve(job: dict, client: httpx.Client, **kwargs):
             description_result = JobDescriptionResult(
                 requested_url=GREENHOUSE_MONZO_URL,
                 final_url=GREENHOUSE_MONZO_URL,
@@ -1197,7 +1197,7 @@ def test_glassdoor_blocked_page_uses_verified_official_description() -> None:
         job = selected_jobs()[0]
         original_resolve = enrich_jobs.resolve_official_job
 
-        def fake_resolve_official_job(job, client):
+        def fake_resolve_official_job(job, client, **kwargs):
             # P1c-2 4C: the chain is admitted, as discovery does before a save.
             admit_chain_to_registry(ownership_proof("Example Co", "https://boards.greenhouse.io/example", "https://boards.greenhouse.io/example/jobs/123"), "Example Co")
             return OfficialJobResolutionResult(
@@ -1276,7 +1276,7 @@ def test_glassdoor_blocked_without_official_match_stays_unscored() -> None:
         job = selected_jobs()[0]
         original_resolve = enrich_jobs.resolve_official_job
 
-        def fake_resolve_official_job(job, client):
+        def fake_resolve_official_job(job, client, **kwargs):
             return OfficialJobResolutionResult(
                 status=OFFICIAL_NOT_FOUND,
                 official_job_url=None,
@@ -1712,7 +1712,7 @@ def test_historical_candidate_page_alone_does_not_verify_source() -> None:
             "single_candidate_needs_verification"
         )
 
-        def fake_resolve(job: dict, client: httpx.Client):
+        def fake_resolve(job: dict, client: httpx.Client, **kwargs):
             return OfficialJobResolutionResult(
                 status=OFFICIAL_NOT_FOUND,
                 official_job_url=None,

@@ -187,6 +187,8 @@ class SanitizationAndRunLogTests(unittest.TestCase):
             resolved_title=None, resolved_company=None, resolved_location=None)
 
         def fake_resolve(job, client, **kwargs):
+            if kwargs.get('stages') == (resolver.DIRECT_STAGE,):
+                return None  # the employer stages found nothing; the source URL is next
             # Stand-in for real resolution: one blocked Workday candidate.
             with client_for({WD: (403, '', {})}) as c:
                 diag.record(job, stage='candidate:search', url=WD,

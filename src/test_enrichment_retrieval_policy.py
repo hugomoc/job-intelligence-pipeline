@@ -369,7 +369,9 @@ def test_levels_policy_allows_verified_ats_fallback_and_description_save(monkeyp
         summary = enrich_jobs.process_enrichment_batch([job], client)
         assert summary.descriptions_updated == 1
         assert [str(call.args[0].url) for call in handler.call_args_list] == [ats_url]
-        assert any("policy_skipped" in line for line in summary.log_lines)
+        # Employer-first: the verified ATS posting recovers the description, so the
+        # protected Levels URL is never requested at all (no policy skip needed).
+        assert not any("levels.fyi" in str(call.args[0].url) for call in handler.call_args_list)
         with database.get_connection() as connection:
             assert connection.execute(
                 "SELECT official_job_url, official_url_status, attempt_count FROM job_enrichment_attempts"

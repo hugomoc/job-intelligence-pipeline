@@ -39,7 +39,11 @@ from src.enrichment.job_identity import (
     normalize_company_name,
     validate_job_identity,
 )
+from src.enrichment.staffing_agencies import is_staffing_agency
 from src.enrichment.official_job_resolver import (
+    DIRECT_STAGE,
+    OFFICIAL_RESOLUTION_BUDGET_SECONDS,
+    SEARCH_STAGE,
     OFFICIAL_AMBIGUOUS,
     OFFICIAL_BLOCKED,
     OFFICIAL_ERROR,
@@ -51,6 +55,7 @@ from src.enrichment.official_job_resolver import (
     OfficialJobResolutionResult,
     fetch_candidate_description,
     ats_type_for_url,
+    looks_like_individual_posting_url,
     OfficialJobCandidate,
     is_aggregator_job,
     resolve_official_job,
@@ -230,6 +235,7 @@ class EnrichmentBatchSummary:
     log_lines: tuple[str, ...]
     persistence_error: int = 0
     source_outcomes: dict[str, dict[str, int]] = field(default_factory=dict)
+    processed_record_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1871,6 +1877,8 @@ def _load_enrichment_rows(resume_hash, targeted_retry_only):
 
         attempts.status
             AS previous_status,
+        attempts.http_status
+            AS previous_http_status,
         attempts.error_message
             AS previous_error_message,
         attempts.attempt_count,
@@ -1953,6 +1961,7 @@ def _classify_enrichment_rows(jobs):
     from src.description_attachment import annotate_description_attachments
     with get_connection() as connection:
         annotate_description_attachments(connection, jobs)
+        _annotate_actionability_status(connection, jobs)
 
     for job in jobs:
         current_word_count = count_words(
@@ -1964,6 +1973,48 @@ def _classify_enrichment_rows(jobs):
             description_has_quality_signals(job.get("description"))
         )
         job["description_state"] = description_state(job)
+
+
+def _annotate_actionability_status(connection, jobs):
+    """Read-only: the stored activity check of each record's exact posting, if any."""
+    if not jobs or not connection.execute(
+            "SELECT 1 FROM information_schema.tables WHERE table_name = 'job_actionability'").fetchone():
+        return
+    checks = {key: (status, posting_key, official_url) for key, status, posting_key, official_url in connection.execute(
+        "SELECT record_key, actionability_status, actionability_posting_key, actionability_official_url "
+        "FROM job_actionability WHERE record_key IN (SELECT unnest(?))",
+        [[job["record_key"] for job in jobs]]).fetchall()}
+    for job in jobs:
+        status, posting_key, official_url = checks.get(job["record_key"], (None, None, None))
+        job.setdefault("actionability_status", status)
+        job.setdefault("actionability_posting_key", posting_key)
+        job.setdefault("actionability_official_url", official_url)
+
+
+EXPIRED_HTTP_STATUSES = frozenset({404, 410})
+
+
+def confirmed_expired(job: dict[str, Any]) -> bool:
+    """Expired on the source URL or the verified official posting only.
+
+    The saved attempt's request was one of those two URLs (search candidates are
+    never saved as the attempt result), or the activity check found the exact
+    verified posting closed or expired. A stored check counts only while it is
+    bound to the record's current trusted posting key and official URL.
+    """
+    if str(job.get("actionability_status") or "") == "INACTIVE":
+        from src.actionability import trusted_key
+        key = trusted_key(job)
+        if (key and key == job.get("actionability_posting_key")
+                and job.get("official_job_url") == job.get("actionability_official_url")):
+            return True
+    if job.get("previous_http_status") not in EXPIRED_HTTP_STATUSES:
+        return False
+    requested = str(job.get("previous_requested_url") or "")
+    if requested and requested == redact_lensa_url(job.get("apply_url")):
+        return True
+    return bool(requested and official_status_value(job) == OFFICIAL_FOUND_VERIFIED
+                and requested == str(job.get("official_job_url") or ""))
 
 
 def current_enrichment_groups(record_keys):
@@ -2132,6 +2183,9 @@ def load_jobs_to_enrich(
         exact_key = job["application_status_group"]
 
         if never_attempted_only and (job.get("previous_status") or int(job.get("attempt_count") or 0) > 0):
+            continue
+        # Confirmed expired postings are not retried automatically (forced runs may).
+        if not force and confirmed_expired(job):
             continue
         transient_search = (
             official_status_value(job) in {OFFICIAL_SEARCH_DEFERRED, OFFICIAL_INSUFFICIENT_IDENTITY}
@@ -2360,6 +2414,7 @@ def process_enrichment_batch(
     totals = default_enrichment_totals()
     updated_count = 0
     processed_count = 0
+    processed_record_keys: list[str] = []
     source_outcomes: dict[str, dict[str, int]] = {}
     stopped_for_time_budget = False
     started_at = time.monotonic()
@@ -2515,6 +2570,7 @@ def process_enrichment_batch(
                 f"updated: {'yes' if updated else 'no'}"
             )
         processed_count += 1
+        processed_record_keys.append(job["record_key"])
 
         if rate_limit_guard is not None and rate_limit_guard.stopped:
             log("Stopping enrichment after excessive rate limiting; completed attempts are saved.")
@@ -2546,6 +2602,7 @@ def process_enrichment_batch(
         log_lines=tuple(log_lines),
         persistence_error=totals["persistence_error"],
         source_outcomes=source_outcomes,
+        processed_record_keys=tuple(processed_record_keys),
     )
 
 
@@ -3540,6 +3597,35 @@ def fetch_verified_official_description(
         pending_description_trusted=pending_description is not None)
 
 
+def _official_resolution_stage(job, client, search_circuit, stages, deadline):
+    """One resolver stage with the existing registry snapshot, persistence and reconciliation."""
+    from src import employer_ownership_registry as registry
+    options = {"search_circuit": search_circuit} if search_circuit is not None else {}
+    started = time.monotonic()
+    # P1c-2: read-only registry snapshot for discovery/selection (claims and
+    # guidance only; the save boundary re-reads the registry itself).
+    job["employer_registry_snapshot"] = registry.employer_snapshot(
+        normalize_company_name(job.get("company_name")))
+    try:
+        resolution = resolve_official_job(job=job, client=client, stages=stages, deadline=deadline, **options)
+    finally:
+        timing = job["enrichment_timing"]
+        timing["official_resolution_ms"] = round(
+            timing.get("official_resolution_ms", 0) + 1000 * (time.monotonic() - started), 1)
+        # Persist only what discovery itself observed: fresh qualifying chains
+        # (admission/refresh), contradictions and transient failures. Each
+        # observation is persisted once, so stages never repeat a write.
+        outcome = registry.persist_discovery_outcomes(job)
+        merged = job.get("employer_registry_outcome") or {}
+        job["employer_registry_outcome"] = {
+            key: [*merged.get(key, []), *values] for key, values in outcome.items()}
+    if resolution is None:
+        return None
+    # The persisted registry outcome (admission, quarantine, contradiction) is
+    # enforced BEFORE anything is staged or written for this resolution.
+    return reconcile_resolution_with_registry(job, resolution)
+
+
 def process_enrichment_job(
     job: dict[str, Any],
     client,
@@ -3567,22 +3653,7 @@ def process_enrichment_job(
         return fetch_verified_official_description(
             job, client, persist=not defer_description_write
         )
-    source_started = time.monotonic()
-    if needs_description:
-        source_result = fetch_job_description(
-            url=job["apply_url"],
-            client=client,
-        )
-    else:
-        source_result = existing_description_result(job)
-    job["enrichment_timing"]["source_fetch_ms"] = round(
-        1000 * (time.monotonic() - source_started), 1
-    )
-
-    result = source_result
     updated = False
-    stored_status = result.status
-    stored_error = result.error_message
     identity_validation: JobIdentityValidation | None = None
     official_resolution: OfficialJobResolutionResult | None = None
     pending_description: JobDescriptionResult | None = None
@@ -3617,7 +3688,59 @@ def process_enrichment_job(
                                           registry_resolution=resolution)
         return update_job_description(job, candidate, trusted_official=trusted_official)
 
-    if needs_description and result.status == "enriched":
+    # Retrieval order. Direct employers: careers site, then the company's ATS,
+    # then the original email URL, then public search. Staffing agencies: the
+    # agency's own listings, then the email URL, then manual review (no search).
+    # The email URL is fetched only when the employer stages did not recover the
+    # description; jobs needing no description keep the existing sequence.
+    agency = is_staffing_agency(job.get("company_name"))
+    job["retrieval_order"] = "staffing_agency" if agency else "direct_employer"
+    official_deadline = time.monotonic() + OFFICIAL_RESOLUTION_BUDGET_SECONDS
+    apply_url = str(job.get("apply_url") or "")
+    # An email URL that is itself a specific ATS posting already is the company's ATS.
+    source_is_company_ats = bool(ats_type_for_url(apply_url)) and looks_like_individual_posting_url(apply_url)
+    employer_stage_ran = (needs_description and not source_is_company_ats
+                          and job.get("needs_official_resolution") is not False)
+    recovered_from_employer = False
+    if employer_stage_ran:
+        official_resolution = _official_resolution_stage(
+            job, client, search_circuit, (DIRECT_STAGE,), official_deadline)
+        if official_resolution is not None and official_resolution.status not in {
+                OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED,
+                OFFICIAL_AMBIGUOUS, OFFICIAL_SEARCH_DEFERRED}:
+            official_resolution = None  # inconclusive: public search may still run later
+        if (official_resolution is not None
+                and official_resolution.status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}
+                and official_resolution.description_result is not None):
+            recovered_from_employer = apply_or_stage(
+                official_resolution.description_result,
+                trusted_official=verified_official_description(
+                    official_resolution, official_resolution.identity_validation),
+                resolution=official_resolution, validation=official_resolution.identity_validation)
+
+    source_started = time.monotonic()
+    if needs_description and not recovered_from_employer:
+        source_result = fetch_job_description(
+            url=job["apply_url"],
+            client=client,
+        )
+    else:
+        source_result = existing_description_result(job)
+    job["enrichment_timing"]["source_fetch_ms"] = round(
+        1000 * (time.monotonic() - source_started), 1
+    )
+
+    result = source_result
+    stored_status = result.status
+    stored_error = result.error_message
+    if recovered_from_employer:
+        result = official_resolution.description_result
+        identity_validation = official_resolution.identity_validation
+        stored_status = result.status
+        stored_error = result.error_message
+        updated = True
+
+    if needs_description and not recovered_from_employer and result.status == "enriched":
         identity_validation = validate_enrichment_identity(
             job=job,
             result=result,
@@ -3650,22 +3773,25 @@ def process_enrichment_job(
                 )
 
     from src.enrichment import retrieval_diagnostics
-    retrieval_diagnostics.record(
-        job, stage="source", url=job.get("apply_url"), result=source_result,
-        method=("stored_description" if not needs_description else
-                "policy" if source_result.status == POLICY_SKIPPED else "http_get"),
-        identity=(None if identity_validation is None else
-                  ("accepted: " if identity_validation.accepted else "rejected: ")
-                  + str(identity_validation.reason)),
+    if not recovered_from_employer:
+        retrieval_diagnostics.record(
+            job, stage="source", url=job.get("apply_url"), result=source_result,
+            method=("stored_description" if not needs_description else
+                    "policy" if source_result.status == POLICY_SKIPPED else "http_get"),
+            identity=(None if identity_validation is None else
+                      ("accepted: " if identity_validation.accepted else "rejected: ")
+                      + str(identity_validation.reason)),
+        )
+
+    known_candidate_verification = (
+        verify_known_official_candidate(
+            job=job,
+            source_result=source_result,
+            identity_validation=identity_validation,
+        ) if official_resolution is None else None
     )
 
-    known_candidate_verification = verify_known_official_candidate(
-        job=job,
-        source_result=source_result,
-        identity_validation=identity_validation,
-    )
-
-    if known_candidate_verification.official_resolution is not None:
+    if known_candidate_verification is not None and known_candidate_verification.official_resolution is not None:
         official_resolution = known_candidate_verification.official_resolution
         result = official_resolution.description_result or result
         identity_validation = official_resolution.identity_validation
@@ -3682,8 +3808,15 @@ def process_enrichment_job(
                 "the existing description."
             )
 
+    # Public search is the last stage. After the employer stages it runs only
+    # while the description is still missing, and never for staffing agencies.
+    search_skipped = employer_stage_ran and (updated or agency)
+    if search_skipped and official_resolution is None:
+        job["search_skipped_reason"] = (
+            "staffing_agency_manual_review" if agency and not updated else "description_recovered_from_email")
     if (
         official_resolution is None
+        and not search_skipped
         and
         should_attempt_official_resolution(
             job=job,
@@ -3691,27 +3824,10 @@ def process_enrichment_job(
             identity_validation=identity_validation,
         )
     ):
-        options = {"search_circuit": search_circuit} if search_circuit is not None else {}
-        resolution_started = time.monotonic()
-        from src import employer_ownership_registry as registry
-        # P1c-2: read-only registry snapshot for discovery/selection (claims and
-        # guidance only; the save boundary re-reads the registry itself).
-        job["employer_registry_snapshot"] = registry.employer_snapshot(
-            normalize_company_name(job.get("company_name")))
-        try:
-            official_resolution = resolve_official_job(
-                job=job, client=client, **options,
-            )
-        finally:
-            job["enrichment_timing"]["official_resolution_ms"] = round(
-                1000 * (time.monotonic() - resolution_started), 1
-            )
-            # Persist only what discovery itself observed: fresh qualifying
-            # chains (admission/refresh), contradictions and transient failures.
-            job["employer_registry_outcome"] = registry.persist_discovery_outcomes(job)
-        # The persisted registry outcome (admission, quarantine, contradiction)
-        # is enforced BEFORE anything is staged or written for this resolution.
-        official_resolution = reconcile_resolution_with_registry(job, official_resolution)
+        official_resolution = _official_resolution_stage(
+            job, client, search_circuit,
+            (SEARCH_STAGE,) if employer_stage_ran else (DIRECT_STAGE, SEARCH_STAGE),
+            official_deadline)
 
         if (
             official_resolution.status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}

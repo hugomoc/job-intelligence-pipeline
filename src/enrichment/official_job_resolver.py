@@ -163,6 +163,10 @@ KNOWN_ATS_DOMAINS = {
     "myworkdayjobs.com": "workday",
     "myworkdaysite.com": "workday",
     "workdayjobs.com": "workday",
+    # Tenant-scoped (verified_posting_identity.additive_ats_posting_scope).
+    "apply.workable.com": "workable",
+    "applytojob.com": "jazzhr",
+    "avature.net": "avature",
 }
 
 CAREER_PATH_WORDS = {
@@ -327,6 +331,13 @@ def ats_type_for_url(url: str) -> str | None:
     return None
 
 
+def discovery_company_name(job: dict) -> str:
+    """The normalized search name for guesses and queries; the stored name is unchanged."""
+    from src.enrichment.company_search_name import search_company_name
+    stored = str(job.get("company_name") or "").strip()
+    return search_company_name(stored) or stored
+
+
 def company_domain_tokens(company_name: str | None) -> set[str]:
     normalized = normalize_company_name(company_name)
 
@@ -383,6 +394,9 @@ def looks_like_individual_posting_url(url: str) -> bool:
     if ats in {'pinpoint', 'rippling'}:
         from src.verified_posting_identity import hosted_tenant_posting_scope
         return hosted_tenant_posting_scope(url) is not None
+    if ats in {'workable', 'jazzhr', 'avature'}:
+        from src.verified_posting_identity import additive_ats_posting_scope
+        return additive_ats_posting_scope(url) is not None
     if ats in {"workday", "greenhouse", "icims"}:
         return any(part in {"job", "jobs", "job-detail", "details"}
                    and i + 1 < len(segments) for i, part in enumerate(segments))
@@ -436,7 +450,7 @@ def record_search_diagnostic(job, *, provider, query, urls=(), selected_urls=(),
     seen = set()
     decisions = []
     for url in urls:
-        accepted, reason = discovery_url_decision(url, job.get('company_name'))
+        accepted, reason = discovery_url_decision(url, discovery_company_name(job))
         if url in seen:
             reason = 'duplicate_result'
         elif accepted and url not in selected:
@@ -522,7 +536,7 @@ def duckduckgo_candidates(
     client: httpx.Client,
 ) -> list[OfficialJobCandidate]:
     title = str(job.get("title") or "").strip()
-    company = str(job.get("company_name") or "").strip()
+    company = discovery_company_name(job)
 
     if not title or not company:
         return []
@@ -588,7 +602,8 @@ def search_candidates(
         "healthy": False, "candidates": 0,
     }
     title = str(job.get("title") or "").strip()
-    company = str(job.get("company_name") or "").strip()
+    # Discovery only: queries and result filtering use the normalized search name.
+    company = discovery_company_name(job)
     if not title or not company:
         return []
     if provider == "duckduckgo":
@@ -1349,16 +1364,37 @@ def _resolve_from_candidates(
     )
 
 
+DIRECT_STAGE = "direct"   # employer careers site, then the company's ATS
+SEARCH_STAGE = "search"   # public search and the leads it supplies
+
+
 def resolve_official_job(
     job: dict,
     client: httpx.Client,
     search_circuit: PublicSearchCircuit | None = None,
-) -> OfficialJobResolutionResult:
-    """Discover direct ATS postings first, under a cooperative per-job budget."""
+    *,
+    stages: tuple[str, ...] = (DIRECT_STAGE, SEARCH_STAGE),
+    deadline: float | None = None,
+) -> OfficialJobResolutionResult | None:
+    """Discover direct ATS postings first, under a cooperative per-job budget.
+
+    Callers may run the stages separately (direct, then search later) under one
+    shared deadline. A direct-only call returns None when it is inconclusive.
+    """
     protect_http_client(client)
     timing = job.setdefault("enrichment_timing", {})
-    deadline = time.monotonic() + OFFICIAL_RESOLUTION_BUDGET_SECONDS
-    from src.enrichment.employer_careers import discover_employer_candidates, excluded_corporate_lead
+    if deadline is None:
+        deadline = time.monotonic() + OFFICIAL_RESOLUTION_BUDGET_SECONDS
+    if DIRECT_STAGE in stages:
+        direct = _resolve_direct_stage(job, client, deadline, timing)
+        if direct is not None or SEARCH_STAGE not in stages:
+            return direct
+    return _resolve_search_stage(job, client, search_circuit, deadline, timing)
+
+
+def _resolve_direct_stage(job, client, deadline, timing):
+    """Employer careers site, then the company's ATS. None when inconclusive."""
+    from src.enrichment.employer_careers import discover_employer_candidates
     employer_candidates = discover_employer_candidates(job, client, deadline=deadline)
     if employer_candidates:
         employer_result = resolve_from_candidates(job, client, employer_candidates, 'employer', deadline=deadline)
@@ -1394,7 +1430,12 @@ def resolve_official_job(
             OFFICIAL_SEARCH_DEFERRED,
         }:
             return ats_result
+    return None
 
+
+def _resolve_search_stage(job, client, search_circuit, deadline, timing):
+    """Public search, the leads it supplies, then the final outcome."""
+    from src.enrichment.employer_careers import discover_employer_candidates, excluded_corporate_lead
     if time.monotonic() >= deadline:
         return OfficialJobResolutionResult(
             status=OFFICIAL_SEARCH_DEFERRED, official_job_url=None,

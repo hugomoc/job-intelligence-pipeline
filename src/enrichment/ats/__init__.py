@@ -6,10 +6,13 @@ import httpx
 
 from src.enrichment.ats import (
     ashby,
+    avature,
     greenhouse,
     icims,
+    jazzhr,
     lever,
     smartrecruiters,
+    workable,
     workday,
 )
 from src.enrichment.ats.base import (
@@ -27,6 +30,10 @@ ADAPTERS = (
     smartrecruiters,
     icims,
     workday,
+    # Added platforms probe last, with at most two slug guesses each.
+    workable,
+    jazzhr,
+    avature,
 )
 
 
@@ -79,10 +86,13 @@ def discover_ats_candidates(
             platforms=list(known[1]['platforms'])))
         return []
 
+    # Discovery only: tenant slugs are guessed from the normalized search name.
+    from src.enrichment.official_job_resolver import discovery_company_name
+    probe_job = dict(job, company_name=discovery_company_name(job))
     for adapter in ADAPTERS:
         try:
             adapter_candidates = adapter.discover_candidates(
-                job=job,
+                job=probe_job,
                 client=client,
             )
         except Exception:
