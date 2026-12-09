@@ -1876,6 +1876,8 @@ def _load_enrichment_rows(resume_hash, targeted_retry_only):
 
         attempts.status
             AS previous_status,
+        attempts.http_status
+            AS previous_http_status,
         attempts.error_message
             AS previous_error_message,
         attempts.attempt_count,
@@ -1958,6 +1960,7 @@ def _classify_enrichment_rows(jobs):
     from src.description_attachment import annotate_description_attachments
     with get_connection() as connection:
         annotate_description_attachments(connection, jobs)
+        _annotate_actionability_status(connection, jobs)
 
     for job in jobs:
         current_word_count = count_words(
@@ -1969,6 +1972,39 @@ def _classify_enrichment_rows(jobs):
             description_has_quality_signals(job.get("description"))
         )
         job["description_state"] = description_state(job)
+
+
+def _annotate_actionability_status(connection, jobs):
+    """Read-only: the stored activity check of each record's exact posting, if any."""
+    if not jobs or not connection.execute(
+            "SELECT 1 FROM information_schema.tables WHERE table_name = 'job_actionability'").fetchone():
+        return
+    statuses = dict(connection.execute(
+        "SELECT record_key, actionability_status FROM job_actionability WHERE record_key IN (SELECT unnest(?))",
+        [[job["record_key"] for job in jobs]]).fetchall())
+    for job in jobs:
+        job.setdefault("actionability_status", statuses.get(job["record_key"]))
+
+
+EXPIRED_HTTP_STATUSES = frozenset({404, 410})
+
+
+def confirmed_expired(job: dict[str, Any]) -> bool:
+    """Expired on the source URL or the verified official posting only.
+
+    The saved attempt's request was one of those two URLs (search candidates are
+    never saved as the attempt result), or the activity check of the exact
+    verified posting found it closed or expired.
+    """
+    if str(job.get("actionability_status") or "") == "INACTIVE":
+        return True
+    if job.get("previous_http_status") not in EXPIRED_HTTP_STATUSES:
+        return False
+    requested = str(job.get("previous_requested_url") or "")
+    if requested and requested == redact_lensa_url(job.get("apply_url")):
+        return True
+    return bool(requested and official_status_value(job) == OFFICIAL_FOUND_VERIFIED
+                and requested == str(job.get("official_job_url") or ""))
 
 
 def current_enrichment_groups(record_keys):
@@ -2137,6 +2173,9 @@ def load_jobs_to_enrich(
         exact_key = job["application_status_group"]
 
         if never_attempted_only and (job.get("previous_status") or int(job.get("attempt_count") or 0) > 0):
+            continue
+        # Confirmed expired postings are not retried automatically (forced runs may).
+        if not force and confirmed_expired(job):
             continue
         transient_search = (
             official_status_value(job) in {OFFICIAL_SEARCH_DEFERRED, OFFICIAL_INSUFFICIENT_IDENTITY}

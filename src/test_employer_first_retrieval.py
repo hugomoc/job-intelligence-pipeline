@@ -399,3 +399,100 @@ def test_an_email_url_that_is_an_ats_posting_is_the_company_ats_step(monkeypatch
     assert events[0] == "candidate"  # fetched first, no careers or ATS guessing before it
     assert "careers" not in events and "ats" not in events and "search" not in events
     assert result.pending_description is not None
+
+
+# Part 4: scheduling tiers and confirmed-expired exclusion.
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+from src.targeted_enrichment import plan_daily_enrichment  # noqa: E402
+from src.test_enrichment_recovery import job as plan_job  # noqa: E402
+
+PLAN_NOW = datetime(2026, 12, 9, 12, tzinfo=timezone.utc)
+
+
+def _plan_job(key, discovered_days, *, attempted_days=None, **fields):
+    base = dict(discovered_at=PLAN_NOW - timedelta(days=discovered_days), source="linkedin",
+                apply_url=f"https://www.linkedin.com/jobs/view/{key}/")
+    if attempted_days is not None:
+        base.update(attempt_count=1, previous_status="blocked", official_url_status="SEARCH_DEFERRED",
+                    official_url_source="search", previous_attempted_at=PLAN_NOW - timedelta(days=attempted_days),
+                    official_url_resolved_at=PLAN_NOW - timedelta(days=attempted_days))
+    base.update(fields)
+    return plan_job(key, **base)
+
+
+def _tiered_inventory():
+    return [
+        _plan_job("historical-new", 30),
+        _plan_job("historical-retry", 40, attempted_days=10),
+        _plan_job("recent-retry", 6, attempted_days=8),
+        _plan_job("recent-unresolved", 5),
+        _plan_job("new", 0.5),
+    ]
+
+
+def test_priority_tiers_order_the_daily_queue():
+    selected, stats = plan_daily_enrichment(_tiered_inventory(), 25, now=PLAN_NOW)
+    assert [j["record_key"] for j in selected] == [
+        "new", "recent-unresolved", "recent-retry", "historical-new", "historical-retry"]
+    assert [j["daily_queue_tier"] for j in selected] == [1, 2, 3, 4, 4]
+    assert stats["selected_by_tier"] == {1: 1, 2: 1, 3: 1, 4: 2}
+
+
+def test_higher_tiers_fill_the_unchanged_limit_first():
+    selected, stats = plan_daily_enrichment(_tiered_inventory(), 2, now=PLAN_NOW)
+    assert [j["record_key"] for j in selected] == ["new", "recent-unresolved"]
+    assert stats["runnable"] == 5 and stats["selected"] == 2
+
+
+def _expired_cases():
+    official = "https://boards.greenhouse.io/example/jobs/9"
+    return {
+        "source-404": dict(previous_http_status=404, previous_requested_url="https://www.linkedin.com/jobs/view/source-404/"),
+        "source-410": dict(previous_http_status=410, previous_requested_url="https://www.linkedin.com/jobs/view/source-410/"),
+        "official-404": dict(previous_http_status=404, previous_requested_url=official, official_job_url=official,
+                             official_url_status="FOUND_VERIFIED"),
+        "closed": dict(actionability_status="INACTIVE"),
+    }
+
+
+@pytest.mark.parametrize("case", list(_expired_cases()))
+def test_confirmed_expired_postings_are_excluded_from_automatic_retry(case):
+    expired = _plan_job(case, 6, attempted_days=8, **_expired_cases()[case])
+    selected, stats = plan_daily_enrichment([expired], 25, now=PLAN_NOW)
+    assert selected == [] and stats["expired"] == 1
+    assert enrich_jobs.confirmed_expired(expired)
+
+
+@pytest.mark.parametrize("fields", [
+    dict(previous_http_status=404, previous_requested_url="https://boards.greenhouse.io/other/jobs/1"),  # search candidate
+    dict(previous_http_status=404, previous_requested_url="https://boards.greenhouse.io/example/jobs/9",
+         official_job_url="https://boards.greenhouse.io/example/jobs/9", official_url_status="MATCHED_UNVERIFIED"),
+    dict(previous_http_status=403, previous_requested_url="https://www.linkedin.com/jobs/view/x/"),
+    dict(actionability_status="UNKNOWN"),
+])
+def test_other_failures_are_not_expiry(fields):
+    retry = _plan_job("x", 6, attempted_days=8, **fields)
+    assert not enrich_jobs.confirmed_expired(retry)
+    selected, stats = plan_daily_enrichment([retry], 25, now=PLAN_NOW)
+    assert len(selected) == 1 and stats["expired"] == 0
+
+
+def test_queue_loader_skips_expired_postings_unless_forced():
+    from src import database
+    from src.test_enrich_jobs_official_retry import insert_attempt, insert_raw_job
+
+    def scenario():
+        url = "https://www.linkedin.com/jobs/view/gone/"
+        old = datetime.now(timezone.utc) - timedelta(days=30)
+        insert_raw_job("gone", source="linkedin", title="Senior Data Engineer", company_name="Acme",
+                       description="Short alert", apply_url=url)
+        insert_attempt("gone", source="linkedin", status="fetch_error", official_status="OFFICIAL_NOT_FOUND",
+                       official_resolved_at=old, attempted_at=old, http_status=404)
+        with database.get_connection() as connection:
+            connection.execute("UPDATE job_enrichment_attempts SET requested_url = ? WHERE record_key = 'gone'", [url])
+        load = lambda force: [j["record_key"] for j in enrich_jobs.load_jobs_to_enrich(  # noqa: E731
+            limit=10, minimum_words=40, source=None, retry_failed=True, force=force)]
+        assert load(False) == []
+        assert load(True) == ["gone"]
+    with_temp_database(scenario)

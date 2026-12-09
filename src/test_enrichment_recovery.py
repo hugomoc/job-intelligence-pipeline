@@ -48,7 +48,9 @@ def test_default_daily_retries_share_final_bound_and_exact_identity():
     jobs.append(dict(jobs[-1], record_key='duplicate-email', duplicate_fingerprint='same-fingerprint'))
     selected, stats = plan(jobs, 5)
     assert len(selected) == 5 and stats['runnable'] == 16
-    assert sum(j['daily_queue_kind'] == 'deferred_retry' for j in selected) == 2
+    # Strict tiers: with unknown discovery dates everything is historical, where
+    # never-attempted postings precede retries (oldest attempt first).
+    assert sum(j['daily_queue_kind'] == 'deferred_retry' for j in selected) == 0
     assert len({j['exact_posting_key'] for j in selected}) == len(selected)
     assert stats['fresh_description'] == 8 and stats['eligible_deferred_retries'] == 8
     assert sum(stats['selected_by_source'].values()) == 5
@@ -452,18 +454,19 @@ def test_older_retries_keep_oldest_attempt_order():
     assert retry_order([dict(j, discovered_at=None) for j in dated])[0] == expected
 
 
-def test_fresh_lane_and_round_robin_are_unchanged():
-    fresh = [job(f'fresh-{n}') for n in range(4)]
+def test_strict_tiers_replace_the_round_robin():
+    fresh = [job(f'fresh-{n}') for n in range(4)]   # unknown discovery date: historical tier
     recent = [lookup_retry(f'recent-{n}', discovered=NOW - timedelta(days=8 + n)) for n in range(3)]
     old = stale_retries(3)
     _, selected, _ = retry_order(fresh + old + recent)
-    kinds = [j['daily_queue_kind'] for j in selected]
-    assert kinds[:6] == ['fresh_description', 'deferred_retry'] * 3
+    # Recent retryable failures (tier 3) precede the historical backlog (tier 4),
+    # where never-attempted postings come before older retries.
+    assert [j['record_key'] for j in selected] == (
+        ['recent-0', 'recent-1', 'recent-2'] + [f'fresh-{n}' for n in range(4)] + [j['record_key'] for j in old])
+    assert [j['daily_queue_tier'] for j in selected] == [3] * 3 + [4] * 7
     baseline = plan(fresh + old + [dict(j, discovered_at=None) for j in recent], 25)[0]
     lane = lambda rows: [j['record_key'] for j in rows if j['daily_queue_kind'] != 'deferred_retry']
     assert lane(selected) == lane(baseline) == [f'fresh-{n}' for n in range(4)]
-    # Newest recent discovery first, then the older tier in its existing order.
-    assert retry_order(fresh + old + recent)[0] == ['recent-0', 'recent-1', 'recent-2'] + [j['record_key'] for j in old]
 
 
 def test_retry_failed_false_still_disables_recent_retries_with_same_counters():
