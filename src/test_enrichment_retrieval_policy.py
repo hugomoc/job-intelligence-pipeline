@@ -656,12 +656,27 @@ class _Fixture(__import__("http.server").server.BaseHTTPRequestHandler):
         pass
 
 
+def _record_driver_processes(monkeypatch):
+    """Record the Playwright driver subprocesses started during a test."""
+    processes = []
+    create = asyncio.create_subprocess_exec
+
+    async def recording(*args, **kwargs):
+        process = await create(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", recording)
+    return processes
+
+
 @pytest.fixture
 def offline_chromium(monkeypatch):
     import threading
     from http.server import ThreadingHTTPServer
     from playwright.async_api import BrowserType
 
+    drivers = _record_driver_processes(monkeypatch)
     launch = BrowserType.launch
 
     async def offline_launch(self, **kwargs):
@@ -681,6 +696,8 @@ def offline_chromium(monkeypatch):
     yield server.server_address[1]
     server.shutdown()
     server.server_close()
+    # Started, skipped or failed: no Playwright driver may outlive the test.
+    assert drivers and all(process.returncode is not None for process in drivers)
 
 
 async def _popup(page, port, selector):
@@ -731,3 +748,121 @@ def test_real_chromium_still_opens_public_popups(offline_chromium):
     content, blocked = asyncio.run(run())
     assert "Public posting" in content and blocked is None
     assert _Fixture.log == ["http://fixture.example/opener", "http://fixture.example/public"]
+
+
+# Browser lifecycle when startup fails.
+def test_failed_browser_start_stops_the_playwright_driver(monkeypatch, tmp_path):
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path))  # no browsers, as in CI
+    drivers = _record_driver_processes(monkeypatch)
+
+    async def run():
+        client = PlaywrightClient(headless=True)
+        with pytest.raises(Exception, match="Executable doesn't exist"):
+            await client.start()
+        return client
+
+    client = asyncio.run(run())
+    assert (client._playwright, client._browser, client._context) == (None, None, None)
+    assert len(drivers) == 1 and drivers[0].returncode is not None
+
+
+def test_failed_guard_arming_closes_the_browser_and_driver(monkeypatch):
+    from src.browser import playwright_client
+
+    session = SimpleNamespace(send=AsyncMock(side_effect=RuntimeError("Fetch.enable failed")), on=Mock())
+    browser = SimpleNamespace(new_browser_cdp_session=AsyncMock(return_value=session),
+                              new_context=AsyncMock(), close=AsyncMock())
+    driver = SimpleNamespace(chromium=SimpleNamespace(launch=AsyncMock(return_value=browser)), stop=AsyncMock())
+    monkeypatch.setattr(playwright_client, "async_playwright",
+                        lambda: SimpleNamespace(start=AsyncMock(return_value=driver)))
+    client = PlaywrightClient()
+    with pytest.raises(RuntimeError, match="Fetch.enable failed"):
+        asyncio.run(client.start())
+    browser.new_context.assert_not_awaited()  # no unguarded context is ever created
+    browser.close.assert_awaited_once()
+    driver.stop.assert_awaited_once()
+    assert (client._playwright, client._browser, client._context) == (None, None, None)
+
+
+def _mock_browser_stack(monkeypatch, *, arm=None, launch=None, context_close=None, browser_close=None):
+    from src.browser import playwright_client
+
+    session = SimpleNamespace(send=AsyncMock(side_effect=arm), on=Mock())
+    context = SimpleNamespace(set_default_timeout=Mock(), route=AsyncMock(), close=AsyncMock(side_effect=context_close))
+    browser = SimpleNamespace(new_browser_cdp_session=AsyncMock(return_value=session),
+                              new_context=AsyncMock(return_value=context), close=AsyncMock(side_effect=browser_close))
+    driver = SimpleNamespace(chromium=SimpleNamespace(launch=AsyncMock(return_value=browser, side_effect=launch)),
+                             stop=AsyncMock())
+    monkeypatch.setattr(playwright_client, "async_playwright",
+                        lambda: SimpleNamespace(start=AsyncMock(return_value=driver)))
+    return driver, browser, context
+
+
+def test_failed_startup_and_failed_browser_cleanup_keep_the_startup_error(monkeypatch, caplog):
+    driver, browser, _ = _mock_browser_stack(monkeypatch, arm=RuntimeError("Fetch.enable failed"),
+                                             browser_close=OSError("browser close failed"))
+    with pytest.raises(RuntimeError, match="Fetch.enable failed") as raised:
+        asyncio.run(PlaywrightClient().start())
+    browser.close.assert_awaited_once()
+    driver.stop.assert_awaited_once()
+    assert any("browser close failed" in note for note in raised.value.__notes__)
+    assert "browser close failed" in caplog.text
+
+
+@pytest.mark.parametrize("browser_close", [None, OSError("browser close failed")])
+def test_failed_context_cleanup_still_closes_browser_and_driver(monkeypatch, browser_close):
+    driver, browser, context = _mock_browser_stack(
+        monkeypatch, context_close=OSError("context close failed"), browser_close=browser_close)
+
+    async def run():
+        client = PlaywrightClient()
+        await client.start()
+        await client.close()
+
+    expected = OSError if browser_close is None else ExceptionGroup
+    with pytest.raises(expected) as raised:
+        asyncio.run(run())
+    context.close.assert_awaited_once()
+    browser.close.assert_awaited_once()
+    driver.stop.assert_awaited_once()
+    failures = [raised.value] if browser_close is None else list(raised.value.exceptions)
+    assert [str(failure) for failure in failures] == (
+        ["context close failed"] + ([] if browser_close is None else ["browser close failed"]))
+
+
+def test_cancelled_startup_after_driver_initialization_cleans_up_and_propagates(monkeypatch):
+    launched = asyncio.Event()
+
+    async def pending_launch(**kwargs):
+        launched.set()
+        await asyncio.Event().wait()
+
+    driver, _, _ = _mock_browser_stack(monkeypatch, launch=pending_launch)
+
+    async def run():
+        client = PlaywrightClient()
+        task = asyncio.ensure_future(client.start())
+        await launched.wait()  # the driver is running; the browser launch is pending
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return client
+
+    client = asyncio.run(run())
+    driver.stop.assert_awaited_once()
+    assert (client._playwright, client._browser, client._context) == (None, None, None)
+
+
+def test_body_exception_survives_failed_browser_cleanup(monkeypatch, caplog):
+    driver, browser, _ = _mock_browser_stack(monkeypatch, browser_close=OSError("browser close failed"))
+
+    async def run():
+        async with PlaywrightClient():
+            raise ValueError("retrieval failed")
+
+    with pytest.raises(ValueError, match="retrieval failed") as raised:
+        asyncio.run(run())
+    browser.close.assert_awaited_once()
+    driver.stop.assert_awaited_once()
+    assert any("browser close failed" in note for note in raised.value.__notes__)
+    assert "browser close failed" in caplog.text

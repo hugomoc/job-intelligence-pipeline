@@ -6,6 +6,7 @@ and browser cleanup are controlled consistently from environment variables.
 
 from __future__ import annotations
 
+import logging
 import os
 from types import TracebackType
 
@@ -59,9 +60,18 @@ class PlaywrightClient:
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        await self.close()
+        await self.close(error=exc)
 
     async def start(self) -> None:
+        try:
+            await self._start()
+        except BaseException as error:
+            # A failed or cancelled start must not leave the Playwright driver
+            # or an unguarded browser running; the original error is re-raised.
+            await self.close(error=error)
+            raise
+
+    async def _start(self) -> None:
         from src.enrichment.retrieval_policy import blocked_destination
 
         self._playwright = await async_playwright().start()
@@ -123,15 +133,28 @@ class PlaywrightClient:
         session.on("Fetch.requestPaused", before_request)
         await session.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
 
-    async def close(self) -> None:
-        if self._context is not None:
-            await self._context.close()
-            self._context = None
+    async def close(self, error: BaseException | None = None) -> None:
+        """Attempt every cleanup step even if an earlier one fails.
 
-        if self._browser is not None:
-            await self._browser.close()
-            self._browser = None
-
-        if self._playwright is not None:
-            await self._playwright.stop()
-            self._playwright = None
+        Cleanup failures are attached to an existing ``error`` as notes and
+        logged; otherwise they are raised after all steps have been attempted.
+        """
+        failures = []
+        for name, release in (("_context", "close"), ("_browser", "close"), ("_playwright", "stop")):
+            resource = getattr(self, name)
+            setattr(self, name, None)
+            if resource is None:
+                continue
+            try:
+                await getattr(resource, release)()
+            except Exception as failure:  # cancellation still propagates
+                failures.append(failure)
+        if failures and error is not None:
+            for failure in failures:
+                note = f"PlaywrightClient cleanup also failed: {failure!r}"
+                error.add_note(note)
+                logging.getLogger(__name__).warning(note)
+        elif len(failures) == 1:
+            raise failures[0]
+        elif failures:
+            raise ExceptionGroup("PlaywrightClient cleanup failed", failures)
