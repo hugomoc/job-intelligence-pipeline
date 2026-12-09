@@ -496,3 +496,32 @@ def test_queue_loader_skips_expired_postings_unless_forced():
         assert load(False) == []
         assert load(True) == ["gone"]
     with_temp_database(scenario)
+
+
+# Part 5: a job without a description stays visible for manual review, with its link.
+@pytest.mark.parametrize("source, company, url", [
+    ("linkedin", "Acme", "https://www.linkedin.com/jobs/view/555/"),
+    ("glassdoor", "Robert Half", "https://www.glassdoor.com/job-listing/index.htm?jl=7"),
+    ("lensa", "Acme", "https://sg3email.lensa.com/ls/click?upn=manual-use"),
+])
+def test_jobs_without_a_description_stay_visible_for_manual_review(source, company, url):
+    from src import database
+    from src.repositories import recommendation_repository as repo
+    from src.test_enrich_jobs_official_retry import insert_attempt
+    from src.test_main_jobs_visibility import insert, run_db
+    from src.ui import job_visibility as vis
+    from src.ui.job_links import select_job_open_target
+
+    def body():
+        enrich_jobs.initialize_enrichment_tables()
+        with database.get_connection() as connection:
+            insert(connection, "manual", source, "Senior Data Engineer", url, company=company)
+        insert_attempt("manual", source=source, status="blocked", official_status="OFFICIAL_NOT_FOUND",
+                       attempt_count=3)
+        jobs = {job["record_key"]: job for job in repo.load_all_jobs(resume_hash="")}
+        job = jobs["manual"]
+        assert vis.is_visible_for_review_filter(job, vis.REVIEW_FILTER_ALL_RELEVANT)
+        assert vis.classify_job_review_bucket(job) == vis.REVIEW_BUCKET_NEEDS_REVIEW
+        assert vis.job_card_state(job) == vis.JOB_STATE_UNVERIFIED_NEEDS_DESCRIPTION
+        assert select_job_open_target(job).url == url
+    run_db(body)
