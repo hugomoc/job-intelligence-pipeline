@@ -365,6 +365,7 @@ def test_levels_policy_allows_verified_ats_fallback_and_description_save(monkeyp
     ))
     with disposable_enrichment_database(), httpx.Client(transport=httpx.MockTransport(handler)) as client:
         _seed([job])
+        _admit_test_employer_ownership(ats_url)
         summary = enrich_jobs.process_enrichment_batch([job], client)
         assert summary.descriptions_updated == 1
         assert [str(call.args[0].url) for call in handler.call_args_list] == [ats_url]
@@ -384,6 +385,44 @@ NON_POSTING = [ACCOUNT, CAMPAIGN, GATEWAY,
                "https://lensa.com/talent/job-opportunities/private-path?token=private-query",
                "https://lensa.com/login?next=private-query", "https://lensa.com/unsubscribe/private-path"]
 POSSIBLE_POSTING = [TRACKER, LEVELS]
+
+
+
+def _admit_test_employer_ownership(url, company="Example Co"):
+    """Establish registry authority for the mocked employer discovery."""
+    from src import employer_ownership_registry as registry
+    from src.enrichment.job_identity import normalize_company_name
+
+    key = normalize_company_name(company)
+    root = employer_careers.corporate_roots(company)[0]
+    board = url.split("/jobs/")[0]
+
+    observation = registry.open_observation(key, company)
+    evidence = dict(
+        company=key,
+        company_name=company,
+        corporate_root=root,
+        corporate_url=root,
+        root_source="generated",
+        corporate_basis="A_jsonld",
+    )
+    registry.record_admission(
+        observation,
+        dict(evidence, kind=registry.KIND_CORPORATE_ROOT),
+    )
+    registry.record_admission(
+        observation,
+        dict(
+            evidence,
+            kind=registry.KIND_RECRUITMENT,
+            basis="fetched_corporate_brand_and_published_careers_link",
+            careers_url=board,
+            published_destination=board,
+        ),
+    )
+    registry.persist_observations([observation])
+    entry_id = registry.recruitment_entry_id(key, root, url)
+    assert registry.authoritative_entry(entry_id) is not None
 
 
 def _employer_attested(url, title="Data Engineer", company="Example Co"):
@@ -494,6 +533,7 @@ def test_lensa_record_saves_verified_ats_match_beside_protected_destination(monk
         transport=httpx.MockTransport(handler), follow_redirects=True,
     ) as client:
         _seed([job])
+        _admit_test_employer_ownership(ATS_POSTING)
         summary = enrich_jobs.process_enrichment_batch([job], client)
         assert summary.descriptions_updated == 1
         assert not any("lensa.com" in url.casefold() for url in requested)
