@@ -6,6 +6,7 @@ the latest AI scoring log remains available after Streamlit reruns or restarts.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -227,14 +228,15 @@ def load_latest_scoring_run(
 INGESTION_WORKFLOW = "ingest_enrich_score"
 
 
-def load_latest_completed_ingestion_run() -> tuple[str, datetime] | None:
+def load_latest_completed_ingestion_run(*, snapshot=None) -> tuple[str, datetime] | None:
     """(run_id, completed_at) of the newest completed daily ingestion run.
 
     Failed or unfinished runs, score-only workflows and job discovery dates are
     never treated as evidence of a completed ingestion run.
     """
-    initialize_scoring_run_table()
-    with get_connection() as connection:
+    if snapshot is None:
+        initialize_scoring_run_table()
+    with (nullcontext(snapshot) if snapshot is not None else get_connection()) as connection:
         row = connection.execute(
             """
             SELECT run_id, completed_at

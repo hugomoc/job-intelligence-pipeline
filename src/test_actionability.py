@@ -162,21 +162,68 @@ class SafetyReview(unittest.TestCase):
    self.assertEqual(refresh(jobs,db,c,Settings(batch_size=25),NOW)['checks'],5)
    self.assertEqual(refresh(jobs,db,c,Settings(batch_size=25),NOW)['checks'],0)
   db.close()
- def test_render_trigger_structure(self):
-  # No execution of Streamlit or real workflows: check the network call is
-  # dominated by an explicit trigger, not by filter/pagination rendering.
+ def _assert_render_trigger_structure(self,source):
   import ast
-  from pathlib import Path
-  tree=ast.parse(Path('streamlit_app.py').read_text())
+  tree=ast.parse(source)
+  wrapped_refresh=ast.dump(ast.parse('stage("actionability")(refresh_daily)',mode='eval').body)
   calls=[]
   def visit(node,guards):
    if isinstance(node,ast.If):
     for child in node.body:visit(child,guards+[ast.unparse(node.test)])
     for child in node.orelse:visit(child,guards)
     return
-   if isinstance(node,ast.Call) and isinstance(node.func,ast.Name) and node.func.id=='refresh_daily':calls.append(guards)
+   if isinstance(node,ast.Call):
+    callee=node.func
+    direct=isinstance(callee,ast.Name) and callee.id=='refresh_daily'
+    wrapped=isinstance(callee,ast.Call) and ast.dump(callee)==wrapped_refresh
+    if direct or wrapped:calls.append(guards)
    for child in ast.iter_child_nodes(node):visit(child,guards)
   visit(tree,[])
-  self.assertEqual(len(calls),1)
-  self.assertTrue(any('actionability_requested or check_current_postings_clicked'==g for g in calls[0]))
+  self.assertEqual(len(calls),1,'Expected exactly one refresh_daily invocation')
+  self.assertIn('actionability_requested or check_current_postings_clicked',calls[0],
+                'The refresh_daily invocation must be inside the explicit actionability trigger')
+
+ def test_render_trigger_structure(self):
+  # Inspect the Streamlit source without executing the workflow.
+  from pathlib import Path
+  self._assert_render_trigger_structure(Path('streamlit_app.py').read_text())
+
+ def test_render_trigger_accepts_guarded_direct_call(self):
+  self._assert_render_trigger_structure(
+   'if actionability_requested or check_current_postings_clicked:\n'
+   '    refresh_daily(activity_jobs)\n'
+  )
+
+ def test_render_trigger_accepts_guarded_stage_call(self):
+  self._assert_render_trigger_structure(
+   'if actionability_requested or check_current_postings_clicked:\n'
+   '    stage("actionability")(refresh_daily)(activity_jobs)\n'
+  )
+
+ def test_render_trigger_rejects_calls_outside_positive_branch(self):
+  for call in ('refresh_daily(activity_jobs)','stage("actionability")(refresh_daily)(activity_jobs)'):
+   for source in (
+    call,
+    'if actionability_requested or check_current_postings_clicked:\n'
+    '    pass\n'
+    f'else:\n    {call}\n',
+   ):
+    with self.subTest(source=source):
+     with self.assertRaisesRegex(AssertionError,'inside the explicit actionability trigger'):
+      self._assert_render_trigger_structure(source)
+
+ def test_render_trigger_rejects_additional_call(self):
+  with self.assertRaisesRegex(AssertionError,'2 != 1'):
+   self._assert_render_trigger_structure(
+    'if actionability_requested or check_current_postings_clicked:\n'
+    '    refresh_daily(activity_jobs)\n'
+    '    stage("actionability")(refresh_daily)(activity_jobs)\n'
+   )
+
+ def test_render_trigger_does_not_count_wrapper_construction(self):
+  with self.assertRaisesRegex(AssertionError,'0 != 1'):
+   self._assert_render_trigger_structure(
+    'if actionability_requested or check_current_postings_clicked:\n'
+    '    wrapped = stage("actionability")(refresh_daily)\n'
+   )
 if __name__=='__main__':unittest.main()

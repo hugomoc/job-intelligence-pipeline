@@ -114,6 +114,10 @@ def load_latest_resume_hash(model_name: str) -> str | None:
     return str(result[0])
 
 
+from src.workflow_observability import cli, stage, stage_counts
+
+
+@stage("scoring")
 def score_backlog(
     resume_hash: str | None,
     limit: int,
@@ -242,12 +246,14 @@ def score_backlog(
         from src.candidate_assessments import scoring_claim
         if screening_failed_for_job(screening_summary, job):
             jobs_skipped += 1
+            stage_counts("scoring", screening_skip=1)
             log_scoring_skip(job,index,len(candidate_jobs),"screening_failed_this_execution")
             continue
         claim_details = {}
         with scoring_claim(selected_resume_hash, job, details=claim_details) as acquired:
             if not acquired:
                 jobs_skipped += 1
+                stage_counts("scoring", claim_skip=1)
                 log_scoring_skip(job,index,len(candidate_jobs),claim_details.get("reason", "candidate_already_completed_or_claimed"),claim_details)
                 continue
             title = job.get("title") or "Untitled job"
@@ -261,6 +267,7 @@ def score_backlog(
             log_job_identity(job, claim_details)
             try:
                 if use_openai_fallback:
+                    stage_counts("scoring", assessment_requests=1)
                     match = score_resume_against_job_openai(
                         resume_profile=resume_profile,
                         resume_text=resume_text,
@@ -268,6 +275,7 @@ def score_backlog(
                         model_name=get_openai_model_name(),
                     )
                 else:
+                    stage_counts("scoring", assessment_requests=1)
                     match = score_resume_against_job(
                         resume_profile=resume_profile,
                         resume_text=resume_text,
@@ -295,6 +303,7 @@ def score_backlog(
                     use_openai_fallback = True
 
                     try:
+                        stage_counts("scoring", assessment_requests=1)
                         match = score_resume_against_job_openai(
                             resume_profile=resume_profile,
                             resume_text=resume_text,
@@ -325,6 +334,8 @@ def score_backlog(
                         match=match,
                     )
                     scores_saved += 1
+                    if match.recommendation in {"apply","review","skip"}:
+                        stage_counts("scoring", **{match.recommendation:1})
                     openai_scores_saved += 1
 
                     print(
@@ -355,6 +366,8 @@ def score_backlog(
                 match=match,
             )
             scores_saved += 1
+            if match.recommendation in {"apply","review","skip"}:
+                stage_counts("scoring", **{match.recommendation:1})
 
             if use_openai_fallback:
                 openai_scores_saved += 1
@@ -370,6 +383,7 @@ def score_backlog(
 
     for index, job in enumerate(candidate_jobs[last_position:], start=last_position+1):
         jobs_skipped += 1
+        stage_counts("scoring", provider_stop=1)
         log_scoring_skip(job,index,len(candidate_jobs),"not_attempted_provider_stop")
     print(f"Scoring outcomes: selected={len(candidate_jobs)}; saved={scores_saved}; failed={jobs_failed}; skipped={jobs_skipped}; screening_failures={screening_failures}")
     dbt_was_run = False
@@ -398,6 +412,7 @@ def score_backlog(
     )
 
 
+@cli("scoring")
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
