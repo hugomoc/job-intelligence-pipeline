@@ -525,3 +525,31 @@ def test_jobs_without_a_description_stay_visible_for_manual_review(source, compa
         assert vis.job_card_state(job) == vis.JOB_STATE_UNVERIFIED_NEEDS_DESCRIPTION
         assert select_job_open_target(job).url == url
     run_db(body)
+
+
+# Part 6: a recovered description is scored in the same run.
+def test_a_description_recovered_by_enrichment_is_scored_in_the_same_run():
+    from dataclasses import replace
+
+    from src import database
+    from src.test_candidate_assessments import JD, NEW
+    from src.test_recommendation_repository import with_temp_review_database
+    from src.test_scoring_queue_guards import ProviderFakes, candidate_with_jobs, no_enrichment, run_service
+    from src.ui import daily_workflow_service as svc
+
+    def run():
+        candidate_with_jobs(1)
+        with database.get_connection() as connection:
+            connection.execute("UPDATE raw_jobs SET description = 'Short alert' WHERE record_key = 'job-0'")
+        assert svc.load_scoring_backlog_status(NEW, 0).unscored_candidates == 0
+
+        def enrichment(**kwargs):
+            with database.get_connection() as connection:  # the run recovers the description
+                connection.execute("UPDATE raw_jobs SET description = ? WHERE record_key = 'job-0'", [JD])
+            return replace(no_enrichment(), jobs_selected=1, jobs_processed=1, descriptions_updated=1)
+
+        fakes = ProviderFakes()
+        result = run_service(None, fakes, enrichment=enrichment)
+        assert fakes.saved == ["job-0"]
+        assert (result.scores_saved, result.remaining_eligible) == (1, 0)
+    with_temp_review_database(run)
