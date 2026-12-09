@@ -58,6 +58,8 @@ from src.enrichment.official_job_resolver import (
 from src.enrichment.retrieval_policy import POLICY_SKIPPED, redact_lensa_url, redact_lensa_urls_in_text
 from src.job_title_filter import EXCLUDED_TITLE_SQL_REGEX
 from src.repositories.recommendation_repository import (
+    _register_effective_application_status,
+    _register_posting_associations,
     apply_admission_gate,
     calculate_enrichment_priority,
     description_has_quality_signals,
@@ -1600,14 +1602,14 @@ def load_jobs_to_enrich(
 
     database_started = time.monotonic()
     with get_connection() as connection:
-        register_exact_posting_identity_function(connection)
+        _register_posting_associations(connection)
+        _register_effective_application_status(connection)
         cursor = connection.execute(
     """
     WITH all_jobs AS (
-        -- Keep the complete identity graph for application status and
-        -- historical score joins, even if output jobs are scoped.
+        -- Keep historical score joins complete even when output jobs are scoped.
         SELECT record_key, description_updated_at,
-            exact_posting_identity(source, source_job_id, apply_url, record_key)
+            association_source_identity(source, source_job_id, apply_url, record_key)
                 AS posting_status_key
         FROM raw_jobs
     ),
@@ -1652,21 +1654,6 @@ def load_jobs_to_enrich(
         FROM job_matches
     ),
 
-    latest_application_status AS (
-        SELECT
-            status_jobs.posting_status_key,
-            status.status,
-            ROW_NUMBER() OVER (
-                PARTITION BY status_jobs.posting_status_key
-                ORDER BY
-                    status.updated_at DESC NULLS LAST,
-                    status.record_key
-            ) AS status_rank
-        FROM application_status AS status
-        INNER JOIN all_jobs AS status_jobs
-            ON status.record_key = status_jobs.record_key
-    ),
-
     scored_jobs AS (
         SELECT DISTINCT
             score_jobs.posting_status_key AS exact_posting_key,
@@ -1697,10 +1684,8 @@ def load_jobs_to_enrich(
         jobs.email_date,
         jobs.discovered_at,
         jobs.description_updated_at,
-        COALESCE(
-            latest_application_status.status,
-            'new'
-        ) AS application_status,
+        application.application_status,
+        application.application_status_conflict,
         COALESCE(
             jobs.title_classification,
             CASE
@@ -1774,10 +1759,7 @@ def load_jobs_to_enrich(
            matches.record_key
        AND matches.match_rank = 1
 
-    LEFT JOIN latest_application_status
-        ON jobs.posting_status_key =
-           latest_application_status.posting_status_key
-       AND latest_application_status.status_rank = 1
+    JOIN effective_application_status AS application ON application.record_key = jobs.record_key
 
     LEFT JOIN scored_jobs
         ON jobs.exact_posting_key = scored_jobs.exact_posting_key
@@ -1853,15 +1835,11 @@ def load_jobs_to_enrich(
         # truncate before the daily selectors. Respect verified personal history
         # and the active candidate's assessments, as the UI does.
         from src.candidate_assessments import overlay_saved_scores
-        from src.repositories.recommendation_repository import (
-            automatic_statuses, has_current_complete_ai_score,
-        )
+        from src.repositories.recommendation_repository import has_current_complete_ai_score
         with get_connection() as connection:
             if resume_hash:
                 overlay_saved_scores(connection, resume_hash, jobs)
-            statuses = automatic_statuses(connection)
         for job in jobs:
-            job["application_status"] = statuses.get(job["record_key"], job["application_status"])
             job["has_current_complete_ai_assessment"] = has_current_complete_ai_score(job)
         if resume_hash:
             # This attaches admission diagnostics to ALL records; the shared

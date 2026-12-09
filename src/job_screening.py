@@ -145,7 +145,7 @@ def screen_unscreened_jobs(
     record_keys: tuple[str, ...] | None = None,
     budget: ScreeningBudget | None = None,
 ) -> JobScreeningSummary:
-    """Screen uncached canonical jobs and persist their eligibility decisions.
+    """Screen uncached exact postings and persist their eligibility decisions.
 
     At most ``budget.remaining`` jobs are screened. Without an explicit budget
     the validated SCREENING_MAX_PER_RUN configuration applies (default 0).
@@ -185,7 +185,7 @@ def screen_unscreened_jobs(
 
     def record_failure(job, index, provider, error):
         failed_records.append(job["record_key"])
-        failed_postings.append(job.get("canonical_job_key") or job["record_key"])
+        failed_postings.append(job.get("exact_posting_key") or job["record_key"])
         log_scoring_failure(job,index,len(jobs),provider,error,stage="Eligibility screening")
     gemini_screened = 0
     openai_screened = 0
@@ -307,4 +307,4 @@ def screening_failed_for_job(summary, job):
     records = records if isinstance(records, (tuple,list,set,frozenset)) else ()
     postings = postings if isinstance(postings, (tuple,list,set,frozenset)) else ()
     return (job.get('record_key') in records
-            or (job.get('canonical_job_key') or job.get('record_key')) in postings)
+            or (job.get('exact_posting_key') or job.get('record_key')) in postings)

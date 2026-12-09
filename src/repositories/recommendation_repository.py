@@ -32,27 +32,21 @@ from src.job_title_filter import (
     EXCLUDED_TITLE_SQL_REGEX, FILTERED_OUT, classify_scoring_title,
     classify_job_title,
 )
+from src.posting_association import (
+    association_scope, posting_association_scope, scoped_posting_key,
+)
 from src.residency_eligibility import INELIGIBLE, configured_residency, job_residency
 from src.ui.job_visibility import (
     classify_job_review_bucket,
     filter_assessment_eligible_jobs,
     passes_source_trust_gate,
 )
-from src.verified_posting_identity import (
-    TRUSTED_VERIFIED_KEY_SOURCES,
-    VERIFIED_KEY_TRUST_TRUSTED,
-)
-
-
 EXCLUDED_JOB_SOURCES: tuple[str, ...] = ()
 EXCLUDED_JOB_SOURCES_SQL = ", ".join(
     f"'{source}'"
     for source in EXCLUDED_JOB_SOURCES
 ) or "'__no_excluded_sources__'"
-TRUSTED_VERIFIED_KEY_SOURCES_SQL = ", ".join(
-    f"'{source}'"
-    for source in sorted(TRUSTED_VERIFIED_KEY_SOURCES)
-) or "'__no_trusted_verified_key_sources__'"
+
 
 TRACKING_QUERY_PARAMETERS = {
     "ao",
@@ -441,13 +435,142 @@ def exact_posting_identity(
     apply_url: Any,
     record_key: Any,
 ) -> str:
-    """Return the status identity for one exact external posting."""
-    return build_posting_identity(
-        source=source,
-        source_job_id=source_job_id,
-        apply_url=apply_url,
-        record_key=record_key,
-    ).identity
+    """Return the legacy canonical key for persisted compatibility."""
+    try:
+        return build_posting_identity(
+            source=source,
+            source_job_id=source_job_id,
+            apply_url=apply_url,
+            record_key=record_key,
+        ).identity
+    except (TypeError, ValueError):
+        return f"{normalize_source_name(source)}|record:{record_key}"
+
+
+def _source_posting_locator(url):
+    """Recognize a specific source URL without borrowing the legacy bare-key parser."""
+    from src.enrichment.official_job_resolver import KNOWN_ATS_DOMAINS, ats_type_for_url
+    from src.verified_posting_identity import (
+        is_shared_recruiting_platform, is_specific_job_posting_url, verified_posting_key_from_url,
+    )
+
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if (parts.scheme not in ("http", "https") or not host
+            or parts.username is not None or parts.password is not None
+            or parts.port not in (None, 443 if parts.scheme == "https" else 80)
+            or any(char.isspace() for char in url) or "\\" in url
+            or "//" in parts.path or any(segment in (".", "..") for segment in parts.path.split("/"))
+            or re.search(r"%2f|%5c|%2e", parts.path, re.I)):
+        return ""
+    if host == "awstrack.me" or host.endswith(".awstrack.me"):
+        return ""
+    if ats_type_for_url(url):
+        return scoped_posting_key(verified_posting_key_from_url(url), url)
+    if is_shared_recruiting_platform(url) or any(domain in host for domain in KNOWN_ATS_DOMAINS):
+        return ""
+
+    path = parts.path.rstrip("/")
+    if host == "linkedin.com" or host.endswith(".linkedin.com"):
+        match = re.fullmatch(r"/(?:comm/)?jobs/view/([0-9]+)", path, re.I)
+        return f"linkedin:{match[1]}" if match else ""
+
+    if host == "glassdoor.com" or host.endswith(".glassdoor.com"):
+        listing_ids = {value for name, value in parse_qsl(parts.query, keep_blank_values=True)
+                       if name.casefold() == "joblistingid"}
+        listing_path = path.casefold()
+        if (len(listing_ids) == 1 and re.fullmatch(r"[0-9]+", next(iter(listing_ids)))
+                and (listing_path in ("/jobs", "/partner/joblisting.htm")
+                     or listing_path.startswith("/job-listing/"))):
+            return normalize_apply_url_for_identity(url)
+        return ""
+
+    # Keep non-ATS locators as exact URLs. Equal numeric parameters on
+    # different endpoints do not independently establish a posting alias.
+    if path.casefold() in ("", "/careers", "/career", "/jobs", "/job", "/openings", "/careers/jobs"):
+        return ""
+    ids = {value.casefold() for name, value in parse_qsl(parts.query, keep_blank_values=True)
+           if name.casefold() in JOB_ID_QUERY_PARAMETERS}
+    if len(ids) > 1 or "" in ids or not is_specific_job_posting_url(url):
+        return ""
+    return normalize_apply_url_for_identity(url)
+
+
+def _source_url_locations(url, *, depth=0):
+    # Trackers can nest destinations. Retain all supplied URL evidence, and
+    # treat a missing, conflicting, or over-nested destination as ambiguous.
+    if depth == 5:
+        return {""}
+    query = parse_qsl(urlsplit(url).query, keep_blank_values=True)
+    destinations = []
+    for key, value in query:
+        decoded = _decode_possible_url(value)
+        if key.casefold() in EMBEDDED_DESTINATION_PARAMETERS or decoded.startswith(("http://", "https://")):
+            destinations.append(decoded)
+    if not destinations:
+        return {""} if is_redirect_or_tracking_url(url) else {_source_posting_locator(url)}
+    locations = set()
+    locator = _source_posting_locator(url)
+    if locator and not is_redirect_or_tracking_url(url.split('?', 1)[0]):
+        locations.add(locator)
+    for destination in destinations:
+        if not destination.startswith(("http://", "https://")):
+            return {""}
+        locations.update(_source_url_locations(destination, depth=depth + 1))
+        if len(locations) > 1 or "" in locations:
+            return {""}
+    return locations
+
+
+def association_source_identity(source, source_job_id, apply_url, record_key):
+    """Use a native ID or a single supported specific locator within the source."""
+    source = normalize_source_name(source)
+    native_id = normalize_duplicate_text(source_job_id)
+    if native_id:
+        return f"{source}|{native_id}"
+    fallback = f"{source}|record:{record_key}"
+    try:
+        locations = _source_url_locations(str(apply_url or "").strip())
+        if len(locations) == 1:
+            locator = next(iter(locations))
+            if locator:
+                return f"{source}|{locator}"
+    except (TypeError, ValueError):
+        pass
+    return fallback
+
+
+def _register_posting_associations(connection, *, has_attempts=True):
+    """Use one scoped identity graph for SQL readers and status writes."""
+    register_exact_posting_identity_function(connection)
+    scope = """NULLIF(posting_association_scope(e.verified_posting_key, e.official_job_url,
+                   e.verified_posting_key_source, e.verified_posting_key_trust, e.official_url_status), '')"""
+    connection.execute("""
+        CREATE OR REPLACE TEMP VIEW posting_associations AS
+        WITH inputs AS MATERIALIZED (
+            SELECT r.record_key,
+                exact_posting_identity(r.source, r.source_job_id, r.apply_url, r.record_key) AS canonical_key,
+                association_source_identity(r.source, r.source_job_id, r.apply_url, r.record_key) AS source_key,
+                {scope} AS scoped_identity
+            FROM raw_jobs r {attempts}
+        ),
+        contested AS (
+            SELECT source_key FROM inputs
+            WHERE scoped_identity IS NOT NULL
+            GROUP BY source_key HAVING count(DISTINCT scoped_identity) > 1
+        ),
+        local AS (
+            SELECT inputs.record_key, canonical_key, inputs.source_key,
+                CASE WHEN contested.source_key IS NULL THEN inputs.source_key
+                    ELSE 'record:' || inputs.record_key END AS local_key,
+                CASE WHEN contested.source_key IS NULL THEN scoped_identity END AS sharing_scope,
+                contested.source_key IS NOT NULL AS conflicting_posting_identity
+            FROM inputs LEFT JOIN contested USING(source_key)
+        )
+        SELECT *, count(DISTINCT local_key) OVER (PARTITION BY canonical_key) = 1 AS canonical_join_safe
+        FROM local
+    """.format(scope=scope if has_attempts else "NULL::VARCHAR",
+               attempts="LEFT JOIN job_enrichment_attempts e USING(record_key)" if has_attempts else ""))
 
 
 def register_exact_posting_identity_function(connection) -> None:
@@ -470,13 +593,15 @@ def register_exact_posting_identity_function(connection) -> None:
             [str], bool, null_handling="special")
     except Exception:
         pass
-    try:
-        connection.create_function(
-            "verified_identity_scope", verified_identity_scope,
-            [str, str], str, null_handling="special",
-        )
-    except Exception:
-        pass
+    for name, function, arguments in (
+        ("posting_association_scope", posting_association_scope, [str] * 5),
+        ("association_source_identity", association_source_identity, [str] * 4),
+    ):
+        try:
+            connection.create_function(name, function, arguments, str, null_handling="special")
+        except Exception:
+            # A caller can use several selectors on the same connection.
+            pass
     try:
         connection.create_function(
             "exact_posting_identity",
@@ -945,67 +1070,37 @@ def normalize_duplicate_text(value: Any) -> str:
 
 
 def verified_identity_scope(key: str | None, official_url: str | None) -> str:
-    """Scope legacy Workday keys to their exact employer tenant hostname.
-
-    Saved key formats remain unchanged. This prevents unrelated tenants with
-    identical requisition IDs from sharing statuses, scores or display cards.
-    """
-    key = str(key or "").strip()
-    if not key:
-        return ""
-    if not key.startswith("workday:"):
-        return key
-    try:
-        parsed = urlsplit(str(official_url or ""))
-        host = (parsed.hostname or "").casefold().rstrip(".")
-    except (TypeError, ValueError):
-        host = ""
-    # No reliable tenant: fail closed rather than pooling all Workday jobs.
-    if not host or not (
-        host == "myworkdayjobs.com"
-        or host.endswith(".myworkdayjobs.com")
-        or host.endswith(".myworkdaysite.com")
-        or host.endswith(".workdayjobs.com")
-    ):
-        return ""
-    return key + "|tenant:" + host
+    """Derive a specific, scoped locator without altering persisted posting keys."""
+    return scoped_posting_key(key, official_url)
 
 
 def trusted_display_posting_key(job: dict[str, Any]) -> str | None:
-    """Use existing persisted trust and exact official URL proof for display.
+    if job.get("conflicting_posting_identity"):
+        return None
+    return association_scope(job) or None
 
-    A matching URL or search result alone never establishes duplicate identity.
-    Keep status propagation and verified-key generation policies unchanged.
-    """
-    from src.actionability import trusted_key
-    from src.verified_posting_identity import is_specific_job_posting_url
 
-    try:
-        key = _trusted_snapshot_key(job)
-        if (key and verified_identity_scope(
-                    trusted_key(job), job.get("official_job_url")
-                ) == key
-                and is_specific_job_posting_url(job.get("official_job_url"))):
-            return key
-    except (TypeError, ValueError):
-        # Historical malformed URLs remain separate diagnostic source cards.
-        pass
-    return None
+def _display_exact_key(job):
+    return (job.get("posting_status_key") or job.get("exact_posting_key")
+            or association_source_identity(job.get("source"), job.get("source_job_id"),
+                                           job.get("apply_url"), job.get("record_key")))
+
+
+def _conflicting_status_action(job: dict[str, Any]) -> bool:
+    return bool(job.get("application_status_conflict")
+                and job.get("application_status_record_key") == job["record_key"])
 
 
 def ui_duplicate_key(job: dict[str, Any]) -> tuple[str, ...]:
-    """Collapse only a trusted opening or the same exact posting identity."""
+    """Keep disputed actions independently accessible within an exact posting."""
+    if _conflicting_status_action(job):
+        return ("status_action", job["record_key"])
+    if job.get("application_status_conflict"):
+        return ("disputed_posting", job["application_status_group"])
     verified_key = trusted_display_posting_key(job)
     if verified_key:
         return ("verified_posting", verified_key)
-
-    return (
-        "exact_posting",
-        job.get("exact_posting_key") or exact_posting_identity(
-            job.get("source"), job.get("source_job_id"),
-            job.get("apply_url"), job.get("record_key"),
-        ),
-    )
+    return ("exact_posting", _display_exact_key(job))
 
 
 def initialize_job_eligibility_table() -> None:
@@ -1398,6 +1493,7 @@ def apply_admission_gate(
     preserve_statuses: tuple[str, ...] = (),
     include_low_priority: bool = True,
     keep_filtered_out: bool = False,
+    preserve_conflicting_actions: bool = False,
 ) -> list[dict[str, Any]]:
     """Attach resume-aware fit metadata and remove hard mismatches.
 
@@ -1456,6 +1552,7 @@ def apply_admission_gate(
 
         if (
             is_preserved_status
+            or (preserve_conflicting_actions and _conflicting_status_action(job))
             or bool(job.get("candidate_assessment_id"))
             or evaluation.admission_decision == "include"
             or is_soft_low_priority
@@ -1463,6 +1560,43 @@ def apply_admission_gate(
             admitted_jobs.append(job)
 
     return admitted_jobs
+
+
+def _eligibility_storage_key(record_key, local_key):
+    # A tagged, record-anchored key fits the existing primary key without
+    # colliding with historical source|locator keys or another record's decision.
+    return f"('eligibility:' || sha256({record_key}) || ':' || sha256({local_key}))"
+
+
+def _register_eligibility_associations(connection):
+    """Project original decisions and share only through a current exact group."""
+    scoped_storage_key = _eligibility_storage_key("decision.record_key", "original.local_key")
+    connection.execute(f"""
+        CREATE OR REPLACE TEMP VIEW posting_eligibility AS
+        WITH decisions AS (
+            SELECT decision.*, original.local_key,
+                   (decision.canonical_job_key = original.canonical_key
+                    OR decision.canonical_job_key = {scoped_storage_key}) AS shareable
+            FROM resume_job_eligibility decision
+            JOIN posting_associations original USING(record_key)
+        ), applicable AS (
+            SELECT record_key, resume_hash, prompt_version, decision, screened_at,
+                   canonical_job_key, true AS own
+            FROM decisions
+            UNION ALL
+            SELECT target.record_key, d.resume_hash, d.prompt_version, d.decision,
+                   d.screened_at, d.canonical_job_key, false AS own
+            FROM decisions d
+            JOIN posting_associations target USING(local_key)
+            WHERE d.shareable AND target.record_key <> d.record_key
+        )
+        SELECT record_key, resume_hash, prompt_version, decision
+        FROM applicable
+        QUALIFY row_number() OVER (
+            PARTITION BY record_key, resume_hash, prompt_version
+            ORDER BY own DESC, screened_at DESC NULLS LAST, canonical_job_key
+        ) = 1
+    """)
 
 
 def save_job_eligibility_decision(
@@ -1474,8 +1608,10 @@ def save_job_eligibility_decision(
     screened_at = datetime.now(timezone.utc)
 
     with get_connection() as connection:
+        _register_posting_associations(connection)
+        storage_key = _eligibility_storage_key("target.record_key", "target.screened_scope")
         connection.execute(
-            """
+            f"""
             INSERT INTO resume_job_eligibility (
                 resume_hash,
                 canonical_job_key,
@@ -1489,13 +1625,25 @@ def save_job_eligibility_decision(
                 prompt_version,
                 screened_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            WITH target AS (
+                SELECT input.record_key,
+                    CASE
+                        WHEN p.local_key = input.exact_key THEN p.local_key
+                        WHEN input.exact_key IS NULL
+                            AND p.local_key = p.canonical_key
+                            AND p.canonical_key = input.legacy_key THEN p.local_key
+                        ELSE 'record:' || input.record_key
+                    END AS screened_scope
+                FROM (VALUES (?, ?, ?)) AS input(record_key, exact_key, legacy_key)
+                LEFT JOIN posting_associations p USING(record_key)
+            )
+            SELECT ?, {storage_key}, target.record_key, ?, ?, ?, ?, ?, ?, ?, ?
+            FROM target
             ON CONFLICT (
                 resume_hash,
                 canonical_job_key,
                 prompt_version
             ) DO UPDATE SET
-                record_key = excluded.record_key,
                 decision = excluded.decision,
                 confidence = excluded.confidence,
                 reason = excluded.reason,
@@ -1505,9 +1653,10 @@ def save_job_eligibility_decision(
                 screened_at = excluded.screened_at
             """,
             [
-                decision.resume_hash,
-                decision.canonical_job_key,
                 decision.record_key,
+                decision.exact_posting_key,
+                decision.canonical_job_key,
+                decision.resume_hash,
                 analysis.decision,
                 analysis.confidence,
                 analysis.reason,
@@ -1535,43 +1684,40 @@ def load_all_jobs(
     selected_resume_hash = resolve_display_resume_hash(resume_hash)
 
     with get_connection() as connection:
-        register_exact_posting_identity_function(connection)
+        _register_posting_associations(connection)
+        _register_effective_application_status(connection)
         cursor = connection.execute(
             """
             WITH raw_jobs_with_identity AS (
                 SELECT
-                    *,
-                    COALESCE(
-                        NULLIF(job_fingerprint, ''),
-                        record_key
-                    ) AS duplicate_fingerprint,
-                    exact_posting_identity(
-                        source,
-                        source_job_id,
-                        apply_url,
-                        record_key
-                    ) AS exact_posting_key,
-                    exact_posting_identity(
-                        source,
-                        source_job_id,
-                        apply_url,
-                        record_key
-                    ) AS canonical_job_key,
-                    exact_posting_identity(
-                        source,
-                        source_job_id,
-                        apply_url,
-                        record_key
-                    ) AS posting_status_key
-                FROM raw_jobs
+                    raw_jobs.*,
+                    coalesce(nullif(job_fingerprint, ''), raw_jobs.record_key) AS duplicate_fingerprint,
+                    posting_associations.local_key AS exact_posting_key,
+                    canonical_key AS canonical_job_key,
+                    posting_associations.local_key AS posting_status_key,
+                    sharing_scope,
+                    conflicting_posting_identity,
+                    canonical_join_safe,
+                    application.application_status,
+                    application.application_status_scope,
+                    application.application_status_source,
+                    application.application_status_record_key,
+                    application.application_status_updated_at,
+                    application.application_status_conflict,
+                    application.application_status_group
+                FROM raw_jobs JOIN posting_associations USING(record_key)
+                JOIN effective_application_status application USING(record_key)
             ),
 
             jobs AS (
-                SELECT *, min(discovered_at) OVER (PARTITION BY canonical_job_key)
+                SELECT *, min(discovered_at) OVER (PARTITION BY posting_status_key)
                     AS first_discovered_at
                 FROM raw_jobs_with_identity
                 QUALIFY ROW_NUMBER() OVER (
-                    PARTITION BY canonical_job_key
+                    PARTITION BY posting_status_key,
+                        CASE WHEN application_status_conflict
+                                  AND application_status_record_key = record_key
+                             THEN record_key END
                     ORDER BY
                         CASE
                             WHEN description IS NOT NULL
@@ -1587,11 +1733,11 @@ def load_all_jobs(
 
             best_matches AS (
                 SELECT
-                    matched_jobs.canonical_job_key,
+                    matched_jobs.posting_status_key,
                     search_title,
                     match_score,
                     row_number() over (
-                        partition by matched_jobs.canonical_job_key
+                        partition by matched_jobs.posting_status_key
                         order by
                             is_recommended desc,
                             needs_review desc,
@@ -1605,78 +1751,10 @@ def load_all_jobs(
                        matched_jobs.record_key
             ),
 
-            latest_application_status AS (
-                SELECT
-                    status_jobs.posting_status_key,
-                    status.status,
-                    status_jobs.source AS status_source,
-                    status.record_key AS status_record_key,
-                    status.updated_at AS status_updated_at,
-                    row_number() over (
-                        partition by status_jobs.posting_status_key
-                        order by
-                            status.updated_at desc nulls last,
-                            status.record_key
-                    ) as status_rank
-                FROM application_status as status
-                INNER JOIN raw_jobs_with_identity as status_jobs
-                    ON status.record_key = status_jobs.record_key
-            ),
-
-            verified_application_status AS (
-                SELECT
-                    verified_identity_scope(
-                        attempts.verified_posting_key, attempts.official_job_url
-                    ) AS verified_posting_scope,
-                    status.status,
-                    status_jobs.source AS status_source,
-                    status.record_key AS status_record_key,
-                    status.updated_at AS status_updated_at,
-                    row_number() over (
-                        partition by verified_identity_scope(
-                            attempts.verified_posting_key, attempts.official_job_url
-                        )
-                        order by
-                            status.updated_at desc nulls last,
-                            status.record_key
-                    ) as status_rank
-                FROM application_status as status
-                INNER JOIN raw_jobs_with_identity as status_jobs
-                    ON status.record_key = status_jobs.record_key
-                INNER JOIN job_enrichment_attempts AS attempts
-                    ON status.record_key = attempts.record_key
-                WHERE attempts.verified_posting_key IS NOT NULL
-                  AND TRIM(attempts.verified_posting_key) <> ''
-                  AND lower(
-                      coalesce(
-                          attempts.verified_posting_key_trust,
-                          ''
-                      )
-                  ) = '{trusted_verified_key_trust}'
-                  AND lower(
-                      coalesce(
-                          attempts.verified_posting_key_source,
-                          ''
-                      )
-                  ) IN ({trusted_verified_key_sources}) AND posting_key_can_be_trusted(attempts.verified_posting_key) AND NOT posting_url_is_third_party(attempts.official_job_url)
-            ),
-
-            latest_eligibility AS (
-                SELECT
-                    canonical_job_key,
-                    decision,
-                    row_number() over (
-                        partition by canonical_job_key
-                        order by screened_at desc nulls last
-                    ) as eligibility_rank
-                FROM resume_job_eligibility
-                WHERE resume_hash = ?
-                  AND prompt_version = ?
-            ),
-
             enrichment_attempts AS (
                 SELECT
-                    enriched_jobs.canonical_job_key,
+                    enriched_jobs.posting_status_key,
+                    enriched_jobs.sharing_scope,
                     status AS enrichment_status,
                     http_status AS enrichment_http_status,
                     error_message AS enrichment_error_message,
@@ -1709,7 +1787,7 @@ def load_all_jobs(
                     reused_description,
                     last_attempted_at AS enrichment_attempted_at,
                     row_number() over (
-                        partition by enriched_jobs.canonical_job_key
+                        partition by enriched_jobs.posting_status_key
                         order by
                             case
                                 when status = 'enriched' then 1
@@ -1728,7 +1806,7 @@ def load_all_jobs(
 
             exact_scores AS (
                 SELECT
-                    current_jobs.canonical_job_key,
+                    current_jobs.posting_status_key,
                     scores.overall_score AS ai_score,
                     scores.recommendation,
                     scores.confidence,
@@ -1750,7 +1828,7 @@ def load_all_jobs(
                     scores.prompt_version AS ai_prompt_version,
                     scores.scored_at AS ai_scored_at,
                     ROW_NUMBER() OVER (
-                        PARTITION BY current_jobs.canonical_job_key
+                        PARTITION BY current_jobs.posting_status_key
                         ORDER BY scores.scored_at DESC NULLS LAST,
                                  scores.record_key,
                                  scores.model_name
@@ -1759,8 +1837,8 @@ def load_all_jobs(
                 INNER JOIN raw_jobs_with_identity AS scored_jobs
                     ON scores.record_key = scored_jobs.record_key
                 INNER JOIN jobs AS current_jobs
-                    ON scored_jobs.canonical_job_key =
-                       current_jobs.canonical_job_key
+                    ON scored_jobs.posting_status_key =
+                       current_jobs.posting_status_key
                 WHERE scores.resume_hash = ?
                   AND coalesce(scores.prompt_version, 'v1') = ?
                   AND scores.description_complete = true
@@ -1771,72 +1849,14 @@ def load_all_jobs(
                       current_jobs.description_updated_at,
                       TIMESTAMPTZ '1970-01-01 00:00:00+00'
                   )
-            ),
-
-            verified_scores AS (
-                SELECT
-                    verified_identity_scope(
-                        attempts.verified_posting_key, attempts.official_job_url
-                    ) AS verified_posting_scope,
-                    attempts.description_hash,
-                    scores.overall_score AS ai_score,
-                    scores.recommendation,
-                    scores.confidence,
-                    scores.title_fit,
-                    scores.skills_fit,
-                    scores.experience_fit,
-                    scores.seniority_fit,
-                    scores.industry_fit,
-                    scores.location_fit,
-                    scores.requirement_matches,
-                    scores.matching_strengths,
-                    scores.hard_requirements_missing,
-                    scores.preferred_qualifications_missing,
-                    scores.risk_factors,
-                    scores.summary,
-                    scores.description_word_count,
-                    scores.description_complete,
-                    false AS has_incomplete_description,
-                    scores.prompt_version AS ai_prompt_version,
-                    scores.scored_at AS ai_scored_at,
-                    row_number() over (
-                        partition by
-                            verified_identity_scope(
-                                attempts.verified_posting_key, attempts.official_job_url
-                            ),
-                            attempts.description_hash
-                        order by
-                            scores.scored_at desc nulls last,
-                            scores.record_key
-                    ) as score_rank
-                FROM resume_job_scores AS scores
-                INNER JOIN job_enrichment_attempts AS attempts
-                    ON scores.record_key = attempts.record_key
-                WHERE scores.resume_hash = ?
-                  AND coalesce(scores.prompt_version, 'v1') = ?
-                  AND scores.description_complete = true
-                  AND attempts.verified_posting_key IS NOT NULL
-                  AND TRIM(attempts.verified_posting_key) <> ''
-                  AND lower(
-                      coalesce(
-                          attempts.verified_posting_key_trust,
-                          ''
-                      )
-                  ) = '{trusted_verified_key_trust}'
-                  AND lower(
-                      coalesce(
-                          attempts.verified_posting_key_source,
-                          ''
-                      )
-                  ) IN ({trusted_verified_key_sources}) AND posting_key_can_be_trusted(attempts.verified_posting_key) AND NOT posting_url_is_third_party(attempts.official_job_url)
-                  AND attempts.description_hash IS NOT NULL
-                  AND TRIM(attempts.description_hash) <> ''
             )
 
             SELECT
                 jobs.record_key,
                 jobs.exact_posting_key,
                 jobs.canonical_job_key,
+                jobs.posting_status_key,
+                jobs.conflicting_posting_identity,
                 jobs.duplicate_fingerprint,
                 jobs.title,
                 jobs.company_name,
@@ -1904,215 +1924,132 @@ def load_all_jobs(
                 enrichment_attempts.enrichment_attempted_at,
                 matches.search_title as best_search_title,
                 matches.match_score as rule_score,
-                coalesce(
-                    canonical_status.status,
-                    verified_status.status,
-                    'new'
-                ) as application_status,
-                CASE
-                    WHEN canonical_status.status IS NOT NULL
-                    THEN 'exact'
-                    WHEN verified_status.status IS NOT NULL
-                    THEN 'verified_posting'
-                    ELSE 'default'
-                END AS application_status_scope,
-                coalesce(
-                    canonical_status.status_source,
-                    verified_status.status_source
-                ) AS application_status_source,
-                coalesce(
-                    canonical_status.status_record_key,
-                    verified_status.status_record_key
-                ) AS application_status_record_key,
-                coalesce(
-                    canonical_status.status_updated_at,
-                    verified_status.status_updated_at
-                ) AS application_status_updated_at,
+                jobs.application_status,
+                jobs.application_status_scope,
+                jobs.application_status_source,
+                jobs.application_status_record_key,
+                jobs.application_status_updated_at,
+                jobs.application_status_conflict,
+                jobs.application_status_group,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.ai_score
-                    ELSE coalesce(
-                        recommendations.ai_score,
-                        verified_scores.ai_score
-                    )
+                    ELSE recommendations.ai_score
                 END AS ai_score,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.recommendation
-                    ELSE coalesce(
-                        recommendations.recommendation,
-                        verified_scores.recommendation
-                    )
+                    ELSE recommendations.recommendation
                 END AS recommendation,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.confidence
-                    ELSE coalesce(
-                        recommendations.confidence,
-                        verified_scores.confidence
-                    )
+                    ELSE recommendations.confidence
                 END AS confidence,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.title_fit
-                    ELSE coalesce(
-                        recommendations.title_fit,
-                        verified_scores.title_fit
-                    )
+                    ELSE recommendations.title_fit
                 END AS title_fit,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.skills_fit
-                    ELSE coalesce(
-                        recommendations.skills_fit,
-                        verified_scores.skills_fit
-                    )
+                    ELSE recommendations.skills_fit
                 END AS skills_fit,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.experience_fit
-                    ELSE coalesce(
-                        recommendations.experience_fit,
-                        verified_scores.experience_fit
-                    )
+                    ELSE recommendations.experience_fit
                 END AS experience_fit,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.seniority_fit
-                    ELSE coalesce(
-                        recommendations.seniority_fit,
-                        verified_scores.seniority_fit
-                    )
+                    ELSE recommendations.seniority_fit
                 END AS seniority_fit,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.industry_fit
-                    ELSE coalesce(
-                        recommendations.industry_fit,
-                        verified_scores.industry_fit
-                    )
+                    ELSE recommendations.industry_fit
                 END AS industry_fit,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.location_fit
-                    ELSE coalesce(
-                        recommendations.location_fit,
-                        verified_scores.location_fit
-                    )
+                    ELSE recommendations.location_fit
                 END AS location_fit,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.requirement_matches
-                    ELSE coalesce(
-                        recommendations.requirement_matches,
-                        verified_scores.requirement_matches
-                    )
+                    ELSE recommendations.requirement_matches
                 END AS requirement_matches,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.matching_strengths
-                    ELSE coalesce(
-                        recommendations.matching_strengths,
-                        verified_scores.matching_strengths
-                    )
+                    ELSE recommendations.matching_strengths
                 END AS matching_strengths,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.hard_requirements_missing
-                    ELSE coalesce(
-                        recommendations.hard_requirements_missing,
-                        verified_scores.hard_requirements_missing
-                    )
+                    ELSE recommendations.hard_requirements_missing
                 END AS hard_requirements_missing,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.preferred_qualifications_missing
-                    ELSE coalesce(
-                        recommendations.preferred_qualifications_missing,
-                        verified_scores.preferred_qualifications_missing
-                    )
+                    ELSE recommendations.preferred_qualifications_missing
                 END AS preferred_qualifications_missing,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.risk_factors
-                    ELSE coalesce(
-                        recommendations.risk_factors,
-                        verified_scores.risk_factors
-                    )
+                    ELSE recommendations.risk_factors
                 END AS risk_factors,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.summary
-                    ELSE coalesce(
-                        recommendations.summary,
-                        verified_scores.summary
-                    )
+                    ELSE recommendations.summary
                 END AS summary,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.description_word_count
-                    ELSE coalesce(
-                        recommendations.description_word_count,
-                        verified_scores.description_word_count
-                    )
+                    ELSE recommendations.description_word_count
                 END AS description_word_count,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.description_complete
-                    ELSE coalesce(
-                        recommendations.description_complete,
-                        verified_scores.description_complete
-                    )
+                    ELSE recommendations.description_complete
                 END AS description_complete,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.has_incomplete_description
-                    ELSE coalesce(
-                        recommendations.has_incomplete_description,
-                        verified_scores.has_incomplete_description
-                    )
+                    ELSE recommendations.has_incomplete_description
                 END AS has_incomplete_description,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.ai_prompt_version
-                    ELSE coalesce(
-                        recommendations.ai_prompt_version,
-                        verified_scores.ai_prompt_version
-                    )
+                    ELSE recommendations.ai_prompt_version
                 END AS ai_prompt_version,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.ai_scored_at
-                    ELSE coalesce(
-                        recommendations.ai_scored_at,
-                        verified_scores.ai_scored_at
-                    )
+                    ELSE recommendations.ai_scored_at
                 END AS ai_scored_at,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN 'exact'
                     WHEN recommendations.ai_score IS NOT NULL
                     THEN 'exact'
-                    WHEN verified_scores.ai_score IS NOT NULL
-                    THEN 'verified_posting'
                     ELSE NULL
                 END AS ai_score_scope
             FROM jobs
             LEFT JOIN best_matches as matches
-                ON jobs.canonical_job_key =
-                   matches.canonical_job_key
-               AND matches.match_rank = 1
-            LEFT JOIN latest_application_status
-                as canonical_status
                 ON jobs.posting_status_key =
-                    canonical_status.posting_status_key
-               AND canonical_status.status_rank = 1
+                   matches.posting_status_key
+               AND matches.match_rank = 1
             LEFT JOIN exact_scores
-                ON jobs.canonical_job_key = exact_scores.canonical_job_key
+                ON jobs.posting_status_key = exact_scores.posting_status_key
                AND exact_scores.score_rank = 1
             LEFT JOIN analytics.mart_job_recommendations as recommendations
                 ON lower(jobs.canonical_job_key) =
                    lower(recommendations.canonical_job_key)
+               AND jobs.canonical_join_safe
                AND recommendations.resume_hash = ?
                AND recommendations.ai_prompt_version = ?
                AND recommendations.description_word_count >= 80
@@ -2124,51 +2061,10 @@ def load_all_jobs(
                    jobs.description_updated_at,
                    TIMESTAMPTZ '1970-01-01 00:00:00+00'
                )
-            LEFT JOIN latest_eligibility as eligibility
-                ON jobs.canonical_job_key = eligibility.canonical_job_key
-               AND eligibility.eligibility_rank = 1
             LEFT JOIN enrichment_attempts
-                ON jobs.canonical_job_key =
-                   enrichment_attempts.canonical_job_key
+                ON jobs.posting_status_key =
+                   enrichment_attempts.posting_status_key
                AND enrichment_attempts.enrichment_rank = 1
-            LEFT JOIN verified_application_status AS verified_status
-                ON verified_identity_scope(
-                    enrichment_attempts.verified_posting_key,
-                    enrichment_attempts.official_job_url
-                   ) = verified_status.verified_posting_scope
-               AND verified_status.status_rank = 1
-               AND lower(
-                   coalesce(
-                       enrichment_attempts.verified_posting_key_trust,
-                       ''
-                   )
-               ) = '{trusted_verified_key_trust}'
-               AND lower(
-                   coalesce(
-                       enrichment_attempts.verified_posting_key_source,
-                       ''
-                   )
-               ) IN ({trusted_verified_key_sources}) AND posting_key_can_be_trusted(enrichment_attempts.verified_posting_key) AND NOT posting_url_is_third_party(enrichment_attempts.official_job_url)
-            LEFT JOIN verified_scores
-                ON verified_identity_scope(
-                    enrichment_attempts.verified_posting_key,
-                    enrichment_attempts.official_job_url
-                   ) = verified_scores.verified_posting_scope
-               AND enrichment_attempts.description_hash =
-                   verified_scores.description_hash
-               AND verified_scores.score_rank = 1
-               AND lower(
-                   coalesce(
-                       enrichment_attempts.verified_posting_key_trust,
-                       ''
-                   )
-               ) = '{trusted_verified_key_trust}'
-               AND lower(
-                   coalesce(
-                       enrichment_attempts.verified_posting_key_source,
-                       ''
-                   )
-               ) IN ({trusted_verified_key_sources}) AND posting_key_can_be_trusted(enrichment_attempts.verified_posting_key) AND NOT posting_url_is_third_party(enrichment_attempts.official_job_url)
             WHERE lower(coalesce(jobs.source, '')) NOT IN (
                   {excluded_job_sources}
               )
@@ -2178,14 +2074,8 @@ def load_all_jobs(
                 jobs.company_name
             """.format(
                 excluded_job_sources=EXCLUDED_JOB_SOURCES_SQL,
-                trusted_verified_key_sources=TRUSTED_VERIFIED_KEY_SOURCES_SQL,
-                trusted_verified_key_trust=VERIFIED_KEY_TRUST_TRUSTED,
             ),
             [
-                selected_resume_hash,
-                ELIGIBILITY_PROMPT_VERSION,
-                selected_resume_hash,
-                MATCHER_PROMPT_VERSION,
                 selected_resume_hash,
                 MATCHER_PROMPT_VERSION,
                 selected_resume_hash,
@@ -2275,6 +2165,7 @@ def load_all_jobs(
             jobs=jobs,
             resume_hash=selected_resume_hash,
             preserve_statuses=("applied", "removed"),
+            preserve_conflicting_actions=True,
         )
 
     from src.actionability import settings as actionability_settings, now_utc
@@ -2307,7 +2198,7 @@ def load_all_jobs(
 def verified_display_representative_rank(job: dict[str, Any]) -> tuple:
     """Rank evidence within one trusted opening; smaller values are preferred.
 
-    Latest actual status event wins (including explicit restoration to NEW).
+    For agreeing statuses, prefer the card with the latest recorded evidence.
     With equal/missing event timestamps, REMOVED/APPLIED precede default NEW.
     Then prefer FULL_JD, direct official/ATS description provenance, source
     verification, verified reuse, current complete assessment, newest valid JD
@@ -2356,6 +2247,7 @@ def prepare_job_display(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     # Employer verification is shown on the card, never used to hide a job.
     jobs = [job for job in jobs if (
         job.get('application_status', 'new') in {'applied', 'removed'}
+        or _conflicting_status_action(job)
         or job.get('_snapshot_new_admitted', True))]
     # Fingerprints can suggest prior history, but never establish identity.
     removed_alerts: dict[tuple[str, str], list[tuple[tuple[str, ...], datetime]]] = {}
@@ -2365,11 +2257,13 @@ def prepare_job_display(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         source = normalize_duplicate_text(job.get("source"))
         removed_at = normalize_datetime(job.get("application_status_updated_at"))
         if (job.get("application_status") == "removed" and fingerprint and source
-                and removed_at and not trusted_display_posting_key(job)):
+                and removed_at and not job.get("application_status_conflict")
+                and not trusted_display_posting_key(job)):
             removed_alerts.setdefault((source, fingerprint), []).append(
                 (ui_duplicate_key(job), removed_at))
     for job in jobs:
-        if job.get("application_status", "new") != "new" or trusted_display_posting_key(job):
+        if (job.get("application_status", "new") != "new"
+                or job.get("application_status_conflict") or trusted_display_posting_key(job)):
             continue
         arrived_at = normalize_datetime(job.get("discovered_at") or job.get("sent_at"))
         scope = (normalize_duplicate_text(job.get("source")),
@@ -2452,7 +2346,7 @@ def prepare_job_display(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     display_jobs: list[dict[str, Any]] = []
     for job in jobs:
         verified_key = trusted_display_posting_key(job)
-        if not verified_key:
+        if job.get("application_status_conflict") or not verified_key:
             display_jobs.append(job)
             continue
         previous = verified_representatives.get(verified_key)
@@ -2500,178 +2394,155 @@ class ApplicationStatusChange:
     exact_posting_key: str | None
     verified_posting_keys: tuple[str, ...] = ()
     overlays: tuple[dict[str, Any], ...] = ()
+    affected_posting_keys: tuple[str, ...] = ()
+    recheck_scoring_backlog: bool = False
+    refresh_snapshot: bool = False
 
 
-def _trusted_snapshot_key(job: dict[str, Any]) -> str | None:
-    """Match the status join's SQL checks, including legacy third-party guards."""
-    from src.job_domains import posting_key_can_be_trusted, is_third_party_url
-    key = job.get("verified_posting_key")
-    if (key and str(key).strip()
-            and str(job.get("verified_posting_key_trust") or "").lower() == VERIFIED_KEY_TRUST_TRUSTED
-            and str(job.get("verified_posting_key_source") or "").lower() in TRUSTED_VERIFIED_KEY_SOURCES
-            and posting_key_can_be_trusted(key)
-            and not is_third_party_url(job.get("official_job_url"))):
-        return verified_identity_scope(key, job.get("official_job_url")) or None
-    return None
+def _has_enrichment_attempts(connection):
+    return bool(connection.execute("""
+        SELECT count(*) FROM information_schema.tables
+        WHERE table_schema = 'main' AND table_name = 'job_enrichment_attempts'
+    """).fetchone()[0])
 
 
-def _status_snapshot_overlays(connection, jobs, exact_key, changed_record_keys):
-    """Read only thin status rows; do not reconstruct recommendations or scores.
+def _register_effective_application_status(connection):
+    """Project recorded actions over the approved posting association graph."""
+    connection.execute("""
+        CREATE OR REPLACE TEMP VIEW effective_application_status AS
+        WITH links AS (
+            SELECT record_key, local_key,
+                   max(sharing_scope) OVER (PARTITION BY local_key) AS group_scope
+            FROM posting_associations
+        ), members AS MATERIALIZED (
+            SELECT *, CASE WHEN group_scope IS NULL THEN 'exact:' || local_key
+                           ELSE 'scoped:' || group_scope END AS application_status_group
+            FROM links
+        ), actions AS MATERIALIZED (
+            SELECT m.*, s.status, s.updated_at, r.source
+            FROM application_status s
+            JOIN members m USING(record_key)
+            JOIN raw_jobs r USING(record_key)
+        ), group_actions AS (
+            SELECT *, count(DISTINCT status) OVER (PARTITION BY application_status_group) > 1 AS conflict
+            FROM actions
+            QUALIFY row_number() OVER (PARTITION BY application_status_group
+                ORDER BY updated_at DESC NULLS LAST, record_key) = 1
+        ), local_actions AS (
+            SELECT * FROM actions
+            QUALIFY row_number() OVER (PARTITION BY local_key
+                ORDER BY updated_at DESC NULLS LAST, record_key) = 1
+        )
+        SELECT m.record_key, m.local_key, m.group_scope, m.application_status_group,
+               coalesce(g.conflict, false) AS application_status_conflict,
+               coalesce(o.status, l.status, v.status, 'new') AS application_status,
+               CASE WHEN o.status IS NOT NULL OR l.status IS NOT NULL THEN 'exact'
+                    WHEN v.status IS NOT NULL THEN 'verified_posting'
+                    ELSE 'default' END AS application_status_scope,
+               coalesce(o.source, l.source, v.source) AS application_status_source,
+               coalesce(o.record_key, l.record_key, v.record_key) AS application_status_record_key,
+               coalesce(o.updated_at, l.updated_at, v.updated_at) AS application_status_updated_at
+        FROM members m
+        LEFT JOIN actions o USING(record_key)
+        LEFT JOIN group_actions g ON g.application_status_group = m.application_status_group
+        -- Pick one action before projecting its fields, including a NULL timestamp.
+        LEFT JOIN local_actions l ON l.local_key = m.local_key AND NOT g.conflict
+                                  AND l.status IN ('applied', 'removed')
+                                  AND o.record_key IS NULL
+        LEFT JOIN group_actions v ON v.application_status_group = m.application_status_group AND NOT v.conflict
+                                  AND v.status IN ('applied', 'removed')
+                                  AND o.record_key IS NULL AND l.record_key IS NULL
+    """)
 
-    The snapshot already holds the chosen enrichment metadata. Canonical status
-    takes precedence over trusted verified status exactly as in load_all_jobs.
-    """
-    changed_keys = connection.execute(
-        "SELECT * FROM job_enrichment_attempts WHERE record_key IN (SELECT unnest(?))",
-        [list(changed_record_keys)],
-    )
-    names = [d[0] for d in changed_keys.description]
-    verified_keys = {_trusted_snapshot_key(dict(zip(names, row))) for row in changed_keys.fetchall()}
-    verified_keys.discard(None)
-    candidates = [job for job in jobs
-        if job.get("exact_posting_key", job.get("canonical_job_key")) == exact_key
-        or _trusted_snapshot_key(job) in verified_keys]
-    exact_keys = {job.get("exact_posting_key", job.get("canonical_job_key")) for job in candidates}
-    current_keys = {_trusted_snapshot_key(job) for job in candidates}
-    current_keys.discard(None)
-    # Ordered once: first row per scope has the same timestamp/key precedence
-    # as both ROW_NUMBER() partitions in the full recommendation query.
-    cursor = connection.execute(
+
+def _effective_status_rows(connection, record_keys=None, *, changed_record_key=None):
+    if changed_record_key is not None:
+        sql = """
+            WITH effective AS MATERIALIZED (SELECT * FROM effective_application_status)
+            SELECT e.* FROM effective e
+            JOIN effective target USING(application_status_group)
+            WHERE target.record_key = ?
         """
-        SELECT status.status, status.updated_at AS application_status_updated_at,
-            raw.source, status.record_key,
-            exact_posting_identity(raw.source, raw.source_job_id, raw.apply_url, raw.record_key) AS exact_key,
-            attempts.verified_posting_key, attempts.verified_posting_key_source,
-            attempts.verified_posting_key_trust, attempts.official_job_url
-        FROM application_status AS status
-        JOIN raw_jobs AS raw ON raw.record_key = status.record_key
-        LEFT JOIN job_enrichment_attempts AS attempts ON attempts.record_key = status.record_key
-        WHERE exact_posting_identity(raw.source, raw.source_job_id, raw.apply_url, raw.record_key)
-                IN (SELECT unnest(?))
-           OR verified_identity_scope(
-                attempts.verified_posting_key, attempts.official_job_url
-              ) IN (SELECT unnest(?))
-        ORDER BY status.updated_at DESC NULLS LAST, status.record_key
-        """, [list(exact_keys), list(current_keys)],
-    )
-    names = [d[0] for d in cursor.description]
-    exact, verified = {}, {}
-    for row in cursor.fetchall():
-        row = dict(zip(names, row))
-        exact.setdefault(row["exact_key"], row)
-        key = _trusted_snapshot_key(row)
-        if key: verified.setdefault(key, row)
+        args = [changed_record_key]
+    elif record_keys is not None:
+        sql = "SELECT * FROM effective_application_status WHERE record_key IN (SELECT unnest(?))"
+        args = [list(record_keys)]
+    else:
+        sql = "SELECT * FROM effective_application_status"
+        args = []
+    cursor = connection.execute(sql, args)
+    fields = [column[0] for column in cursor.description]
+    return [dict(zip(fields, row)) for row in cursor.fetchall()]
+
+
+def _status_snapshot_change(connection, record_key, exact_key, jobs):
+    affected = _effective_status_rows(connection, changed_record_key=record_key)
+    local_keys = tuple(sorted({row["local_key"] for row in affected}))
+    scopes = tuple(sorted({row["group_scope"] for row in affected if row["group_scope"]}))
+    by_record = {row["record_key"]: row for row in affected}
     overlays = []
-    for job in candidates:
-        row = exact.get(job.get("exact_posting_key", job.get("canonical_job_key")))
-        scope = "exact"
-        if row is None:
-            row = verified.get(_trusted_snapshot_key(job)); scope = "verified_posting"
-        overlays.append({"record_key": job["record_key"],
-            "application_status": row["status"] if row else "new",
-            "application_status_scope": scope if row else "default",
-            "application_status_source": row["source"] if row else None,
-            "application_status_record_key": row["record_key"] if row else None,
-            "application_status_updated_at": row["application_status_updated_at"] if row else None})
-    return tuple(sorted(verified_keys)), tuple(overlays)
+    was_conflicted = False
+    for job in jobs:
+        row = by_record.get(job["record_key"])
+        if row is not None:
+            was_conflicted |= bool(job.get("application_status_conflict"))
+            overlays.append({key: value for key, value in row.items() if key not in ("local_key", "group_scope")})
+    conflicted = was_conflicted or any(row["application_status_conflict"] for row in affected)
+    return ApplicationStatusChange(
+        (record_key,), exact_key, scopes, tuple(overlays), local_keys,
+        recheck_scoring_backlog=conflicted,
+        refresh_snapshot=conflicted and len(affected) != len(local_keys),
+    )
 
 
 def update_application_status(
-    record_key: str, status: str,
+    record_key: str,
+    status: str,
     reviewable_jobs: list[dict[str, Any]] | None = None,
 ) -> ApplicationStatusChange:
-    """Persist the same exact scope and optionally return fresh UI status overlays."""
+    """Write the selected action and return effective read-time overlays."""
     if status not in {"new", "applied", "removed"}:
         raise ValueError("Application status must be new, applied or removed.")
     initialize_database()
     updated_at = datetime.now(timezone.utc)
     with get_connection() as connection:
-        register_exact_posting_identity_function(connection)
-        target = connection.execute(
-            "SELECT exact_posting_identity(source, source_job_id, apply_url, record_key) FROM raw_jobs WHERE record_key = ?",
-            [record_key],
-        ).fetchone()
-        if not target: return ApplicationStatusChange((), None)
+        _register_posting_associations(connection, has_attempts=_has_enrichment_attempts(connection))
+        _register_effective_application_status(connection)
         connection.execute("BEGIN TRANSACTION")
         try:
-            affected = connection.execute(
-                """
-                INSERT INTO application_status (record_key, status, updated_at)
-                SELECT record_key, ?, ? FROM raw_jobs
-                WHERE exact_posting_identity(source, source_job_id, apply_url, record_key) = ?
-                ON CONFLICT (record_key) DO UPDATE SET
-                    status = excluded.status, updated_at = excluded.updated_at
-                RETURNING record_key
-                """, [status, updated_at, target[0]],
-            ).fetchall()
-            record_keys = tuple(row[0] for row in affected)
-            keys, overlays = (), ()
-            if reviewable_jobs is not None:
-                keys, overlays = _status_snapshot_overlays(connection, reviewable_jobs, target[0], record_keys)
+            target = connection.execute(
+                "SELECT local_key FROM posting_associations WHERE record_key = ?", [record_key],
+            ).fetchone()
+            if target is None:
+                change = ApplicationStatusChange((), None)
+            else:
+                connection.execute(
+                    """
+                    INSERT INTO application_status (record_key, status, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT (record_key) DO UPDATE SET
+                        status = excluded.status, updated_at = excluded.updated_at
+                    """, [record_key, status, updated_at],
+                )
+                change = (ApplicationStatusChange((record_key,), target[0])
+                          if reviewable_jobs is None else
+                          _status_snapshot_change(connection, record_key, target[0], reviewable_jobs))
             connection.execute("COMMIT")
         except Exception:
             connection.execute("ROLLBACK")
             raise
-    return ApplicationStatusChange(record_keys, target[0], keys, overlays)
+    return change
 
 
 def automatic_statuses(connection, record_keys=None):
-    """Snapshot the display's exact-first, trusted-verified status precedence."""
+    """Read effective status with the same exact and scoped groups as display."""
     if not connection.execute("SELECT count(*) FROM information_schema.tables WHERE table_schema='main' AND table_name='application_status'").fetchone()[0]:
         return {}
-    register_exact_posting_identity_function(connection)
-    if not connection.execute("SELECT count(*) FROM information_schema.tables WHERE table_schema='main' AND table_name='job_enrichment_attempts'").fetchone()[0]:
-        rows = connection.execute("""
-            WITH raw AS (
-                SELECT record_key,exact_posting_identity(source,source_job_id,apply_url,record_key) AS exact_key
-                FROM raw_jobs
-            ), statuses AS (
-                SELECT r.exact_key,s.status FROM application_status s JOIN raw r USING(record_key)
-                QUALIFY row_number() OVER (PARTITION BY r.exact_key
-                    ORDER BY s.updated_at DESC NULLS LAST,s.record_key)=1
-            )
-            SELECT r.record_key,coalesce(s.status,'new') FROM raw r LEFT JOIN statuses s USING(exact_key)
-        """).fetchall()
-        return dict(rows)
-    trusted = """lower(coalesce(e.verified_posting_key_trust,'')) = '{trust}'
-        AND lower(coalesce(e.verified_posting_key_source,'')) IN ({sources})
-        AND posting_key_can_be_trusted(e.verified_posting_key)
-        AND NOT posting_url_is_third_party(e.official_job_url)""".format(
-            trust=VERIFIED_KEY_TRUST_TRUSTED, sources=TRUSTED_VERIFIED_KEY_SOURCES_SQL)
-    where = 'WHERE r.record_key IN (SELECT unnest(?))' if record_keys is not None else ''
-    args = [list(record_keys)] if record_keys is not None else []
-    rows = connection.execute("""
-        WITH raw AS (
-            SELECT *,exact_posting_identity(source,source_job_id,apply_url,record_key) AS exact_key
-            FROM raw_jobs
-        ), exact_status AS (
-            SELECT r.exact_key,s.status
-            FROM application_status s JOIN raw r USING(record_key)
-            QUALIFY row_number() OVER (PARTITION BY r.exact_key
-                ORDER BY s.updated_at DESC NULLS LAST,s.record_key)=1
-        ), verified_status AS (
-            SELECT verified_identity_scope(e.verified_posting_key,e.official_job_url) AS scope,s.status
-            FROM application_status s JOIN raw r USING(record_key)
-            JOIN job_enrichment_attempts e USING(record_key)
-            WHERE {trusted}
-            QUALIFY row_number() OVER (
-                PARTITION BY verified_identity_scope(e.verified_posting_key,e.official_job_url)
-                ORDER BY s.updated_at DESC NULLS LAST,s.record_key)=1
-        ), attempts AS (
-            SELECT e.*,r.exact_key FROM job_enrichment_attempts e JOIN raw r USING(record_key)
-            QUALIFY row_number() OVER (PARTITION BY r.exact_key
-                ORDER BY CASE WHEN e.status='enriched' THEN 1 ELSE 0 END DESC,
-                    e.last_attempted_at DESC NULLS LAST,e.record_key)=1
-        )
-        SELECT r.record_key,coalesce(x.status,v.status,'new')
-        FROM raw r LEFT JOIN exact_status x ON x.exact_key=r.exact_key
-        LEFT JOIN attempts e ON e.exact_key=r.exact_key
-        LEFT JOIN verified_status v ON
-            v.scope=verified_identity_scope(e.verified_posting_key,e.official_job_url)
-            AND {trusted}
-        {where}
-        """.format(trusted=trusted,where=where),args).fetchall()
-    return dict(rows)
+    has_attempts = _has_enrichment_attempts(connection)
+    _register_posting_associations(connection, has_attempts=has_attempts)
+    _register_effective_application_status(connection)
+    return {row['record_key']: row['application_status']
+            for row in _effective_status_rows(connection, record_keys)}
 
 
 def register_automatic_status_filter(connection):
@@ -2698,56 +2569,31 @@ def load_candidate_jobs(
         from src.candidate_assessments import register_completed_filter
         register_completed_filter(connection, resume_hash)
         register_automatic_status_filter(connection)
+        _register_eligibility_associations(connection)
         from src.description_attachment import register_attachment_function
         register_attachment_function(connection)
         cursor = connection.execute(
             """
             WITH jobs AS (
                 SELECT
-                    *,
-                    COALESCE(
-                        NULLIF(job_fingerprint, ''),
-                        record_key
-                    ) AS duplicate_fingerprint,
-                    exact_posting_identity(
-                        source,
-                        source_job_id,
-                        apply_url,
-                        record_key
-                    ) AS exact_posting_key,
-                    exact_posting_identity(
-                        source,
-                        source_job_id,
-                        apply_url,
-                        record_key
-                    ) AS canonical_job_key,
-                    exact_posting_identity(
-                        source,
-                        source_job_id,
-                        apply_url,
-                        record_key
-                    ) AS posting_status_key
-                FROM raw_jobs
+                    raw_jobs.*,
+                    coalesce(nullif(job_fingerprint, ''), raw_jobs.record_key) AS duplicate_fingerprint,
+                    local_key AS exact_posting_key,
+                    canonical_key AS canonical_job_key,
+                    local_key AS posting_status_key
+                FROM raw_jobs JOIN posting_associations USING(record_key)
             ),
 
             existing_scores AS (
                 SELECT DISTINCT
-                    current_jobs.canonical_job_key
+                    current_jobs.posting_status_key
                 FROM resume_job_scores AS scores
                 INNER JOIN jobs AS scored_jobs
                     ON scores.record_key =
                        scored_jobs.record_key
                 INNER JOIN jobs AS current_jobs
-                    ON scored_jobs.canonical_job_key =
-                       current_jobs.canonical_job_key
-                LEFT JOIN job_enrichment_attempts
-                    AS scored_attempts
-                    ON scored_jobs.record_key =
-                       scored_attempts.record_key
-                LEFT JOIN job_enrichment_attempts
-                    AS current_attempts
-                    ON current_jobs.record_key =
-                       current_attempts.record_key
+                    ON scored_jobs.posting_status_key =
+                       current_jobs.posting_status_key
                 WHERE scores.resume_hash = ?
                   AND (
                       ? = true
@@ -2759,86 +2605,6 @@ def load_candidate_jobs(
                       current_jobs.description_updated_at,
                       TIMESTAMPTZ '1970-01-01 00:00:00+00'
                   )
-                UNION
-                SELECT DISTINCT
-                    current_jobs.canonical_job_key
-                FROM resume_job_scores AS scores
-                INNER JOIN jobs AS scored_jobs
-                    ON scores.record_key =
-                       scored_jobs.record_key
-                INNER JOIN job_enrichment_attempts
-                    AS scored_attempts
-                    ON scored_jobs.record_key =
-                       scored_attempts.record_key
-                INNER JOIN job_enrichment_attempts
-                    AS current_attempts
-                    ON verified_identity_scope(
-                        scored_attempts.verified_posting_key,
-                        scored_attempts.official_job_url
-                       ) = verified_identity_scope(
-                        current_attempts.verified_posting_key,
-                        current_attempts.official_job_url
-                       )
-                   AND scored_attempts.description_hash =
-                       current_attempts.description_hash
-                INNER JOIN jobs AS current_jobs
-                    ON current_attempts.record_key =
-                       current_jobs.record_key
-                WHERE scores.resume_hash = ?
-                  AND (
-                      ? = true
-                      OR scores.model_name = ?
-                  )
-                  AND coalesce(scores.prompt_version, 'v1') = ?
-                  AND scores.description_complete = true
-                  AND scored_attempts.verified_posting_key IS NOT NULL
-                  AND TRIM(scored_attempts.verified_posting_key) <> ''
-                  AND lower(
-                      coalesce(
-                          scored_attempts.verified_posting_key_trust,
-                          ''
-                      )
-                  ) = '{trusted_verified_key_trust}'
-                  AND lower(
-                      coalesce(
-                          scored_attempts.verified_posting_key_source,
-                          ''
-                      )
-                  ) IN ({trusted_verified_key_sources}) AND posting_key_can_be_trusted(scored_attempts.verified_posting_key) AND NOT posting_url_is_third_party(scored_attempts.official_job_url)
-                  AND lower(
-                      coalesce(
-                          current_attempts.verified_posting_key_trust,
-                          ''
-                      )
-                  ) = '{trusted_verified_key_trust}'
-                  AND lower(
-                      coalesce(
-                          current_attempts.verified_posting_key_source,
-                          ''
-                      )
-                  ) IN ({trusted_verified_key_sources}) AND posting_key_can_be_trusted(current_attempts.verified_posting_key) AND NOT posting_url_is_third_party(current_attempts.official_job_url)
-                  AND scored_attempts.description_hash IS NOT NULL
-                  AND TRIM(scored_attempts.description_hash) <> ''
-                  AND scores.scored_at >= coalesce(
-                      current_jobs.description_updated_at,
-                      TIMESTAMPTZ '1970-01-01 00:00:00+00'
-                  )
-            ),
-
-            latest_application_status AS (
-                SELECT
-                    status_jobs.posting_status_key,
-                    status.status,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY status_jobs.posting_status_key
-                        ORDER BY
-                            status.updated_at DESC NULLS LAST,
-                            status.record_key
-                    ) AS status_rank
-                FROM application_status AS status
-                INNER JOIN jobs AS status_jobs
-                    ON status.record_key =
-                       status_jobs.record_key
             ),
 
             enrichment_attempts AS (
@@ -2893,7 +2659,7 @@ def load_candidate_jobs(
                     matches.is_recommended,
                     matches.needs_review,
                     ROW_NUMBER() OVER (
-                        PARTITION BY jobs.canonical_job_key
+                        PARTITION BY jobs.posting_status_key
                         ORDER BY
                             matches.is_recommended DESC,
                             matches.needs_review DESC,
@@ -2913,19 +2679,15 @@ def load_candidate_jobs(
                 INNER JOIN job_matches AS matches
                     ON jobs.record_key = matches.record_key
                 LEFT JOIN existing_scores
-                    ON jobs.canonical_job_key =
-                       existing_scores.canonical_job_key
-                LEFT JOIN latest_application_status
                     ON jobs.posting_status_key =
-                       latest_application_status.posting_status_key
-                   AND latest_application_status.status_rank = 1
-                LEFT JOIN resume_job_eligibility AS eligibility
-                    ON jobs.canonical_job_key = eligibility.canonical_job_key
+                       existing_scores.posting_status_key
+                LEFT JOIN posting_eligibility AS eligibility
+                    ON jobs.record_key = eligibility.record_key
                    AND eligibility.resume_hash = ?
                    AND eligibility.prompt_version = ?
                 LEFT JOIN enrichment_attempts
                     ON jobs.record_key = enrichment_attempts.record_key
-                WHERE existing_scores.canonical_job_key IS NULL
+                WHERE existing_scores.posting_status_key IS NULL
                   AND matches.match_score >= ?
                   AND lower(coalesce(jobs.source, '')) NOT IN (
                       {excluded_job_sources}
@@ -2957,10 +2719,6 @@ def load_candidate_jobs(
                   AND NOT candidate_has_completed(jobs.record_key)
                   AND automatic_status_is_new(jobs.record_key)
                   AND COALESCE(
-                      latest_application_status.status,
-                      'new'
-                  ) = 'new'
-                  AND COALESCE(
                       eligibility.decision,
                       'needs_description'
                   ) IN ('eligible', 'needs_description')
@@ -2968,12 +2726,11 @@ def load_candidate_jobs(
                   -- An old exclusion otherwise remains a scoring hold until
                   -- re-screened; old eligible decisions provide no approval.
                   AND (
-                      eligibility.canonical_job_key IS NOT NULL
+                      eligibility.record_key IS NOT NULL
                       OR NOT EXISTS (
                           SELECT 1
-                          FROM resume_job_eligibility AS legacy_eligibility
-                          WHERE legacy_eligibility.canonical_job_key =
-                                jobs.canonical_job_key
+                          FROM posting_eligibility AS legacy_eligibility
+                          WHERE legacy_eligibility.record_key = jobs.record_key
                             AND legacy_eligibility.resume_hash = ?
                             AND legacy_eligibility.prompt_version = 'v1'
                             AND legacy_eligibility.decision = 'exclude'
@@ -3011,14 +2768,8 @@ def load_candidate_jobs(
             """.format(
                 recovery_scope=("AND jobs.record_key IN (SELECT unnest(?))" if record_keys is not None else ""),
                 excluded_job_sources=EXCLUDED_JOB_SOURCES_SQL,
-                trusted_verified_key_sources=TRUSTED_VERIFIED_KEY_SOURCES_SQL,
-                trusted_verified_key_trust=VERIFIED_KEY_TRUST_TRUSTED,
             ),
             [
-                resume_hash,
-                reuse_any_model,
-                model_name,
-                prompt_version,
                 resume_hash,
                 reuse_any_model,
                 model_name,
@@ -3064,29 +2815,24 @@ def count_cached_canonical_scores(
         candidate = candidate_for_resume(connection, resume_hash)
         if candidate:
             return len(active_assessments(connection, candidate))
-        register_exact_posting_identity_function(connection)
+        _register_posting_associations(connection, has_attempts=_has_enrichment_attempts(connection))
         result = connection.execute(
             """
             WITH jobs AS (
                 SELECT
-                    record_key,
+                    raw_jobs.record_key,
                     description_updated_at,
-                    exact_posting_identity(
-                        source,
-                        source_job_id,
-                        apply_url,
-                        record_key
-                    ) AS canonical_job_key
-                FROM raw_jobs
+                    local_key AS exact_key
+                FROM raw_jobs JOIN posting_associations USING(record_key)
             )
 
-            SELECT COUNT(DISTINCT current_jobs.canonical_job_key)
+            SELECT COUNT(DISTINCT current_jobs.exact_key)
             FROM resume_job_scores AS scores
             INNER JOIN jobs AS scored_jobs
                 ON scores.record_key = scored_jobs.record_key
             INNER JOIN jobs AS current_jobs
-                ON scored_jobs.canonical_job_key =
-                   current_jobs.canonical_job_key
+                ON scored_jobs.exact_key =
+                   current_jobs.exact_key
             WHERE scores.resume_hash = ?
               AND (
                   ? = true
@@ -3118,207 +2864,6 @@ def count_unscored_candidate_jobs(
     reuse_any_model: bool = False,
 ) -> int:
     """Count AI-score candidates after cache, status and eligibility filters."""
-    initialize_job_eligibility_table()
-
-    with get_connection() as connection:
-        register_exact_posting_identity_function(connection)
-        from src.candidate_assessments import register_completed_filter
-        register_completed_filter(connection, resume_hash)
-        register_automatic_status_filter(connection)
-        from src.description_attachment import register_attachment_function
-        register_attachment_function(connection)
-        result = connection.execute(
-            """
-            WITH jobs AS (
-                SELECT
-                    *,
-                    COALESCE(
-                        NULLIF(job_fingerprint, ''),
-                        record_key
-                    ) AS duplicate_fingerprint,
-                    exact_posting_identity(
-                        source,
-                        source_job_id,
-                        apply_url,
-                        record_key
-                    ) AS exact_posting_key,
-                    exact_posting_identity(
-                        source,
-                        source_job_id,
-                        apply_url,
-                        record_key
-                    ) AS canonical_job_key,
-                    exact_posting_identity(
-                        source,
-                        source_job_id,
-                        apply_url,
-                        record_key
-                    ) AS posting_status_key
-                FROM raw_jobs
-            ),
-
-            existing_scores AS (
-                SELECT DISTINCT
-                    current_jobs.canonical_job_key
-                FROM resume_job_scores AS scores
-                INNER JOIN jobs AS scored_jobs
-                    ON scores.record_key =
-                       scored_jobs.record_key
-                INNER JOIN jobs AS current_jobs
-                    ON scored_jobs.canonical_job_key =
-                       current_jobs.canonical_job_key
-                WHERE scores.resume_hash = ?
-                  AND (
-                      ? = true
-                      OR scores.model_name = ?
-                  )
-                  AND coalesce(scores.prompt_version, 'v1') = ?
-                  AND scores.description_complete = true
-                  AND scores.scored_at >= coalesce(
-                      current_jobs.description_updated_at,
-                      TIMESTAMPTZ '1970-01-01 00:00:00+00'
-                  )
-            ),
-
-            latest_application_status AS (
-                SELECT
-                    status_jobs.posting_status_key,
-                    status.status,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY status_jobs.posting_status_key
-                        ORDER BY
-                            status.updated_at DESC NULLS LAST,
-                            status.record_key
-                    ) AS status_rank
-                FROM application_status AS status
-                INNER JOIN jobs AS status_jobs
-                    ON status.record_key =
-                       status_jobs.record_key
-            ),
-
-            enrichment_attempts AS (
-                SELECT
-                    record_key,
-                    -- Option B: an active, hash-matching user paste lifts only this scoring restriction.
-                    CASE WHEN status = 'resolution_rejected' AND description_attachment_active(record_key) THEN 'user_pasted_description' ELSE status END AS enrichment_status
-                FROM job_enrichment_attempts
-            ),
-
-            ranked_candidates AS (
-                SELECT
-                    jobs.canonical_job_key,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY jobs.canonical_job_key
-                        ORDER BY
-                            matches.is_recommended DESC,
-                            matches.needs_review DESC,
-                            matches.match_score DESC,
-                            matches.title_score DESC,
-                            CASE
-                                WHEN COALESCE(
-                                     enrichment_attempts.enrichment_status,
-                                     ''
-                                ) <> 'resolution_rejected'
-                                 AND jobs.description IS NOT NULL
-                                 AND TRIM(jobs.description) <> ''
-                                THEN 1
-                                ELSE 0
-                            END DESC,
-                            jobs.description_updated_at DESC NULLS LAST,
-                            jobs.discovered_at DESC NULLS LAST,
-                            jobs.record_key
-                    ) AS candidate_rank
-                FROM jobs
-                INNER JOIN job_matches AS matches
-                    ON jobs.record_key = matches.record_key
-                LEFT JOIN existing_scores
-                    ON jobs.canonical_job_key =
-                       existing_scores.canonical_job_key
-                LEFT JOIN latest_application_status
-                    ON jobs.posting_status_key =
-                       latest_application_status.posting_status_key
-                   AND latest_application_status.status_rank = 1
-                LEFT JOIN enrichment_attempts
-                    ON jobs.record_key = enrichment_attempts.record_key
-                LEFT JOIN resume_job_eligibility AS eligibility
-                    ON jobs.canonical_job_key = eligibility.canonical_job_key
-                   AND eligibility.resume_hash = ?
-                   AND eligibility.prompt_version = ?
-                WHERE existing_scores.canonical_job_key IS NULL
-                  AND matches.match_score >= ?
-                  AND lower(coalesce(jobs.source, '')) NOT IN (
-                      {excluded_job_sources}
-                  )
-                  AND COALESCE(
-                      enrichment_attempts.enrichment_status,
-                      ''
-                  ) <> 'resolution_rejected'
-                  AND jobs.description IS NOT NULL
-                  AND TRIM(jobs.description) <> ''
-                  AND array_length(
-                      regexp_split_to_array(
-                          TRIM(jobs.description),
-                          '\\s+'
-                      )
-                  ) >= 80
-                  AND description_is_full_jd(jobs.description)
-                  AND coalesce(
-                      jobs.title_classification,
-                      CASE
-                          WHEN regexp_matches(
-                              lower(coalesce(jobs.title, '')),
-                              ?
-                          )
-                          THEN 'FILTERED_OUT'
-                          ELSE 'POSSIBLE_MATCH'
-                      END
-                  ) <> 'FILTERED_OUT'
-                  AND NOT candidate_has_completed(jobs.record_key)
-                  AND automatic_status_is_new(jobs.record_key)
-                  AND COALESCE(
-                      latest_application_status.status,
-                      'new'
-                  ) = 'new'
-                  AND COALESCE(
-                      eligibility.decision,
-                      'needs_description'
-                  ) IN ('eligible', 'needs_description')
-                  -- Current normalization overrides the historical screen.
-                  -- An old exclusion otherwise remains a scoring hold until
-                  -- re-screened; old eligible decisions provide no approval.
-                  AND (
-                      eligibility.canonical_job_key IS NOT NULL
-                      OR NOT EXISTS (
-                          SELECT 1
-                          FROM resume_job_eligibility AS legacy_eligibility
-                          WHERE legacy_eligibility.canonical_job_key =
-                                jobs.canonical_job_key
-                            AND legacy_eligibility.resume_hash = ?
-                            AND legacy_eligibility.prompt_version = 'v1'
-                            AND legacy_eligibility.decision = 'exclude'
-                      )
-                  )
-            )
-
-            SELECT COUNT(*)
-            FROM ranked_candidates
-            WHERE candidate_rank = 1
-            """.format(
-                excluded_job_sources=EXCLUDED_JOB_SOURCES_SQL,
-            ),
-            [
-                resume_hash,
-                reuse_any_model,
-                model_name,
-                prompt_version,
-                resume_hash,
-                ELIGIBILITY_PROMPT_VERSION,
-                minimum_rule_score,
-                EXCLUDED_TITLE_SQL_REGEX,
-                resume_hash,
-            ],
-        ).fetchone()
-
     return len(
         load_candidate_jobs(
             resume_hash=resume_hash,
@@ -3337,7 +2882,7 @@ def load_unscreened_job_eligibility_candidates(
     prompt_version: str = ELIGIBILITY_PROMPT_VERSION,
     record_keys: tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
-    """Load one representative raw row per canonical job for AI screening."""
+    """Load one representative raw row per exact posting for AI screening."""
     initialize_job_eligibility_table()
 
     with get_connection() as connection:
@@ -3345,51 +2890,19 @@ def load_unscreened_job_eligibility_candidates(
         from src.candidate_assessments import register_completed_filter
         register_completed_filter(connection, resume_hash)
         register_automatic_status_filter(connection)
+        _register_eligibility_associations(connection)
         from src.description_attachment import register_attachment_function
         register_attachment_function(connection)
         cursor = connection.execute(
             """
             WITH jobs AS (
                 SELECT
-                    *,
-                    COALESCE(
-                        NULLIF(job_fingerprint, ''),
-                        record_key
-                    ) AS duplicate_fingerprint,
-                    exact_posting_identity(
-                        source,
-                        source_job_id,
-                        apply_url,
-                        record_key
-                    ) AS exact_posting_key,
-                    exact_posting_identity(
-                        source,
-                        source_job_id,
-                        apply_url,
-                        record_key
-                    ) AS canonical_job_key,
-                    exact_posting_identity(
-                        source,
-                        source_job_id,
-                        apply_url,
-                        record_key
-                    ) AS posting_status_key
-                FROM raw_jobs
-            ),
-
-            latest_application_status AS (
-                SELECT
-                    status_jobs.posting_status_key,
-                    status.status,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY status_jobs.posting_status_key
-                        ORDER BY
-                            status.updated_at DESC NULLS LAST,
-                            status.record_key
-                    ) AS status_rank
-                FROM application_status AS status
-                INNER JOIN jobs AS status_jobs
-                    ON status.record_key = status_jobs.record_key
+                    raw_jobs.*,
+                    coalesce(nullif(job_fingerprint, ''), raw_jobs.record_key) AS duplicate_fingerprint,
+                    local_key AS exact_posting_key,
+                    canonical_key AS canonical_job_key,
+                    local_key AS posting_status_key
+                FROM raw_jobs JOIN posting_associations USING(record_key)
             ),
 
             enrichment_attempts AS (
@@ -3423,7 +2936,7 @@ def load_unscreened_job_eligibility_candidates(
                     enrichment_attempts.official_job_url,
                     enrichment_attempts.official_url_status,
                     ROW_NUMBER() OVER (
-                        PARTITION BY jobs.canonical_job_key
+                        PARTITION BY jobs.posting_status_key
                         ORDER BY
                             CASE
                                 WHEN COALESCE(
@@ -3440,17 +2953,13 @@ def load_unscreened_job_eligibility_candidates(
                             jobs.record_key
                     ) AS job_rank
                 FROM jobs
-                LEFT JOIN resume_job_eligibility AS eligibility
-                    ON jobs.canonical_job_key = eligibility.canonical_job_key
+                LEFT JOIN posting_eligibility AS eligibility
+                    ON jobs.record_key = eligibility.record_key
                    AND eligibility.resume_hash = ?
                    AND eligibility.prompt_version = ?
-                LEFT JOIN latest_application_status
-                    ON jobs.posting_status_key =
-                       latest_application_status.posting_status_key
-                   AND latest_application_status.status_rank = 1
                 LEFT JOIN enrichment_attempts
                     ON jobs.record_key = enrichment_attempts.record_key
-                WHERE eligibility.canonical_job_key IS NULL
+                WHERE eligibility.record_key IS NULL
                   AND lower(coalesce(jobs.source, '')) NOT IN (
                       {excluded_job_sources}
                   )
@@ -3467,10 +2976,6 @@ def load_unscreened_job_eligibility_candidates(
                   ) <> 'FILTERED_OUT'
                   AND NOT candidate_has_completed(jobs.record_key)
                   AND automatic_status_is_new(jobs.record_key)
-                  AND COALESCE(
-                      latest_application_status.status,
-                      'new'
-                  ) = 'new'
                 {recovery_scope}
             )
 
