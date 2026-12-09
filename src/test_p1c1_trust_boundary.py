@@ -19,7 +19,7 @@ from src.enrichment import official_job_resolver as resolver
 from src.enrichment.ats.base import OfficialJobCandidate
 from src.enrichment.job_description import extract_job_description_from_html
 from src.test_enrich_jobs_official_retry import insert_attempt, insert_raw_job, mark_ownership_verified, \
-    with_temp_database
+    with_temp_database, link_owner_to_registry
 from src.test_p1c1_review_corrections import (
     COMPANY, GH, ICIMS_ENDEAVOR, ICIMS_OTHER, LONG_JD, TITLE, VERIFIED, description, found, jsonld, loaded, row,
 )
@@ -65,7 +65,7 @@ class ImmediateWriteTests(unittest.TestCase):
             insert_attempt("owner", source="linkedin", status="enriched", official_status=VERIFIED,
                            official_url=GH, verified_posting_key="greenhouse:101",
                            official_resolved_title=TITLE, official_resolved_company=COMPANY)
-            mark_ownership_verified("owner")
+            link_owner_to_registry("owner", COMPANY, GH.rsplit("/jobs/", 1)[0], GH)
             job = loaded("j")
             result, validation, resolution = found(source="greenhouse", attestation="persisted_record")
             resolution = replace(resolution, ownership_record_key="owner")

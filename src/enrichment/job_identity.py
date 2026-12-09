@@ -252,7 +252,12 @@ def validate_job_identity(
     resolved_location_source: str | None = None,
     trusted_original_posting_key: str | None = None,
     resolved_posting_key: str | None = None,
+    company_aliases=(),
 ) -> JobIdentityValidation:
+    """``company_aliases``: normalized aliases INDEPENDENTLY established for the
+    original employer (P1c-2 registry). An exact alias satisfies the company
+    component only; title, location and other checks and the general company
+    similarity threshold are unchanged. Never fuzzy."""
     location_status, location_reason = location_compatibility(
         original_location, resolved_location, resolved_location_source
     )
@@ -270,6 +275,8 @@ def validate_job_identity(
         normalized_original_company,
         normalized_resolved_company,
     )
+    if normalized_resolved_company and normalized_resolved_company in set(company_aliases or ()):
+        company_similarity = 1.0   # exact, independently established alias
 
     original_occupation = primary_occupation(original_title)
     resolved_occupation = primary_occupation(resolved_title)

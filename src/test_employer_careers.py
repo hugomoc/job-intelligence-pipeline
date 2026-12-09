@@ -958,9 +958,12 @@ class R2SearchPostingTests(unittest.TestCase):
                     """SELECT official_job_url, official_url_source, verified_posting_key,
                               verified_posting_key_source, verified_posting_key_trust
                        FROM job_enrichment_attempts WHERE record_key=?""", [job['record_key']]).fetchone(),
-                    # P1c-1: chain from a generated (independent) root -> ownership-grade key.
+                    # P1c-2 review (approved 4C + 7B): the R2 posting-host chain still
+                    # verifies the posting (employer source, trusted official key), but an
+                    # ownership-grade (transferable) label needs a current registry
+                    # recruitment entry, and a corporate root alone never creates one.
                     (_MANTECH_POST, 'employer', verified_posting_key_from_url(_MANTECH_POST),
-                     'employer_ownership_verified', 'trusted'))
+                     'official_found_verified', 'trusted'))
             with self.assertRaises(ValueError):
                 enrich_jobs.save_enrichment_attempt(job, result.description_result,
                     official_resolution=replace(result, employer_provenance=None))
@@ -1280,13 +1283,47 @@ class P1bTrustPropagationTests(unittest.TestCase):
 
 
 class P1bCorporateEvidenceTests(unittest.TestCase):
-    """Corporate identity evidence. Tests requiring Microdata, RDFa or linked
-    same-host organization evidence are deferred to P1c-2 (separate patch)."""
+    """Approved alternative structured encodings on the qualified corporate host."""
 
     def test_p1b_json_ld_organization_remains_valid(self):
         org = {'@type': 'Organization', 'name': P1B_COMPANY, 'url': P1B_ROOT}
         html = '<script type="application/ld+json">' + json.dumps(org) + '</script>'
         self.assertIsNone(careers.corporate_brand_failure_reason(html, P1B_COMPANY, P1B_ROOT))
+
+    def test_p1b_microdata_organization_on_the_root_is_accepted(self):
+        html = ('<div itemscope itemtype="https://schema.org/Organization"><span itemprop="name">'
+                f'{P1B_COMPANY}</span><link itemprop="url" href="{P1B_ROOT}"></div>')
+        self.assertIsNone(careers.corporate_brand_failure_reason(html, P1B_COMPANY, P1B_ROOT))
+
+    def test_p1b_rdfa_organization_on_the_root_is_accepted(self):
+        html = (f'<div vocab="https://schema.org/" typeof="Organization"><span property="name">{P1B_COMPANY}'
+                f'</span><a property="url" href="{P1B_ROOT}">Home</a></div>')
+        self.assertIsNone(careers.corporate_brand_failure_reason(html, P1B_COMPANY, P1B_ROOT))
+
+    def test_p1b_alternative_encodings_keep_exact_name_and_host_binding(self):
+        for name, url in (('Acme Analytics Partners', P1B_ROOT), (P1B_COMPANY, 'https://elsewhere.example/')):
+            html = ('<div itemscope itemtype="https://schema.org/Organization"><span itemprop="name">'
+                    f'{name}</span><link itemprop="url" href="{url}"></div>')
+            self.assertIsNotNone(careers.corporate_brand_failure_reason(html, P1B_COMPANY, P1B_ROOT), (name, url))
+
+    def test_p1b_same_host_linked_page_organization_confirms_the_root(self):
+        about = P1B_ROOT + 'about'
+        org = {'@type': 'Organization', 'name': P1B_COMPANY, 'url': P1B_ROOT}
+        pages = {P1B_ROOT: f'<title>{P1B_COMPANY}</title><a href="{about}">About us</a><a href="{P1B_BOARD}">Careers</a>',
+                 about: '<script type="application/ld+json">' + json.dumps(org) + '</script>'} | p1b_tenant_pages()
+        job = original() | {'company_name': P1B_COMPANY, 'title': 'Analytics Engineer', 'location': 'Remote'}
+        careers.CAREERS_CACHE.clear()
+        ATS_DISCOVERY_CACHE.clear()
+
+        def respond(request):
+            body = pages.get(str(request.url))
+            if isinstance(body, httpx.Response):
+                return body
+            return httpx.Response(200 if body is not None else 404, text=body or '',
+                                  headers={'content-type': 'text/html'})
+        with httpx.Client(transport=httpx.MockTransport(respond), follow_redirects=True) as client:
+            candidates = careers.discover_employer_candidates(job, client)
+        self.assertEqual([(c.url, c.source) for c in candidates], [(P1B_OTHER_POST, 'employer')])
 
     def test_p1b_page_title_only_root_is_not_corporate_identity(self):
         html = f'<title>{P1B_COMPANY}</title><meta property="og:site_name" content="{P1B_COMPANY}">'

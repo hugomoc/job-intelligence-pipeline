@@ -305,6 +305,47 @@ def ownership_proof(company: str, careers_url: str, posting_url: str) -> dict:
             "careers_url": careers_url, "inventory_url": careers_url, "posting_url": posting_url}
 
 
+def admit_chain_to_registry(proof: dict, company: str) -> dict:
+    """Admit an A -> B/C chain through the real discovery-observation path.
+
+    P1c-2 review (approved 4C): a fresh chain grants ownership only after its
+    relationship is admitted to the registry, as discovery does before any
+    save. Fixtures that build chain resolutions by hand call this first.
+    """
+    from src import employer_ownership_registry as registry
+    from src.enrichment.job_identity import normalize_company_name
+    from src.verified_posting_identity import OWNERSHIP_CHAIN_BASIS
+    key = normalize_company_name(company)
+    observation = registry.open_observation(key, company)
+    base = dict(company=key, company_name=company, corporate_root=proof["corporate_root"],
+                corporate_url=proof["corporate_url"], root_source=proof["root_source"], corporate_basis="A_jsonld")
+    registry.record_admission(observation, dict(base, kind=registry.KIND_CORPORATE_ROOT))
+    registry.record_admission(observation, dict(
+        base, kind=registry.KIND_RECRUITMENT, basis=OWNERSHIP_CHAIN_BASIS, careers_url=proof["careers_url"],
+        published_destination=proof.get("published_destination") or proof["careers_url"]))
+    return registry.persist_observations([observation])
+
+
+def link_owner_to_registry(record_key: str, company: str, careers_url: str, posting_url: str) -> str:
+    """Make an ownership-grade record TRANSFERABLE under P1c-2 (approved policy 4):
+    admit its chain to the registry and store the durable link on the record."""
+    from src import employer_ownership_registry as registry
+    from src.enrichment.job_identity import normalize_company_name
+    admit_chain_to_registry(ownership_proof(company, careers_url, posting_url), company)
+    entry_id = registry.recruitment_entry_id(normalize_company_name(company),
+                                             registry_root(company), posting_url)
+    mark_ownership_verified(record_key)
+    with database.get_connection() as connection:
+        connection.execute("UPDATE job_enrichment_attempts SET ownership_registry_entry_id = ? WHERE record_key = ?",
+                           [entry_id, record_key])
+    return entry_id
+
+
+def registry_root(company: str) -> str:
+    from src.enrichment.employer_careers import corporate_roots
+    return corporate_roots(company)[0]
+
+
 def mark_ownership_verified(record_key: str) -> None:
     """A stored verification written with attested employer ownership (P1c-1)."""
     with database.get_connection() as connection:
@@ -705,6 +746,8 @@ def test_monzo_historical_lensa_record_resolves_official_url_without_refetching_
                 reason="identity accepted",
             )
 
+            # P1c-2 4C: the chain is admitted, as discovery does before a save.
+            admit_chain_to_registry(ownership_proof("Monzo", "https://boards.greenhouse.io/monzo", GREENHOUSE_MONZO_URL), "Monzo")
             return OfficialJobResolutionResult(
                 status=OFFICIAL_FOUND_VERIFIED,
                 official_job_url=GREENHOUSE_MONZO_URL,
@@ -1145,6 +1188,8 @@ def test_glassdoor_blocked_page_uses_verified_official_description() -> None:
         original_resolve = enrich_jobs.resolve_official_job
 
         def fake_resolve_official_job(job, client):
+            # P1c-2 4C: the chain is admitted, as discovery does before a save.
+            admit_chain_to_registry(ownership_proof("Example Co", "https://boards.greenhouse.io/example", "https://boards.greenhouse.io/example/jobs/123"), "Example Co")
             return OfficialJobResolutionResult(
                 status=OFFICIAL_FOUND_VERIFIED,
                 official_job_url="https://boards.greenhouse.io/example/jobs/123",
@@ -1533,7 +1578,10 @@ def test_authoritative_official_url_reuses_description_offline() -> None:
         )
         # P1c-1: only a stored verification with attested employer ownership may
         # confer verification by reuse (legacy rows: see the P1b reuse test).
-        mark_ownership_verified("linkedin-robots")
+        # P1c-2 review (approved policy 4): and only while it is linked to a
+        # current registry entry for this employer and exact tenant.
+        link_owner_to_registry("linkedin-robots", "Robots and Pencils",
+                               "https://boards.greenhouse.io/robotsandpencils", official_url)
         insert_raw_job(
             "greenhouse-robots",
             source="greenhouse",
@@ -2539,6 +2587,7 @@ def test_p1c1_save_time_rejects_search_dependent_and_mismatched_tenant_proof() -
 def test_p1c1_save_time_accepts_independently_attested_ownership() -> None:
     def scenario() -> None:
         proof = ownership_proof("Acme Analytics", "https://job-boards.greenhouse.io/acmeanalytics", P1B_GH)
+        admit_chain_to_registry(proof, "Acme Analytics")   # P1c-2 4C: as discovery admits it
         attempt = p1b_save_found("p1c1-attested", "employer", provenance=proof, attestation="chain",
                                  expect_ownership_rejection=False)
         assert attempt["official_url_status"] == OFFICIAL_FOUND_VERIFIED

@@ -393,6 +393,10 @@ def fetched(company="Acme Analytics"):
 
 
 def resolution(status, result, *, attested=False):
+    if attested:   # P1c-2 4C: the chain is admitted, as discovery does before a save
+        from src.test_enrich_jobs_official_retry import admit_chain_to_registry
+        admit_chain_to_registry(ownership_proof("Acme Analytics", "https://job-boards.greenhouse.io/acmeanalytics",
+                                                P1C_GH), "Acme Analytics")
     identity = validate_job_identity(original_title="Senior Data Engineer", original_company="Acme Analytics",
                                      resolved_title=result.resolved_title, resolved_company=result.resolved_company,
                                      original_location="Remote", resolved_location=result.resolved_location)
