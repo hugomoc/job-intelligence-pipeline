@@ -553,3 +553,83 @@ def test_a_description_recovered_by_enrichment_is_scored_in_the_same_run():
         assert fakes.saved == ["job-0"]
         assert (result.scores_saved, result.remaining_eligible) == (1, 0)
     with_temp_review_database(run)
+
+
+# Part 7: per-run reporting.
+from zoneinfo import ZoneInfo  # noqa: E402
+
+from src.run_report import FreshCoverage, RunReport, fresh_coverage  # noqa: E402
+
+
+def test_run_report_rate_and_lines():
+    report = RunReport(attempts=20, descriptions_recovered=5, newly_scored=4, policy_skipped=3,
+                       fresh=FreshCoverage(new_relevant=6, attempted=5, scored=2))
+    assert report.recovery_rate == 0.25
+    assert report.lines() == (
+        "Run report", "Attempts: 20", "Descriptions recovered: 5", "Recovery rate: 25%",
+        "Newly scored jobs (any verdict): 4",
+        "Fresh coverage: 6 new relevant today; attempted 5; scored 2", "Policy-skipped: 3")
+    empty = RunReport(attempts=0, descriptions_recovered=0, newly_scored=0, policy_skipped=0, fresh=None)
+    assert empty.recovery_rate is None
+    assert "Recovery rate: n/a" in empty.lines() and "Fresh coverage: unavailable" in empty.lines()
+    assert report.as_dict()["recovery_rate"] == 0.25
+
+
+def test_fresh_coverage_counts_todays_new_relevant_jobs():
+    from src import database
+
+    local = ZoneInfo("America/Los_Angeles")
+    now = datetime(2026, 12, 9, 18, tzinfo=local)
+
+    def scenario():
+        rows = [
+            ("today-scored", "Senior Data Engineer", datetime(2026, 12, 9, 1, tzinfo=local)),
+            ("today-attempted", "Analytics Engineer", datetime(2026, 12, 9, 9, tzinfo=local)),
+            ("today-untouched", "Data Engineer", datetime(2026, 12, 9, 10, tzinfo=local)),
+            ("today-offtarget", "Registered Nurse", datetime(2026, 12, 9, 11, tzinfo=local)),
+            ("today-applied", "Data Engineer", datetime(2026, 12, 9, 12, tzinfo=local)),
+            ("yesterday", "Data Engineer", datetime(2026, 12, 8, 23, 59, tzinfo=local)),
+        ]
+        with database.get_connection() as connection:
+            for key, title, discovered in rows:
+                connection.execute(
+                    "INSERT INTO raw_jobs (record_key, job_fingerprint, source, title, company_name, apply_url, "
+                    "discovered_at) VALUES (?, ?, 'linkedin', ?, 'Acme', ?, ?)",
+                    [key, key, title, f"https://www.linkedin.com/jobs/view/{key}/", discovered])
+            connection.execute("CREATE TABLE IF NOT EXISTS application_status (record_key VARCHAR, status VARCHAR)")
+            connection.execute("INSERT INTO application_status (record_key, status) VALUES ('today-applied', 'applied')")
+            connection.execute("CREATE TABLE candidate_assessments (record_key VARCHAR, completed_at TIMESTAMPTZ)")
+            connection.execute("INSERT INTO candidate_assessments VALUES ('today-scored', now())")
+        from src.test_enrich_jobs_official_retry import insert_attempt
+        for key in ("today-scored", "today-attempted", "yesterday"):
+            insert_attempt(key, source="linkedin", status="enriched", attempted_at=now)
+        assert fresh_coverage(now) == FreshCoverage(new_relevant=3, attempted=2, scored=1)
+    with_temp_database(scenario)
+
+
+def test_daily_workflow_reports_the_run():
+    from dataclasses import replace
+
+    from src import database
+    from src.test_candidate_assessments import JD
+    from src.test_recommendation_repository import with_temp_review_database
+    from src.test_scoring_queue_guards import ProviderFakes, candidate_with_jobs, no_enrichment, run_service
+
+    def run():
+        candidate_with_jobs(1)
+        with database.get_connection() as connection:
+            connection.execute("UPDATE raw_jobs SET description = 'Short alert' WHERE record_key = 'job-0'")
+
+        def enrichment(**kwargs):
+            with database.get_connection() as connection:
+                connection.execute("UPDATE raw_jobs SET description = ? WHERE record_key = 'job-0'", [JD])
+            return replace(no_enrichment(), jobs_selected=4, jobs_processed=4, descriptions_updated=1,
+                           policy_skipped=2)
+
+        result = run_service(None, ProviderFakes(), enrichment=enrichment)
+        report = result.run_report
+        assert (report["attempts"], report["descriptions_recovered"], report["recovery_rate"]) == (4, 1, 0.25)
+        assert (report["newly_scored"], report["policy_skipped"]) == (1, 2)
+        assert report["fresh"] is not None
+        assert "Run report" in result.log_lines and "Recovery rate: 25%" in result.log_lines
+    with_temp_review_database(run)

@@ -116,6 +116,7 @@ class EnrichmentSummary:
     search_circuit: dict | None = None
     recovery_record_keys: tuple[str, ...] | None = None
     source_outcomes: dict[str, dict[str, int]] = field(default_factory=dict)
+    policy_skipped: int = 0
 
 
 @dataclass(frozen=True)
@@ -144,6 +145,7 @@ class UiBacklogSummary:
     screening_limit: int = 0
     screening_attempts: int = 0
     screening_decisions_saved: int = 0
+    run_report: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -386,6 +388,7 @@ def run_description_enrichment(
             persistence_error=batch_summary.totals.get("persistence_error", 0),
             invalid_url=batch_summary.totals["invalid_url"],
             not_improved=batch_summary.totals["not_improved"],
+            policy_skipped=batch_summary.totals.get("policy_skipped", 0),
             rule_matches_refreshed=rule_matches_refreshed,
             log_lines=tuple(log_lines),
             never_attempted=queue_summary["fresh_description"],
@@ -536,6 +539,8 @@ def run_unscored_job_backlog(
             outcome_lines += (f"Stopped at the all-unscored cap of {cap}; {remaining} eligible "
                               "jobs remain for a later run. The backlog is not fully drained.",)
         log_lines = limit_lines + tuple(log_lines) + outcome_lines
+        from src.run_report import build_run_report
+        run_report = build_run_report(enrichment_summary, newly_scored=summary.scores_saved)
         combined_log_lines = (
             (
                 "Automatic description enrichment",
@@ -561,6 +566,8 @@ def run_unscored_job_backlog(
             + enrichment_summary.log_lines
             + ("", "AI scoring")
             + log_lines
+            + ("",)
+            + run_report.lines()
         )
 
         result = UiBacklogSummary(
@@ -588,6 +595,7 @@ def run_unscored_job_backlog(
             screening_limit=screening_budget.limit,
             screening_attempts=screening_attempts,
             screening_decisions_saved=screening_saved,
+            run_report=run_report.as_dict(),
         )
 
         if run_id:
