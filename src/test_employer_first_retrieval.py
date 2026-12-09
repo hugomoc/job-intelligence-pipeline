@@ -452,8 +452,17 @@ def _expired_cases():
         "source-410": dict(previous_http_status=410, previous_requested_url="https://www.linkedin.com/jobs/view/source-410/"),
         "official-404": dict(previous_http_status=404, previous_requested_url=official, official_job_url=official,
                              official_url_status="FOUND_VERIFIED"),
-        "closed": dict(actionability_status="INACTIVE"),
+        "closed": dict(_verified_fields(), actionability_status="INACTIVE",
+                       actionability_posting_key="greenhouse:123",
+                       actionability_official_url=_verified_fields()["official_job_url"]),
     }
+
+
+def _verified_fields():
+    from src.test_actionability import job as actionable_job
+    verified = actionable_job()
+    return {key: verified[key] for key in ("official_url_status", "official_job_url", "verified_posting_key",
+                                           "verified_posting_key_source", "verified_posting_key_trust")}
 
 
 @pytest.mark.parametrize("case", list(_expired_cases()))
@@ -470,6 +479,13 @@ def test_confirmed_expired_postings_are_excluded_from_automatic_retry(case):
          official_job_url="https://boards.greenhouse.io/example/jobs/9", official_url_status="MATCHED_UNVERIFIED"),
     dict(previous_http_status=403, previous_requested_url="https://www.linkedin.com/jobs/view/x/"),
     dict(actionability_status="UNKNOWN"),
+    # Stale: closed state recorded for another posting than the one now verified.
+    dict(_verified_fields(), actionability_status="INACTIVE", actionability_posting_key="greenhouse:999",
+         actionability_official_url="https://boards.greenhouse.io/acme/jobs/999"),
+    dict(_verified_fields(), actionability_status="INACTIVE", actionability_posting_key="greenhouse:123",
+         actionability_official_url="https://boards.greenhouse.io/acme/jobs/999"),
+    # No trusted posting at all: a closed state cannot be bound to anything.
+    dict(actionability_status="INACTIVE", actionability_posting_key="greenhouse:123"),
 ])
 def test_other_failures_are_not_expiry(fields):
     retry = _plan_job("x", 6, attempted_days=8, **fields)
@@ -575,36 +591,43 @@ def test_run_report_rate_and_lines():
     assert report.as_dict()["recovery_rate"] == 0.25
 
 
-def test_fresh_coverage_counts_todays_new_relevant_jobs():
-    from src import database
+PACIFIC = ZoneInfo("America/Los_Angeles")
+COHORT_NOW = datetime(2026, 12, 9, 18, tzinfo=PACIFIC)
 
-    local = ZoneInfo("America/Los_Angeles")
-    now = datetime(2026, 12, 9, 18, tzinfo=local)
 
-    def scenario():
-        rows = [
-            ("today-scored", "Senior Data Engineer", datetime(2026, 12, 9, 1, tzinfo=local)),
-            ("today-attempted", "Analytics Engineer", datetime(2026, 12, 9, 9, tzinfo=local)),
-            ("today-untouched", "Data Engineer", datetime(2026, 12, 9, 10, tzinfo=local)),
-            ("today-offtarget", "Registered Nurse", datetime(2026, 12, 9, 11, tzinfo=local)),
-            ("today-applied", "Data Engineer", datetime(2026, 12, 9, 12, tzinfo=local)),
-            ("yesterday", "Data Engineer", datetime(2026, 12, 8, 23, 59, tzinfo=local)),
-        ]
-        with database.get_connection() as connection:
-            for key, title, discovered in rows:
-                connection.execute(
-                    "INSERT INTO raw_jobs (record_key, job_fingerprint, source, title, company_name, apply_url, "
-                    "discovered_at) VALUES (?, ?, 'linkedin', ?, 'Acme', ?, ?)",
-                    [key, key, title, f"https://www.linkedin.com/jobs/view/{key}/", discovered])
-            connection.execute("CREATE TABLE IF NOT EXISTS application_status (record_key VARCHAR, status VARCHAR)")
-            connection.execute("INSERT INTO application_status (record_key, status) VALUES ('today-applied', 'applied')")
-            connection.execute("CREATE TABLE candidate_assessments (record_key VARCHAR, completed_at TIMESTAMPTZ)")
-            connection.execute("INSERT INTO candidate_assessments VALUES ('today-scored', now())")
-        from src.test_enrich_jobs_official_retry import insert_attempt
-        for key in ("today-scored", "today-attempted", "yesterday"):
-            insert_attempt(key, source="linkedin", status="enriched", attempted_at=now)
-        assert fresh_coverage(now) == FreshCoverage(new_relevant=3, attempted=2, scored=1)
-    with_temp_database(scenario)
+def _inventory_job(key, discovered, *, exact=None, title="Senior Data Engineer", status="new", **fields):
+    return dict(record_key=key, exact_posting_key=exact or key, title=title, application_status=status,
+                discovered_at=discovered, source="linkedin", **fields)
+
+
+def test_fresh_cohort_uses_pacific_days_exact_postings_and_earliest_discovery():
+    from src.targeted_enrichment import fresh_cohort
+    utc = timezone.utc
+    jobs = [
+        _inventory_job("pt-after-midnight", datetime(2026, 12, 9, 8, 30, tzinfo=utc)),   # 00:30 PT Dec 9
+        _inventory_job("pt-before-midnight", datetime(2026, 12, 9, 7, 30, tzinfo=utc)),  # 23:30 PT Dec 8
+        _inventory_job("alias-a", datetime(2026, 12, 9, 17, tzinfo=PACIFIC), exact="exact:shared"),
+        _inventory_job("alias-b", datetime(2026, 12, 9, 9, tzinfo=PACIFIC), exact="exact:shared"),
+        _inventory_job("old-alias", datetime(2026, 12, 8, 9, tzinfo=PACIFIC), exact="exact:reposted"),
+        _inventory_job("new-alias", datetime(2026, 12, 9, 9, tzinfo=PACIFIC), exact="exact:reposted"),
+        _inventory_job("applied-alias", datetime(2026, 12, 9, 9, tzinfo=PACIFIC), exact="exact:handled",
+                       status="applied"),
+        _inventory_job("new-handled-alias", datetime(2026, 12, 9, 9, tzinfo=PACIFIC), exact="exact:handled"),
+        _inventory_job("off-target", datetime(2026, 12, 9, 9, tzinfo=PACIFIC), title="Registered Nurse"),
+        _inventory_job("skill-gap", datetime(2026, 12, 9, 9, tzinfo=PACIFIC), critical_skill_gaps=["Rust"]),
+        _inventory_job("unknown-date", None),
+    ]
+    cohort = fresh_cohort(jobs, now=COHORT_NOW)
+    assert cohort == {"pt-after-midnight": ("pt-after-midnight",), "exact:shared": ("alias-a", "alias-b")}
+
+
+def test_fresh_coverage_counts_postings_attempted_and_scored_in_this_run():
+    from src.run_report import fresh_coverage
+    cohort = {"exact:one": ("a1", "a2"), "exact:two": ("b1",), "exact:three": ("c1",)}
+    coverage = fresh_coverage(cohort, processed_record_keys=("a2", "b1", "elsewhere"), scored_record_keys=("a1",))
+    assert coverage == FreshCoverage(new_relevant=3, attempted=2, scored=1)
+    assert fresh_coverage(None, (), ()) is None
+    assert fresh_coverage({}, ("x",), ("y",)) == FreshCoverage(0, 0, 0)
 
 
 def test_daily_workflow_reports_the_run():
@@ -620,16 +643,42 @@ def test_daily_workflow_reports_the_run():
         with database.get_connection() as connection:
             connection.execute("UPDATE raw_jobs SET description = 'Short alert' WHERE record_key = 'job-0'")
 
+        # The cohort is fixed when the plan loads: three fresh postings, one of
+        # them (exact:old) scored before this run and not attempted in it.
+        cohort = {"exact:job-0": ("job-0",), "exact:other": ("other-1",), "exact:old": ("old-1",)}
+
         def enrichment(**kwargs):
             with database.get_connection() as connection:
                 connection.execute("UPDATE raw_jobs SET description = ? WHERE record_key = 'job-0'", [JD])
             return replace(no_enrichment(), jobs_selected=4, jobs_processed=4, descriptions_updated=1,
-                           policy_skipped=2)
+                           policy_skipped=2, fresh_cohort=cohort,
+                           processed_record_keys=("job-0", "other-1", "not-fresh-1", "not-fresh-2"))
 
         result = run_service(None, ProviderFakes(), enrichment=enrichment)
         report = result.run_report
         assert (report["attempts"], report["descriptions_recovered"], report["recovery_rate"]) == (4, 1, 0.25)
         assert (report["newly_scored"], report["policy_skipped"]) == (1, 2)
-        assert report["fresh"] is not None
+        assert report["fresh"] == {"new_relevant": 3, "attempted": 2, "scored": 1}
         assert "Run report" in result.log_lines and "Recovery rate: 25%" in result.log_lines
+        assert "Fresh coverage: 3 new relevant today; attempted 2; scored 1" in result.log_lines
     with_temp_review_database(run)
+
+
+def test_plan_loader_captures_the_fresh_cohort_once_from_the_full_inventory(monkeypatch):
+    from src.ui import daily_workflow_service
+    jobs = [plan_job("fresh", discovered_at=datetime.now(PACIFIC)),
+            plan_job("fresh-2", discovered_at=datetime.now(PACIFIC)),
+            plan_job("old", discovered_at=datetime(2026, 1, 1, tzinfo=PACIFIC))]
+    monkeypatch.setattr(daily_workflow_service, "load_jobs_to_enrich", lambda **kwargs: [dict(j) for j in jobs])
+    monkeypatch.setattr(daily_workflow_service, "load_sources", lambda: [])
+    _, stats = daily_workflow_service.load_daily_enrichment_plan(limit=1, include_fresh_cohort=True)
+    # The whole inventory, not just the one job the limit selects.
+    assert stats["fresh_cohort"] == {"exact:fresh": ("fresh",), "exact:fresh-2": ("fresh-2",)}
+    assert stats["selected"] == 1
+    _, plain = daily_workflow_service.load_daily_enrichment_plan(limit=1)
+    assert "fresh_cohort" not in plain
+
+
+@pytest.mark.parametrize("name", ["Softworld", "Softworld, a Kelly Company", "Sira Consulting", "Flexton Inc."])
+def test_added_staffing_agencies_are_recognized(name):
+    assert is_staffing_agency(name)

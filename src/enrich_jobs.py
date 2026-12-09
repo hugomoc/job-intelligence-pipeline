@@ -235,6 +235,7 @@ class EnrichmentBatchSummary:
     log_lines: tuple[str, ...]
     persistence_error: int = 0
     source_outcomes: dict[str, dict[str, int]] = field(default_factory=dict)
+    processed_record_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1979,11 +1980,15 @@ def _annotate_actionability_status(connection, jobs):
     if not jobs or not connection.execute(
             "SELECT 1 FROM information_schema.tables WHERE table_name = 'job_actionability'").fetchone():
         return
-    statuses = dict(connection.execute(
-        "SELECT record_key, actionability_status FROM job_actionability WHERE record_key IN (SELECT unnest(?))",
-        [[job["record_key"] for job in jobs]]).fetchall())
+    checks = {key: (status, posting_key, official_url) for key, status, posting_key, official_url in connection.execute(
+        "SELECT record_key, actionability_status, actionability_posting_key, actionability_official_url "
+        "FROM job_actionability WHERE record_key IN (SELECT unnest(?))",
+        [[job["record_key"] for job in jobs]]).fetchall()}
     for job in jobs:
-        job.setdefault("actionability_status", statuses.get(job["record_key"]))
+        status, posting_key, official_url = checks.get(job["record_key"], (None, None, None))
+        job.setdefault("actionability_status", status)
+        job.setdefault("actionability_posting_key", posting_key)
+        job.setdefault("actionability_official_url", official_url)
 
 
 EXPIRED_HTTP_STATUSES = frozenset({404, 410})
@@ -1993,11 +1998,16 @@ def confirmed_expired(job: dict[str, Any]) -> bool:
     """Expired on the source URL or the verified official posting only.
 
     The saved attempt's request was one of those two URLs (search candidates are
-    never saved as the attempt result), or the activity check of the exact
-    verified posting found it closed or expired.
+    never saved as the attempt result), or the activity check found the exact
+    verified posting closed or expired. A stored check counts only while it is
+    bound to the record's current trusted posting key and official URL.
     """
     if str(job.get("actionability_status") or "") == "INACTIVE":
-        return True
+        from src.actionability import trusted_key
+        key = trusted_key(job)
+        if (key and key == job.get("actionability_posting_key")
+                and job.get("official_job_url") == job.get("actionability_official_url")):
+            return True
     if job.get("previous_http_status") not in EXPIRED_HTTP_STATUSES:
         return False
     requested = str(job.get("previous_requested_url") or "")
@@ -2404,6 +2414,7 @@ def process_enrichment_batch(
     totals = default_enrichment_totals()
     updated_count = 0
     processed_count = 0
+    processed_record_keys: list[str] = []
     source_outcomes: dict[str, dict[str, int]] = {}
     stopped_for_time_budget = False
     started_at = time.monotonic()
@@ -2559,6 +2570,7 @@ def process_enrichment_batch(
                 f"updated: {'yes' if updated else 'no'}"
             )
         processed_count += 1
+        processed_record_keys.append(job["record_key"])
 
         if rate_limit_guard is not None and rate_limit_guard.stopped:
             log("Stopping enrichment after excessive rate limiting; completed attempts are saved.")
@@ -2590,6 +2602,7 @@ def process_enrichment_batch(
         log_lines=tuple(log_lines),
         persistence_error=totals["persistence_error"],
         source_outcomes=source_outcomes,
+        processed_record_keys=tuple(processed_record_keys),
     )
 
 

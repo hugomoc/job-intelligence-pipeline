@@ -117,6 +117,9 @@ class EnrichmentSummary:
     recovery_record_keys: tuple[str, ...] | None = None
     source_outcomes: dict[str, dict[str, int]] = field(default_factory=dict)
     policy_skipped: int = 0
+    # Fresh coverage: today's cohort (fixed at plan load) and this run's attempts.
+    fresh_cohort: dict[str, tuple[str, ...]] | None = None
+    processed_record_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -265,7 +268,8 @@ def refresh_rule_matches() -> int:
 
 def load_daily_enrichment_plan(*, limit, minimum_words=80, source=None,
                                retry_failed=True, resume_hash=None,
-                               actionability_only=False, recent_hidden_days=None):
+                               actionability_only=False, recent_hidden_days=None,
+                               include_fresh_cohort=False):
     """Full stored inventory, then the SAME pure selector for UI and execution.
 
     No generic 10,000-row truncation, no authoritative-reuse writes. Production
@@ -291,6 +295,11 @@ def load_daily_enrichment_plan(*, limit, minimum_words=80, source=None,
         selected, stats = plan_daily_enrichment(inventory, limit, retry_failed=retry_failed,
                                                minimum_words=minimum_words,
                                                actionability_only=actionability_only, lensa_cap=lensa_cap)
+    if include_fresh_cohort:
+        # Fixed once, from the full inventory, when the run's plan loads: the
+        # fresh-coverage denominator cannot move during the run.
+        from src.targeted_enrichment import fresh_cohort
+        stats['fresh_cohort'] = fresh_cohort(inventory)
     for configured in load_sources():
         stats['pending_employer_by_source'].setdefault(configured['source_id'], 0)
         stats['pending_employer_all_new_by_source'].setdefault(configured['source_id'], 0)
@@ -321,7 +330,9 @@ def run_description_enrichment(
             limit=limit, minimum_words=minimum_words, source=source,
             retry_failed=retry_failed, resume_hash=resume_hash,
             actionability_only=actionability_only, recent_hidden_days=recent_hidden_days,
+            include_fresh_cohort=True,
         )
+        fresh = queue_summary.pop("fresh_cohort", None)
         log_lines: list[str] = [
             f"Jobs selected for enrichment/employer verification: {len(jobs)}",
             "Runnable queue: " + str(queue_summary),
@@ -389,6 +400,8 @@ def run_description_enrichment(
             invalid_url=batch_summary.totals["invalid_url"],
             not_improved=batch_summary.totals["not_improved"],
             policy_skipped=batch_summary.totals.get("policy_skipped", 0),
+            fresh_cohort=fresh,
+            processed_record_keys=tuple(getattr(batch_summary, "processed_record_keys", ())),
             rule_matches_refreshed=rule_matches_refreshed,
             log_lines=tuple(log_lines),
             never_attempted=queue_summary["fresh_description"],
@@ -540,7 +553,8 @@ def run_unscored_job_backlog(
                               "jobs remain for a later run. The backlog is not fully drained.",)
         log_lines = limit_lines + tuple(log_lines) + outcome_lines
         from src.run_report import build_run_report
-        run_report = build_run_report(enrichment_summary, newly_scored=summary.scores_saved)
+        run_report = build_run_report(enrichment_summary, newly_scored=summary.scores_saved,
+                                      scored_record_keys=getattr(summary, "saved_record_keys", ()))
         combined_log_lines = (
             (
                 "Automatic description enrichment",

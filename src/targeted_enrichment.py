@@ -1,4 +1,7 @@
 """Select first attempts and transient retries using the shared target-role rules."""
+from datetime import datetime, time, timezone
+from zoneinfo import ZoneInfo
+
 from src.enrichment.capacity import select_with_lensa_cap
 from src.job_title_filter import classify_job_title
 from src.posting_association import association_scope
@@ -83,6 +86,54 @@ def _unhandled_members(members):
     return []
 
 
+def _representative(members):
+    """Keep a usable JD and authoritative identity when an exact posting has
+    several email occurrences. Only scheduling state is shared otherwise."""
+    from src.actionability import trusted_key
+    from src.enrich_jobs import as_utc_datetime
+    oldest = datetime.min.replace(tzinfo=timezone.utc)
+    return max(members, key=lambda j: (
+        bool(trusted_key(j)), description_state(j) == 'FULL_JD',
+        as_utc_datetime(j.get('description_updated_at')) or oldest,
+        as_utc_datetime(j.get('previous_attempted_at')) or oldest,
+        str(j.get('record_key') or '')))
+
+
+def _relevant_posting(job, members):
+    """Target-role relevance shared by the queue and fresh-coverage reporting."""
+    classification = classify_job_title(job.get('title'))
+    conflicting_identity = (not job.get('application_status_group')
+                            and len({association_scope(j) for j in members} - {''}) > 1)
+    return (not conflicting_identity
+            and classification.category in {'STRONG_MATCH', 'POSSIBLE_MATCH'}
+            and classification.matched_pattern is not None
+            and not job.get('critical_skill_gaps'))
+
+
+FRESH_TIMEZONE = ZoneInfo("America/Los_Angeles")
+
+
+def fresh_cohort(jobs, *, now=None):
+    """Today's (Pacific Time) new relevant postings: {posting key: member record keys}.
+
+    One entry per exact posting (the queue's own identity grouping), fresh by the
+    earliest discovery of any member, with the queue's effective application
+    status and relevance rules. Unknown discovery dates are never fresh.
+    """
+    from src.enrich_jobs import as_utc_datetime
+    reference = as_utc_datetime(now) or datetime.now(timezone.utc)
+    day_start = datetime.combine(reference.astimezone(FRESH_TIMEZONE).date(), time.min, tzinfo=FRESH_TIMEZONE)
+    cohort = {}
+    for key, members in processing_groups(jobs).items():
+        discovered = [as_utc_datetime(j.get('discovered_at')) for j in members]
+        if any(d is None for d in discovered) or min(discovered) < day_start:
+            continue
+        unhandled = _unhandled_members(members)
+        if unhandled and _relevant_posting(_representative(unhandled), members):
+            cohort[str(key)] = tuple(sorted(str(j['record_key']) for j in members))
+    return cohort
+
+
 def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, now=None,
                           actionability_only=False, lensa_cap=None):
     """One exact-identity queue for execution and diagnostics; no I/O.
@@ -116,13 +167,7 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
         if not unhandled:
             stats['excluded'] += 1
             continue
-        # Keep a usable JD and authoritative identity when an exact posting has
-        # several email occurrences. Only scheduling state is shared otherwise.
-        job = dict(max(unhandled, key=lambda j: (
-            bool(trusted_key(j)), description_state(j) == 'FULL_JD',
-            as_utc_datetime(j.get('description_updated_at')) or oldest,
-            as_utc_datetime(j.get('previous_attempted_at')) or oldest,
-            str(j.get('record_key') or ''))))
+        job = dict(_representative(unhandled))
         latest = max(members, key=lambda j: (
             as_utc_datetime(j.get('previous_attempted_at')) or oldest,
             as_utc_datetime(j.get('official_url_resolved_at')) or oldest))
@@ -142,12 +187,7 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
         classification = classify_job_title(job.get('title'))
         if not trusted_key(job):
             all_new_pending_sources[str(job.get('source') or 'unknown')] += 1
-        conflicting_identity = (not job.get('application_status_group')
-                                and len({association_scope(j) for j in members} - {''}) > 1)
-        relevant = (not conflicting_identity
-                    and classification.category in {'STRONG_MATCH', 'POSSIBLE_MATCH'}
-                    and classification.matched_pattern is not None
-                    and not job.get('critical_skill_gaps')
+        relevant = (_relevant_posting(job, members)
                     and (not job.get('has_current_complete_ai_assessment') or is_fit_recommended(job)))
         if not relevant:
             stats['excluded'] += 1

@@ -57,6 +57,7 @@ class BacklogSummary:
     screening_limit: int = 0
     screening_attempts: int = 0
     screening_decisions_saved: int = 0
+    saved_record_keys: tuple[str, ...] = ()
 
 
 def is_quota_exhausted(error: ResumeMatcherError) -> bool:
@@ -230,6 +231,7 @@ def score_backlog(
     )
 
     scores_saved = 0
+    saved_record_keys: list[str] = []
     jobs_skipped = 0
     failed_screen_keys = getattr(screening_summary, "failed_record_keys", ())
     screening_failures = len(failed_screen_keys) if isinstance(failed_screen_keys,(tuple,list,set,frozenset)) else 0
@@ -334,6 +336,7 @@ def score_backlog(
                         match=match,
                     )
                     scores_saved += 1
+                    saved_record_keys.append(job["record_key"])
                     if match.recommendation in {"apply","review","skip"}:
                         stage_counts("scoring", **{match.recommendation:1})
                     openai_scores_saved += 1
@@ -366,6 +369,7 @@ def score_backlog(
                 match=match,
             )
             scores_saved += 1
+            saved_record_keys.append(job["record_key"])
             if match.recommendation in {"apply","review","skip"}:
                 stage_counts("scoring", **{match.recommendation:1})
 
@@ -399,6 +403,7 @@ def score_backlog(
         candidates_selected=len(candidate_jobs),
         already_scored=already_scored,
         scores_saved=scores_saved,
+        saved_record_keys=tuple(saved_record_keys),
         jobs_failed=jobs_failed,
         gemini_scores_saved=gemini_scores_saved,
         openai_scores_saved=openai_scores_saved,
