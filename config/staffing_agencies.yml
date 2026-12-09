@@ -1,0 +1,28 @@
+# Curated staffing and recruiting agencies.
+#
+# For these companies the description is sought from the agency's own job
+# listings, then the original email URL; if both fail the job is left for
+# manual review (no public search). Any company not listed is treated as a
+# direct employer. Matching uses the discovery search name, ignoring case and
+# legal suffixes; an entry also matches names that begin with it.
+agencies:
+  - Adecco
+  - Aerotek
+  - Akkodis
+  - Allegis Group
+  - Apex Systems
+  - Beacon Hill Staffing Group
+  - CyberCoders
+  - Harnham
+  - Hays
+  - Insight Global
+  - Jobot
+  - Kelly Services
+  - Kforce
+  - Michael Page
+  - Modis
+  - Motion Recruitment
+  - Randstad
+  - Robert Half
+  - Robert Walters
+  - TEKsystems

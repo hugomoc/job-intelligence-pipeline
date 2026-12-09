@@ -1364,16 +1364,37 @@ def _resolve_from_candidates(
     )
 
 
+DIRECT_STAGE = "direct"   # employer careers site, then the company's ATS
+SEARCH_STAGE = "search"   # public search and the leads it supplies
+
+
 def resolve_official_job(
     job: dict,
     client: httpx.Client,
     search_circuit: PublicSearchCircuit | None = None,
-) -> OfficialJobResolutionResult:
-    """Discover direct ATS postings first, under a cooperative per-job budget."""
+    *,
+    stages: tuple[str, ...] = (DIRECT_STAGE, SEARCH_STAGE),
+    deadline: float | None = None,
+) -> OfficialJobResolutionResult | None:
+    """Discover direct ATS postings first, under a cooperative per-job budget.
+
+    Callers may run the stages separately (direct, then search later) under one
+    shared deadline. A direct-only call returns None when it is inconclusive.
+    """
     protect_http_client(client)
     timing = job.setdefault("enrichment_timing", {})
-    deadline = time.monotonic() + OFFICIAL_RESOLUTION_BUDGET_SECONDS
-    from src.enrichment.employer_careers import discover_employer_candidates, excluded_corporate_lead
+    if deadline is None:
+        deadline = time.monotonic() + OFFICIAL_RESOLUTION_BUDGET_SECONDS
+    if DIRECT_STAGE in stages:
+        direct = _resolve_direct_stage(job, client, deadline, timing)
+        if direct is not None or SEARCH_STAGE not in stages:
+            return direct
+    return _resolve_search_stage(job, client, search_circuit, deadline, timing)
+
+
+def _resolve_direct_stage(job, client, deadline, timing):
+    """Employer careers site, then the company's ATS. None when inconclusive."""
+    from src.enrichment.employer_careers import discover_employer_candidates
     employer_candidates = discover_employer_candidates(job, client, deadline=deadline)
     if employer_candidates:
         employer_result = resolve_from_candidates(job, client, employer_candidates, 'employer', deadline=deadline)
@@ -1409,7 +1430,12 @@ def resolve_official_job(
             OFFICIAL_SEARCH_DEFERRED,
         }:
             return ats_result
+    return None
 
+
+def _resolve_search_stage(job, client, search_circuit, deadline, timing):
+    """Public search, the leads it supplies, then the final outcome."""
+    from src.enrichment.employer_careers import discover_employer_candidates, excluded_corporate_lead
     if time.monotonic() >= deadline:
         return OfficialJobResolutionResult(
             status=OFFICIAL_SEARCH_DEFERRED, official_job_url=None,

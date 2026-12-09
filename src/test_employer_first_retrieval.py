@@ -277,3 +277,125 @@ def test_unattested_workable_posting_is_matched_only():
     assert result.status == resolver.OFFICIAL_MATCHED_UNVERIFIED
     assert result.official_job_url is None and result.ownership_attestation is None
     assert result.description_result.final_url == WORKABLE_POST
+
+
+# Part 3: retrieval order.
+from src import enrich_jobs  # noqa: E402
+from src.enrichment.staffing_agencies import is_staffing_agency  # noqa: E402
+
+EMAIL_URL = "https://www.linkedin.com/jobs/view/123/"
+GH_POST = "https://boards.greenhouse.io/example/jobs/123"
+
+
+def _order_job(company="Example Co", **fields):
+    return {"record_key": "order", "source": "linkedin", "title": "Data Engineer", "company_name": company,
+            "location": "Remote", "apply_url": EMAIL_URL, "description": "", "current_word_count": 0,
+            "description_state": "NEEDS_ENRICHMENT", "needs_description_enrichment": True, **fields}
+
+
+def _run_order(monkeypatch, job, *, ats=(), email_ok=False, search=()):
+    from src.test_enrich_jobs_official_retry import job_posting_html
+
+    events = []
+
+    def careers(job_arg, client, **kwargs):
+        if not kwargs.get("corporate_leads") and not kwargs.get("search_postings"):
+            events.append("careers")
+        return []
+
+    def ats_guesses(job=None, client=None):
+        events.append("ats")
+        return [resolver.OfficialJobCandidate(url, "Data Engineer", "greenhouse") for url in ats]
+
+    def searching(job_arg, client, provider=None):
+        events.append("search")
+        job_arg["public_search_trace"] = {"organic_results": []}
+        return [resolver.OfficialJobCandidate(url, "Data Engineer", "greenhouse") for url in search]
+
+    monkeypatch.setattr(employer_careers, "discover_employer_candidates", careers)
+    monkeypatch.setattr(resolver, "discover_ats_candidates", ats_guesses)
+    monkeypatch.setattr(resolver, "search_candidates", searching)
+    monkeypatch.setattr(resolver, "fetch_dynamic_job_description", lambda url: None)
+
+    def handler(request):
+        url = str(request.url)
+        if url == EMAIL_URL:
+            events.append("email")
+            return (httpx.Response(200, headers={"content-type": "text/html"}, text=job_posting_html())
+                    if email_ok else httpx.Response(404))
+        if url == GH_POST:
+            events.append("candidate")
+            return httpx.Response(200, headers={"content-type": "text/html"}, text=job_posting_html())
+        return httpx.Response(404)
+
+    outcome = {}
+
+    def scenario():
+        with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+            outcome["result"] = enrich_jobs.process_enrichment_job(job, client, defer_description_write=True)
+    with_temp_database(scenario)
+    return events, outcome["result"]
+
+
+def test_employer_stage_recovers_the_description_before_the_email_url(monkeypatch):
+    job = _order_job()
+    events, result = _run_order(monkeypatch, job, ats=[GH_POST])
+    assert events == ["careers", "ats", "candidate"]  # no email URL, no search
+    assert result.pending_description is not None and result.pending_description.final_url == GH_POST
+    assert result.official_resolution.status == resolver.OFFICIAL_MATCHED_UNVERIFIED
+    assert job["retrieval_order"] == "direct_employer"
+
+
+def test_email_url_is_next_and_search_is_skipped_when_it_recovers_the_description(monkeypatch):
+    job = _order_job()
+    events, result = _run_order(monkeypatch, job, email_ok=True)
+    assert events == ["careers", "ats", "email"]
+    assert result.pending_description is not None
+    assert result.official_resolution is None
+    assert job["search_skipped_reason"] == "description_recovered_from_email"
+
+
+def test_search_is_the_last_resort_for_direct_employers(monkeypatch):
+    job = _order_job()
+    events, result = _run_order(monkeypatch, job, search=[GH_POST])
+    assert events == ["careers", "ats", "email", "search", "candidate"]
+    assert result.pending_description is not None and result.pending_description.final_url == GH_POST
+
+
+def test_staffing_agencies_go_to_manual_review_instead_of_search(monkeypatch):
+    assert is_staffing_agency("Robert Half International Inc.")
+    job = _order_job(company="Robert Half")
+    events, result = _run_order(monkeypatch, job, search=[GH_POST])
+    assert events == ["careers", "ats", "email"]
+    assert result.pending_description is None and result.official_resolution is None
+    assert job["retrieval_order"] == "staffing_agency"
+    assert job["search_skipped_reason"] == "staffing_agency_manual_review"
+
+
+def test_employer_only_work_keeps_the_existing_single_resolution(monkeypatch):
+    job = _order_job(needs_description_enrichment=False, needs_official_resolution=True,
+                     requires_trusted_posting_key=True)
+    events, _ = _run_order(monkeypatch, job)
+    assert events == ["careers", "ats", "search"]  # no email fetch for employer-only work
+
+
+def test_official_cooldown_skips_the_employer_stage(monkeypatch):
+    job = _order_job(needs_official_resolution=False)
+    events, _ = _run_order(monkeypatch, job, email_ok=True)
+    assert events == ["email"]
+
+
+def test_protected_email_urls_stay_guarded_after_the_employer_stage(monkeypatch):
+    job = _order_job(apply_url="https://sg3email.lensa.com/ls/click/private-path?upn=private-query", source="lensa")
+    events, result = _run_order(monkeypatch, job, search=[GH_POST])
+    assert "email" not in events
+    assert result.result.status in {"policy_skipped", "enriched"}
+    assert events == ["careers", "ats", "search", "candidate"]
+
+
+def test_an_email_url_that_is_an_ats_posting_is_the_company_ats_step(monkeypatch):
+    job = _order_job(apply_url=GH_POST)
+    events, result = _run_order(monkeypatch, job)
+    assert events[0] == "candidate"  # fetched first, no careers or ATS guessing before it
+    assert "careers" not in events and "ats" not in events and "search" not in events
+    assert result.pending_description is not None
