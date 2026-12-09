@@ -330,6 +330,56 @@ def rippling_posting_scope(url: str) -> tuple[str, str] | None:
     return (match.group(1).casefold(), match.group(2).lower()) if match else None
 
 
+_WORKABLE_HOST = 'apply.workable.com'
+_TENANT_LABEL = r'[a-z0-9][a-z0-9-]*'
+_RESERVED_TENANT_LABELS = frozenset({'www', 'app', 'api', 'help', 'support', 'status', 'blog'})
+
+
+def additive_ats_posting_scope(url: str) -> tuple[str, str, str] | None:
+    """(platform, tenant, posting id) for Workable, JazzHR and Avature postings.
+
+    Tenant-qualified, like the Lever/Ashby path rules: Workable's tenant is the
+    account path slug on apply.workable.com; JazzHR's and Avature's tenant is
+    the exact subdomain host. Listing pages and tenantless short links return None.
+    """
+    p = _plain_https(str(url or ''))
+    if p is None:
+        return None
+    host = (p.hostname or '').casefold().rstrip('.')
+    segments = [s for s in p.path.split('/') if s]
+    if host == _WORKABLE_HOST:
+        if (len(segments) in (3, 4) and segments[1] == 'j'
+                and re.fullmatch(_TENANT_LABEL, segments[0], re.I)
+                and re.fullmatch(r'[A-Za-z0-9]{6,16}', segments[2])
+                and segments[3:] in ([], ['apply'])):
+            return ('workable', segments[0].casefold(), segments[2].upper())
+        return None
+    tenant = re.fullmatch(rf'({_TENANT_LABEL})\.applytojob\.com', host)
+    if tenant:
+        if (tenant.group(1) not in _RESERVED_TENANT_LABELS and len(segments) >= 2
+                and segments[0] == 'apply' and re.fullmatch(r'[A-Za-z0-9]{6,24}', segments[1])):
+            return ('jazzhr', host, segments[1])
+        return None
+    tenant = re.fullmatch(rf'({_TENANT_LABEL})\.avature\.net', host)
+    if tenant:
+        if tenant.group(1) in _RESERVED_TENANT_LABELS:
+            return None
+        lowered = [s.casefold() for s in segments]
+        ids = {v for k, v in parse_qsl(p.query) if k.casefold() == 'jobid' and re.fullmatch(r'[0-9]+', v)}
+        if 'jobdetail' in lowered and segments and re.fullmatch(r'[0-9]+', segments[-1]):
+            ids.add(segments[-1])
+        if 'jobdetail' in lowered and len(ids) == 1:
+            return ('avature', host, ids.pop())
+        return None
+    return None
+
+
+def is_additive_ats_host(host: str) -> bool:
+    host = (host or '').casefold().rstrip('.')
+    return (host == _WORKABLE_HOST or host.endswith('.applytojob.com')
+            or host.endswith('.avature.net'))
+
+
 def hosted_tenant_posting_scope(url: str) -> tuple[str, str, str] | None:
     """(platform, tenant, posting id) for tenant-hosted Pinpoint/Rippling postings.
 
@@ -436,6 +486,12 @@ def recruitment_scope(url):
     hosted = hosted_tenant_posting_scope(text)
     if hosted:
         return (hosted[0], hosted[1].casefold())
+    if host == _WORKABLE_HOST:
+        # The account slug is the tenant; the shared host alone is never a scope.
+        account = segments[0].casefold() if segments else ''
+        return ('workable', '' if account in {'j', 'api'} else account)
+    if host.endswith('.applytojob.com') or host.endswith('.avature.net'):
+        return ('jazzhr' if host.endswith('.applytojob.com') else 'avature', host)
     if host == RIPPLING_ATS_HOST and segments:
         return ('rippling', segments[0].casefold())
     if host.endswith('.pinpointhq.com'):
@@ -725,6 +781,8 @@ def is_specific_job_posting_url(value: str | None) -> bool:
         return breezy_posting_scope(normalized_url) is not None
     if is_hosted_tenant_board_host(hostname):
         return hosted_tenant_posting_scope(normalized_url) is not None
+    if is_additive_ats_host(hostname):
+        return additive_ats_posting_scope(normalized_url) is not None
     if is_short_workday_posting(normalized_url):
         return bool(re.search(r'_(?:JR|REQ|R|J)[-_]?\d+(?:-\d+)?$', path, re.I))
     query = {
@@ -805,6 +863,9 @@ def verified_posting_key_from_url(value: str | None) -> str:
         return f"{hosted[0]}:{hosted[1]}:{hosted[2]}"
     if is_hosted_tenant_board_host(hostname):
         return ''
+    if is_additive_ats_host(hostname):
+        additive = additive_ats_posting_scope(normalized_url)
+        return f"{additive[0]}:{additive[1]}:{additive[2]}" if additive else ''
     if is_short_workday_posting(normalized_url):
         scope = workday_posting_scope(normalized_url)
         return (f"workday:{scope[0]}:{scope[1]}:{scope[2]}"

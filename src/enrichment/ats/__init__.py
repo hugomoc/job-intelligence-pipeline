@@ -6,10 +6,13 @@ import httpx
 
 from src.enrichment.ats import (
     ashby,
+    avature,
     greenhouse,
     icims,
+    jazzhr,
     lever,
     smartrecruiters,
+    workable,
     workday,
 )
 from src.enrichment.ats.base import (
@@ -27,6 +30,10 @@ ADAPTERS = (
     smartrecruiters,
     icims,
     workday,
+    # Added platforms probe last, with at most two slug guesses each.
+    workable,
+    jazzhr,
+    avature,
 )
 
 

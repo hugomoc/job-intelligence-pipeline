@@ -163,6 +163,10 @@ KNOWN_ATS_DOMAINS = {
     "myworkdayjobs.com": "workday",
     "myworkdaysite.com": "workday",
     "workdayjobs.com": "workday",
+    # Tenant-scoped (verified_posting_identity.additive_ats_posting_scope).
+    "apply.workable.com": "workable",
+    "applytojob.com": "jazzhr",
+    "avature.net": "avature",
 }
 
 CAREER_PATH_WORDS = {
@@ -390,6 +394,9 @@ def looks_like_individual_posting_url(url: str) -> bool:
     if ats in {'pinpoint', 'rippling'}:
         from src.verified_posting_identity import hosted_tenant_posting_scope
         return hosted_tenant_posting_scope(url) is not None
+    if ats in {'workable', 'jazzhr', 'avature'}:
+        from src.verified_posting_identity import additive_ats_posting_scope
+        return additive_ats_posting_scope(url) is not None
     if ats in {"workday", "greenhouse", "icims"}:
         return any(part in {"job", "jobs", "job-detail", "details"}
                    and i + 1 < len(segments) for i, part in enumerate(segments))

@@ -113,6 +113,7 @@ def supported_specific_posting_key(
         key = verified_posting_key_from_url(_text(url))
         if not provider and key.startswith((
             "ashby:", "greenhouse:", "icims:", "lever:", "smartrecruiters:", "workday:",
+            "workable:", "jazzhr:", "avature:",
         )):
             # Older URL parsers use substring matches for some ATS families.
             # Employer opt-in must not turn those lookalikes into ATS proof.

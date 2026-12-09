@@ -131,3 +131,149 @@ def test_stored_name_generation_overrides_a_search_name_label_for_the_same_root(
             employer_careers.discover_employer_candidates(job, client)
         assert requested.count("https://acme.com/") == 1  # probed once, not once per label
     with_temp_database(scenario)
+
+
+# Part 2: Workable, JazzHR and Avature readers with tenant-scoped posting keys.
+from src.enrichment.ats import avature, jazzhr, workable  # noqa: E402
+from src.enrichment.verified_identity_recovery import supported_specific_posting_key  # noqa: E402
+from src.verified_posting_identity import (  # noqa: E402
+    additive_ats_posting_scope, recruitment_scope, verified_posting_key_from_url,
+)
+
+WORKABLE_POST = "https://apply.workable.com/acme/j/ABC1234567/"
+JAZZHR_POST = "https://acme.applytojob.com/apply/AbC123xyZ9/Data-Engineer"
+AVATURE_POST = "https://acme.avature.net/careers/JobDetail/Data-Engineer/1234"
+
+
+@pytest.mark.parametrize("url, key, scope", [
+    (WORKABLE_POST, "workable:acme:ABC1234567", ("workable", "acme")),
+    (WORKABLE_POST + "apply", "workable:acme:ABC1234567", ("workable", "acme")),
+    (JAZZHR_POST, "jazzhr:acme.applytojob.com:AbC123xyZ9", ("jazzhr", "acme.applytojob.com")),
+    (AVATURE_POST, "avature:acme.avature.net:1234", ("avature", "acme.avature.net")),
+    ("https://acme.avature.net/careers/JobDetail?jobId=55", "avature:acme.avature.net:55",
+     ("avature", "acme.avature.net")),
+])
+def test_supported_postings_get_tenant_scoped_keys(url, key, scope):
+    assert verified_posting_key_from_url(url) == key
+    assert supported_specific_posting_key(url) == key
+    assert recruitment_scope(url) == scope
+    assert resolver.looks_like_official_or_ats_url(url, "Acme")
+
+
+@pytest.mark.parametrize("url", [
+    "https://apply.workable.com/acme/",                      # board, not a posting
+    "https://apply.workable.com/j/ABC1234567",               # tenantless short link
+    "https://jobs.workable.com/view/abc/data-engineer",      # Workable's cross-employer board
+    "https://acme.applytojob.com/apply",
+    "https://acme.avature.net/careers/SearchJobs",
+    "https://acme.applytojob.com.evil.example/apply/AbC123xyZ9/x",
+    "https://apply.workable.com.evil.example/acme/j/ABC1234567/",
+    "http://apply.workable.com/acme/j/ABC1234567/",          # not https
+])
+def test_listings_short_links_and_lookalikes_get_no_key(url):
+    assert additive_ats_posting_scope(url) is None
+    # Admission is the gate: even with employer opt-in, nothing here is keyed.
+    assert supported_specific_posting_key(url) == ""
+    assert supported_specific_posting_key(url, allow_employer=True) == ""
+    assert not resolver.looks_like_official_or_ats_url(url, "Acme")
+    if ".evil.example" not in url:
+        assert verified_posting_key_from_url(url) == ""
+
+
+def test_tenant_boundaries_do_not_span_accounts_or_the_shared_host():
+    assert recruitment_scope(WORKABLE_POST) != recruitment_scope("https://apply.workable.com/other/j/ABC1234567/")
+    assert recruitment_scope("https://apply.workable.com/j/ABC1234567") == ("workable", "")
+    assert recruitment_scope(JAZZHR_POST) != recruitment_scope("https://other.applytojob.com/apply/AbC123xyZ9/x")
+
+
+def test_existing_platform_keys_are_unchanged():
+    assert verified_posting_key_from_url("https://boards.greenhouse.io/acme/jobs/123") == "greenhouse:123"
+    assert verified_posting_key_from_url("https://jobs.lever.co/acme/abc-def") == "lever:abc-def"
+    assert recruitment_scope("https://recruiting.ultipro.com/ACM1000/JobBoard/x/OpportunityDetail") == (
+        "shared_platform", "")
+
+
+def _feed_client(routes):
+    requested = []
+
+    def handler(request):
+        url = str(request.url)
+        requested.append(url)
+        if url in routes:
+            body = routes[url]
+            return (httpx.Response(200, json=body) if isinstance(body, dict)
+                    else httpx.Response(200, headers={"content-type": "text/html"}, text=body))
+        return httpx.Response(404)
+
+    return httpx.Client(transport=httpx.MockTransport(handler)), requested
+
+
+def test_workable_reader_builds_tenant_qualified_postings():
+    job = {"title": "Data Engineer", "company_name": "Acme"}
+    feed = {"jobs": [{"title": "Data Engineer", "shortcode": "ABC1234567", "city": "Austin",
+                      "country": "United States", "url": "https://apply.workable.com/j/ABC1234567"},
+                     {"title": "Office Manager", "shortcode": "ZZZ9999999"}]}
+    client, requested = _feed_client({"https://apply.workable.com/api/v1/widget/accounts/acme": feed})
+    with client:
+        candidates = workable.discover_candidates(job, client)
+    assert [c.url for c in candidates] == [WORKABLE_POST]
+    assert requested == ["https://apply.workable.com/api/v1/widget/accounts/acme"]
+
+
+def test_jazzhr_reader_keeps_only_this_tenants_postings():
+    job = {"title": "Data Engineer", "company_name": "Acme"}
+    listing = ("<a href='/apply/AbC123xyZ9/Data-Engineer'>Data Engineer</a>"
+               "<a href='https://other.applytojob.com/apply/QqQ123xyZ9/Data-Engineer'>Data Engineer</a>"
+               "<a href='/apply'>All jobs</a>")
+    client, _ = _feed_client({"https://acme.applytojob.com/apply": listing})
+    with client:
+        candidates = jazzhr.discover_candidates(job, client)
+    assert [c.url for c in candidates] == [JAZZHR_POST]
+
+
+def test_avature_reader_keeps_only_this_tenants_job_details():
+    job = {"title": "Data Engineer", "company_name": "Acme"}
+    listing = ("<a href='/careers/JobDetail/Data-Engineer/1234'>Data Engineer</a>"
+               "<a href='https://other.avature.net/careers/JobDetail/Data-Engineer/9'>Data Engineer</a>"
+               "<a href='/careers/SearchJobs?page=2'>Next</a>")
+    client, _ = _feed_client({"https://acme.avature.net/careers/SearchJobs": listing})
+    with client:
+        candidates = avature.discover_candidates(job, client)
+    assert [c.url for c in candidates] == [AVATURE_POST]
+
+
+@pytest.mark.parametrize("reader, marker", [
+    (workable, "apply.workable.com/api"), (jazzhr, ".applytojob.com"), (avature, ".avature.net"),
+])
+def test_new_readers_make_at_most_two_guesses(reader, marker):
+    job = {"title": "Data Engineer", "company_name": "Acme Data Platform Group"}
+    client, requested = _feed_client({})
+    with client:
+        assert reader.discover_candidates(job, client) == []
+    assert 1 <= sum(marker in url for url in requested) <= 2
+
+
+def test_search_results_on_supported_ats_postings_become_candidates(monkeypatch):
+    urls = (WORKABLE_POST, "https://apply.workable.com/acme/", "https://jobs.workable.com/view/x/y")
+    monkeypatch.setattr(resolver, "serper_search", lambda query, client: SearchResponse(
+        urls, len(urls), tuple({"url": u, "title": ""} for u in urls)))
+    job = {"record_key": "w", "title": "Data Engineer", "company_name": "Acme"}
+    client, _ = _recording_client()
+    with client:
+        candidates = resolver.search_candidates(job, client, provider="serper")
+    assert [(c.url, c.source) for c in candidates] == [(WORKABLE_POST, "workable")]
+
+
+def test_unattested_workable_posting_is_matched_only():
+    from src.test_enrich_jobs_official_retry import job_posting_html
+
+    job = {"record_key": "m", "source": "linkedin", "title": "Data Engineer", "company_name": "Example Co",
+           "location": "Remote", "apply_url": "https://www.linkedin.com/jobs/view/1/"}
+    client, _ = _recording_client({WORKABLE_POST: job_posting_html()})
+    with client:
+        result = resolver._resolve_from_candidates(
+            job, client, [resolver.OfficialJobCandidate(WORKABLE_POST, "Data Engineer", "workable")],
+            "ats", attempts=[])
+    assert result.status == resolver.OFFICIAL_MATCHED_UNVERIFIED
+    assert result.official_job_url is None and result.ownership_attestation is None
+    assert result.description_result.final_url == WORKABLE_POST
