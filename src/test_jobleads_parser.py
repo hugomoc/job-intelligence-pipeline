@@ -20,6 +20,7 @@ from pathlib import Path
 
 FIXTURES = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "jobleads"
 POSTING = "https://www.jobleads.com/us/job/"
+COMMENTED_DIGEST = FIXTURES.parent / "p1a_email_replay/jobleads_digest.html"
 
 
 def authentic(stem: str) -> dict[str, str]:
@@ -45,6 +46,44 @@ def card(title, company, location, salary, slug, native_id):
         "apply_url": f"{POSTING}{slug}--{native_id}",
         "posted_age_text": None,
     }
+
+
+def test_authentic_commented_html_digest_uses_visible_card_fields_and_exact_ids() -> None:
+    html = COMMENTED_DIGEST.read_text(encoding="utf-8")
+    rows = [
+        ("Senior Data Engineer, AI-Ready Analytics Platform", "Radancy",
+         "New York, NY (On-site)", "USD 135,000 - 185,000"),
+        ("AI Analytics Platform Engineer — Remote (Enterprise)", "Chord Commerce, Inc",
+         "New York, NY (Remote)", "USD 150,000 - 200,000"),
+        ("Remote Forward-Deployed Data Engineer for Analytics", "CloudBigD",
+         "Jersey City, NJ (Remote)", "USD 98,000 - 139,000"),
+        ("AI-Driven Data Platform Engineer (Remote)", "Danone",
+         "City of White Plains, NY (Hybrid)", "USD 106,000 - 185,000"),
+        ("Senior Data Engineer: Build Scalable Data Pipelines", "Elise A.I. Technologies Corp.",
+         "New York, NY (On-site)", "USD 240,000 - 300,000"),
+    ]
+    assert parse_jobleads_email(html=html) == [
+        card(*fields, f"p1a-example-{index:02d}", f"f00d{index:020x}")
+        for index, fields in enumerate(rows, 1)
+    ]
+
+
+def test_commented_card_missing_fields_does_not_get_them_from_other_rows_or_cards() -> None:
+    from bs4 import BeautifulSoup, Comment
+
+    html = COMMENTED_DIGEST.read_text(encoding="utf-8")
+    for role in ("Job Title", "Company Name"):
+        soup = BeautifulSoup(html, "html.parser")
+        marker = soup.find(string=lambda value: isinstance(value, Comment) and value.strip() == role)
+        marker.find_next_sibling("tr").decompose()
+        jobs = parse_jobleads_email(html=str(soup))
+        if role == "Job Title":
+            assert jobs == []
+        else:
+            assert len(jobs) == 5
+            assert jobs[0]["title"] == "Senior Data Engineer, AI-Ready Analytics Platform"
+            assert jobs[0]["company_name"] == ""
+            assert jobs[1]["company_name"] == "Chord Commerce, Inc"
 
 
 def test_authentic_multi_job_digest_binds_each_card() -> None:
@@ -327,6 +366,8 @@ def test_ingestion_marks_job_emails_and_leaves_non_job_emails_unmarked() -> None
 
 def main() -> None:
     test_jobleads_marketing_email_is_ignored()
+    test_authentic_commented_html_digest_uses_visible_card_fields_and_exact_ids()
+    test_commented_card_missing_fields_does_not_get_them_from_other_rows_or_cards()
     test_authentic_multi_job_digest_binds_each_card()
     test_authentic_digest_keeps_generic_company_label_unknown_and_multiple_locations()
     test_authentic_marketing_email_is_rejected()

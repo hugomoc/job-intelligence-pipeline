@@ -167,6 +167,33 @@ def test_explicit_work_arrangement_and_city_remain_available_to_ingestion():
     assert job["work_arrangement"] == "Hybrid"
 
 
+def test_authentic_digest_keeps_all_ten_card_bindings_and_explicit_pay():
+    html = (FIXTURES / "p1a_email_replay/jobright_digest.html").read_text(encoding="utf-8")
+    jobs = parse_message(html=html)
+    rows = [
+        ("Data Analyst III, MedEcon", "Centene Corporation", "Remote", None),
+        ("Data Engineer, Senior", "VARITE INC", "Remote", "$65/hr - $68/hr"),
+        ("Analytics Engineer", "Arkatechture", "Remote", "$90K/yr - $95K/yr"),
+        ("Senior Operations Data Analyst Ops", "Paylocity", "Remote", "$80K/yr - $114K/yr"),
+        ("Data Engineer I", "Mercury Insurance", "Remote", "$84K/yr - $162K/yr"),
+        ("Senior Data Engineer", "Aquia", "Remote", "$125K/yr - $160K/yr"),
+        ("Data Engineer", "Saviance", "Massachusetts State", None),
+        ("Associate Data Engineer", "Optum", "Remote", "$60K/yr - $107K/yr"),
+        ("Data Engineer", "Benzinga", "Remote", None),
+        ("Business Analyst", "Microsoft", "Remote", "$48/hr - $54/hr"),
+    ]
+    assert [(j["title"], j["company_name"], j["location"], j["salary_text"]) for j in jobs] == rows
+    assert [j["source_job_id"] for j in jobs] == [f"f00d{n:020x}" for n in range(1, 11)]
+    assert all(j["apply_url"] == f'https://jobright.ai/jobs/info/{j["source_job_id"]}' for j in jobs)
+    assert [j["work_arrangement"] for j in jobs] == [
+        "Remote" if row[2] == "Remote" else None for row in rows
+    ]
+    # Other state-like text still fails this card's location check. The
+    # surrounding cards retain their full records and source URLs.
+    for invalid in ("", "Massachusetts Statewide", "California State"):
+        assert parse_message(html=html.replace("Massachusetts State", invalid)) == jobs[:6] + jobs[7:]
+
+
 @pytest.mark.parametrize(
     ("fixture", "rows"),
     [

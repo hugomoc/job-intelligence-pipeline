@@ -22,7 +22,7 @@ import re
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment, Tag
 
 # /<country>/job/<role>--<place>--<hex native id>; the ID is the final "--" segment.
 POSTING_PATH = re.compile(r"/[a-z]{2}/job/[a-z0-9-]+--([0-9a-f]{8,})/?", re.IGNORECASE)
@@ -60,12 +60,33 @@ def card_strings(container) -> list[str]:
     """Visible strings of a card, excluding link texts ("View job")."""
     values = []
     for string in container.find_all(string=True):
-        if string.find_parent("a") is not None or string.parent.name in ("style", "script"):
+        if (isinstance(string, Comment) or string.find_parent("a") is not None
+                or string.parent.name in ("style", "script")):
             continue
         text = clean(str(string))
         if text:
             values.append(text)
     return values
+
+
+def marked_header(container) -> tuple[str, str] | None:
+    """Use the current template's row markers without treating them as field text."""
+    fields: dict[str, str] = {}
+    for node in container.find_all(string=lambda value: isinstance(value, Comment)):
+        label = clean(str(node)).casefold()
+        if label not in {"job title", "company name"}:
+            continue
+        if label in fields:
+            return "", ""
+        fields[label] = ""
+        for sibling in node.next_siblings:
+            if isinstance(sibling, Comment):
+                break
+            if isinstance(sibling, Tag):
+                if sibling.name == "tr":
+                    fields[label] = clean(" ".join(card_strings(sibling)))
+                break
+    return (fields.get("job title", ""), fields.get("company name", "")) if fields else None
 
 
 def card_container(anchor, key: str):
@@ -100,10 +121,14 @@ def parse_card(container, url: str, native_id: str) -> dict[str, Any] | None:
             rows.append([])
         elif rows:
             rows[-1].extend(clean(part) for part in value.split("|") if clean(part))
-    title = header[0] if header else ""
+    marked = marked_header(container)
+    if marked is None:
+        title = header[0] if header else ""
+        company = header[1] if len(header) == 2 else ""
+    else:
+        title, company = marked
     if not title:
         return None
-    company = header[1] if len(header) == 2 else ""
     if GENERIC_COMPANY.fullmatch(company):
         company = ""
 

@@ -47,6 +47,8 @@ LOCATION_PATTERN = re.compile(
         |
         united\ states
         |
+        massachusetts\ state
+        |
         [A-Za-z0-9 .'/&()\-]+,\s*[A-Z]{2}
     )
     $
