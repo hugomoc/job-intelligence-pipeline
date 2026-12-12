@@ -387,6 +387,8 @@ def _ingest_source(source, route):
 @stage("ingestion")
 def main() -> None:
     sources = load_sources()
+    from src.workflow_observability import configured_ingestion_sources
+    configured_ingestion_sources(sources)
 
     total_inserted = 0
     total_duplicates = 0

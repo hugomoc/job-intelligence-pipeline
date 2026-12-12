@@ -784,14 +784,19 @@ workflow_kind = next((kind for clicked, kind in (
     (enrich_descriptions_clicked, "enrichment"), (score_backlog_clicked, "scoring")
 ) if clicked), None)
 observed_workflow = Workflow(workflow_kind, recent_hidden_recovery) if workflow_kind else None
-def show_workflow_recording(evaluation=None):
+def show_workflow_recording(evaluation=None, jobs=None):
     if observed_workflow is None:
         return
-    status = observed_workflow.finish(resume=st.session_state.get("resume_hash"), ui=True, evaluation=evaluation)
+    status = observed_workflow.finish(resume=st.session_state.get("resume_hash"), ui=True,
+                                     evaluation=evaluation, jobs=jobs)
     if observed_workflow.health in {"degraded", "unavailable"}:
         st.warning(status)
     else:
         st.caption(status)
+    if observed_workflow.consolidated_publication == "published":
+        render_run_log("Consolidated daily workflow log", tuple(observed_workflow.consolidated_log.splitlines()))
+    elif observed_workflow.consolidated_publication in {"failed", "unavailable"}:
+        st.warning(f"Consolidated daily workflow log publication {observed_workflow.consolidated_publication}.")
 
 
 @contextmanager
@@ -1290,7 +1295,7 @@ with jobs_tab:
             observed_workflow.event("stage_finished", stage="resume_preparation", outcome="failed", metrics={})
             if not failed:
                 observed_workflow.outcome = "partial" if workflow_kind == "daily" else "failed"
-        show_workflow_recording(review_evaluation)
+        show_workflow_recording(review_evaluation, all_jobs)
 
     job_dates = [
         job_date

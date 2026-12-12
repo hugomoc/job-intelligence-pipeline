@@ -2482,7 +2482,10 @@ def process_enrichment_batch(
         # were previously retained in memory only. Emit bounded, URL-sanitized
         # run-local evidence, including failed attempts, without raw HTML.
         from src.enrichment.retrieval_diagnostics import sanitize_url
+        from src.workflow_diagnostics import emit as emit_diagnostic, emit_employer_trace
+        from src.workflow_observability import observe_recording
         for event in job.get("employer_discovery_trace", []):
+            observe_recording(emit_employer_trace, job, event)
             details = {"record_key": job.get("record_key"),
                        "url": (sanitize_url(event.get("url")) or "").replace("://", "[:]//")}
             for field in ("reason", "detail", "method", "http_status", "candidates_found", "root_source"):
@@ -2542,6 +2545,10 @@ def process_enrichment_batch(
             if stored_status == "fetch_error":
                 totals["fetch_error"] += 1
             outcome = "rejected" if isinstance(error, ValueError) else "failed"
+            observe_recording(emit_diagnostic, job, kind="Persistence",
+                              stage="save_enrichment_attempt", outcome=outcome,
+                              reason="save rejected or failed; prior state retained",
+                              url=processed.official_resolution.official_job_url if processed.official_resolution else None)
             if processed.official_resolution:
                 official = processed.official_resolution
                 log_identity_diagnostics(log, job, official.official_job_url,
@@ -3242,6 +3249,14 @@ def save_enrichment_attempt(
             connection.execute("ROLLBACK")
             raise
 
+    # The transaction has committed. Count only recovery descriptions already
+    # tied to the verified posting by the save checks above.
+    if (newly_recovered_complete and description_covered and found_verified and not preservation
+            and CURRENT.get() is not None):
+        from src.workflow_diagnostics import record_recovery_identity
+        from src.workflow_observability import observe
+        observe(record_recovery_identity, official_resolution.official_job_url, verified_posting_key)
+
     return EnrichmentSaveOutcome(
         status=final_status,
         description_updated=description_updated,
@@ -3530,6 +3545,7 @@ def fetch_verified_official_description(
     validation = None
     updated = False
     pending_description = None
+    exact = None
     if trusted:
         result = fetch_candidate_description(
             OfficialJobCandidate(url=url, label="", source="verified_official_direct"),
@@ -3576,6 +3592,14 @@ def fetch_verified_official_description(
             status, error = result.status, result.error_message
     else:
         status, error = result.status, result.error_message
+    from src.workflow_diagnostics import emit_retrieval_evaluation
+    from src.workflow_observability import observe
+    observe(emit_retrieval_evaluation, job, result, route="verified_official_direct",
+            stage=("trusted_known_official_description_url" if not trusted else
+                   "trusted_exact_posting" if exact is False else "validate_enrichment_identity"
+                   if validation is not None else "fetch_candidate_description"),
+            validation=validation, exact=exact, posting_key=key if trusted else None,
+            reason=(validation.reason if validation is not None else "retrieval or trusted posting evidence unavailable"))
     # Preserve established URL provenance on transient retrieval failures.
     resolution = OfficialJobResolutionResult(
         status=(OFFICIAL_FOUND_VERIFIED if trusted and status != "resolution_rejected"
@@ -3782,6 +3806,14 @@ def process_enrichment_job(
                       ("accepted: " if identity_validation.accepted else "rejected: ")
                       + str(identity_validation.reason)),
         )
+        if needs_description:
+            from src.workflow_diagnostics import emit_retrieval_evaluation
+            from src.workflow_observability import observe
+            observe(emit_retrieval_evaluation, job, source_result, route="source",
+                    stage="validate_enrichment_identity" if identity_validation is not None else "fetch_job_description",
+                    validation=identity_validation, reason="ownership company evidence rejected"
+                    if (stored_status == "resolution_rejected" and identity_validation is not None
+                        and identity_validation.accepted) else None)
 
     known_candidate_verification = (
         verify_known_official_candidate(
