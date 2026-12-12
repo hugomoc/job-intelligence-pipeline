@@ -339,6 +339,8 @@ def score_backlog(
                     saved_record_keys.append(job["record_key"])
                     if match.recommendation in {"apply","review","skip"}:
                         stage_counts("scoring", **{match.recommendation:1})
+                    elif match.recommendation == "consider":
+                        stage_counts("scoring", review=1)
                     openai_scores_saved += 1
 
                     print(
@@ -372,6 +374,8 @@ def score_backlog(
             saved_record_keys.append(job["record_key"])
             if match.recommendation in {"apply","review","skip"}:
                 stage_counts("scoring", **{match.recommendation:1})
+            elif match.recommendation == "consider":
+                stage_counts("scoring", review=1)
 
             if use_openai_fallback:
                 openai_scores_saved += 1

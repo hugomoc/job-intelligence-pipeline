@@ -36,23 +36,29 @@ OUTCOMES = frozenset("started completed failed partial interrupted disabled unav
 SCAN_FIELDS = frozenset("enabled parser_available credentials connected authenticated folder_selected search_all search_unseen limit matches selected outside_limit fetch_attempts fetched fetch_failures mime_started mime_failures normalized".split())
 MSG_FIELDS = frozenset("examined dispatched positive zero_output parser_exceptions returned handed_off company title both location marker_hits marker_attempts marker_completed marker_failures attempted committed existing existing_linked existing_untraceable write_failed native_id specific_url delivery_known uid_bound".split())
 STAGE_FIELDS = frozenset("candidates_selected screened failed attempts jobs_selected jobs_processed search_requests descriptions_updated newly_recovered_complete newly_verified newly_matched persistence_error no_description blocked fetch_error already_scored scores_saved jobs_failed jobs_skipped elapsed_ms handled_skips handled_selection_skips committed_enrichment unresolved_retrieval quota_exhausted stopped_for_time_budget source_reads employer_reads ats_reads search_tavily search_serper screening_skip claim_skip provider_stop unresolved temporary_failures reused_description assessment_requests apply review skip".split())
+STAGE_FIELDS |= frozenset("policy_skipped search_request_limit search_duckduckgo fresh_relevant fresh_attempted fresh_scored "
+                         "remaining_eligible cohort_recommended cohort_needs_review cohort_low_fit cohort_verified "
+                         "cohort_unverified".split())
 SCHEMA = {
     "workflow_started": {"kind","revision","dirty","recent_hidden"},
     "stage_started": {"stage"}, "stage_id": {"stage","ledger_id"}, "stage_counts": {"stage","metrics"},
     "stage_finished": {"stage","outcome","metrics"}, "source_outcome": {"stage","source","metrics"},
     "route_started": {"route","source","account","folder","metrics"},
     "route_scan": {"route","metrics","outcome"}, "route_finished": {"route","outcome"},
-    "message_started": {"route","message","basis","sender_date","delivery_date"},
+    "message_started": {"route","message","basis","sender_date","delivery_date","delivery"},
     "message_outcome": {"route","message","outcome","metrics","classification","cards","rejections"},
     "observation_checkpoint": {"route","message","record","metrics"},
     "projection_finished": {"coverage","groups","route"},
+    "ingestion_configured": {"sources"},
+    "diagnostic": {"source", "record", "detail"},
+    "recovery_identity": {"posting"},
     "workflow_finished": {"outcome","health"},
 }
 # Nullable fields are required unless listed here. Legacy terminal health is
 # accepted as historical metadata, never as a durability acknowledgment.
 OPTIONAL = {
     "route_scan": {"outcome"},
-    "message_started": {"sender_date", "delivery_date"},
+    "message_started": {"sender_date", "delivery_date", "delivery"},
     "workflow_finished": {"health"},
 }
 ENVELOPE = {"v", "workflow_id", "seq", "utc", "elapsed_ms", "event"}
@@ -118,8 +124,13 @@ def _allowed(k, v, event):
                 {"stage_counts","stage_finished","source_outcome"} else MSG_FIELDS)
         return isinstance(v, dict) and all(n in keys and type(i) is int and
             -(2**63) < i < 2**63 and (i >= 0 or n == "limit") for n, i in v.items())
-    if k in {"route","account","message","record"}:
+    if k in {"route","account","message","record","delivery","posting"}:
         return isinstance(v,str) and TOKEN.fullmatch(v)
+    if k == "sources":
+        return type(v) is list and len(v) <= len(SOURCES) + 1 and all(type(s) is str and (s in SOURCES or s == "other") for s in v)
+    if k == "detail":
+        from src.workflow_diagnostics import detail_valid
+        return detail_valid(v)
     if k == "folder":
         return isinstance(v, str) and (
             TOKEN.fullmatch(v) or any(v.casefold() == "jobs/" + source for source in SOURCES)
@@ -296,6 +307,9 @@ class _RecordedEvents:
         self.routes = {}
         self.messages = {}
         self.stages = []
+        self.diagnostics = []
+        self.recovery_identities = []
+        self.configured_sources = set()
         self.outcome = "completed"
 
     def note_outcome(self, outcome):
@@ -305,6 +319,12 @@ class _RecordedEvents:
             self.outcome = "partial"
 
     def reduce(self, name, p):
+        if name == "diagnostic":
+            self.diagnostics.append(p)
+        elif name == "recovery_identity":
+            self.recovery_identities.append(p["posting"])
+        elif name == "ingestion_configured":
+            self.configured_sources.update(p["sources"])
         if name.startswith("stage_") or name == "source_outcome":
             self.stages.append(dict(event=name,**p))
             self.note_outcome(p.get("outcome"))
@@ -318,7 +338,8 @@ class _RecordedEvents:
                 if p["outcome"] not in {"completed","all_processed","limited_all_processed","empty_search","disabled"}:
                     self.outcome = "partial" if self.outcome == "completed" else self.outcome
             if name == "message_started":
-                self.messages.setdefault(p["message"], dict(route=p["route"], outcome="started", classification="unclassified"))
+                self.messages.setdefault(p["message"], dict(route=p["route"], message=p["message"],
+                    delivery=p.get("delivery"), outcome="started", classification="unclassified"))
             if name in {"message_outcome", "observation_checkpoint"}:
                 self.messages[p["message"]].setdefault("counts", Counter()).update(p["metrics"])
             if name == "message_outcome":
@@ -359,6 +380,7 @@ def recover_summary(path):
         events_recovered=len(events), stages=recorded.stages, routes=routes,
         stage_coverage=_stage_coverage(first.get("kind"), recorded.stages),
         projection={"status": "unknown", "union": None},
+        **({"diagnostics": recorded.diagnostics} if recorded.diagnostics else {}),
     )
 
 
@@ -381,6 +403,9 @@ class Workflow(_RecordedEvents):
         self.projection = {"status":"stage_not_reached"}
         self.revision = self.dirty = None
         self.publication_ms = None
+        self.scored_keys = None
+        self.consolidated_log = None
+        self.consolidated_publication = "pending" if self.kind == "daily" else "not_applicable"
         try:
             if os.getenv("JOB_OBSERVABILITY_ENABLED","1").lower() in {"0","off","false"}:
                 self.health = "disabled"
@@ -447,10 +472,18 @@ class Workflow(_RecordedEvents):
             except Exception:
                 self.health = "degraded"
 
-    def finish(self, *, resume=None, ui=False, evaluation=None):
+    def finish(self, *, resume=None, ui=False, evaluation=None, jobs=None):
         with self.lock:
             if self.completion_message is None:
+                if self.health == "available":
+                    try:
+                        from src.workflow_diagnostics import observe_cohort
+                        observe_cohort(self, jobs, evaluation)
+                    except Exception:
+                        self.health = "degraded"
                 self.completion_message = self._finish(resume, ui, evaluation)
+                if self.consolidated_publication == "pending":
+                    self.consolidated_publication = "unavailable"
             return self.completion_message
 
     def _finish(self, resume, ui, evaluation):
@@ -507,6 +540,11 @@ class Workflow(_RecordedEvents):
                     reports={name: _digest_file(self.directory / name, SUMMARY_LIMIT) for name in REPORTS},
                 )
                 _publish(self.directory / RECEIPT, json.dumps(receipt).encode())
+            if self.kind == "daily":
+                try:
+                    self._publish_consolidated()
+                except Exception:
+                    self.consolidated_publication = "failed"
             self.publication_ms = (time.monotonic()-started)*1000
             return f"Workflow recording {self.health}. Summary saved to {self.directory / 'summary.json'}"
         except Exception:
@@ -519,6 +557,14 @@ class Workflow(_RecordedEvents):
             except OSError:
                 self.health = "degraded"
 
+    def _publish_consolidated(self):
+        from src.workflow_diagnostics import consolidated_log
+        content = consolidated_log(self, utc())
+        _publish(self.directory / "workflow.log", content.encode())
+        _sync_directory(self.directory)
+        self.consolidated_log = content
+        self.consolidated_publication = "published"
+
 
 def observe(callback, *args, **kwargs):
     """Failure isolation for observers at business logic boundaries."""
@@ -529,6 +575,14 @@ def observe(callback, *args, **kwargs):
             run = CURRENT.get()
             if run is not None:
                 run.health = "degraded"
+    return None
+
+
+def observe_recording(callback, *args, **kwargs):
+    """Collect optional diagnostics only while the recorder can accept them."""
+    run = CURRENT.get()
+    if run is not None and run.health == "available":
+        return observe(callback, *args, **kwargs)
     return None
 
 
@@ -588,6 +642,14 @@ def stage_counts(name, **metrics):
     run = CURRENT.get()
     if run is not None:
         run.event("stage_counts", stage=name, metrics=metrics)
+
+
+def configured_ingestion_sources(sources):
+    run = CURRENT.get()
+    if run is not None and run.health == "available":
+        observe(lambda: run.event("ingestion_configured", sources=sorted({
+            source["source_id"] if source["source_id"] in SOURCES else "other" for source in sources
+        })))
 
 
 def cli(kind):

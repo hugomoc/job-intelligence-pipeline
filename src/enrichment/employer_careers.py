@@ -644,7 +644,8 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
                 brand = dict(company=key, corporate_root=root, root_source=root_source,
                              corporate_url=final_root)
                 confirmed_brands.append(brand)
-                trace.append(dict(brand, url=final_root, reason='corporate_brand_confirmed'))
+                trace.append(dict(brand, url=final_root, reason='corporate_brand_confirmed',
+                                  corporate_basis=(organization or {}).get('corporate_basis')))
                 brand_admission = None
                 if root_source in INDEPENDENT_ROOT_SOURCES:
                     # Fresh A evidence on an independent root: corporate identity

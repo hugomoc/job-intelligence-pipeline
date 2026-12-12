@@ -19,6 +19,8 @@ from typing import Iterable
 from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlparse
 
 import httpx
+
+from src.workflow_observability import observe_recording
 from bs4 import BeautifulSoup
 
 from src.enrichment.public_search import (
@@ -916,21 +918,71 @@ def candidate_specific_posting_key(
     )
 
 
+def _record_exact_id(diagnostic, evidence):
+    original, current = evidence["original_requisition_id"], evidence["current_requisition_id"]
+    diagnostic.update(original_id=original, exact_id=(
+        "failed" if evidence["requisition_conflict"] else "passed" if original and current
+        else "not evaluated" if original or current else "unavailable"))
+
+
+def _record_match_details(diagnostic, validation):
+    from src.workflow_diagnostics import match_details
+    diagnostic.update(stage="validate_job_identity", **match_details(validation))
+
+
+def _candidate_diagnostic(candidate, result):
+    deferred = ("not evaluated" if any((result.resolved_title, result.resolved_company,
+                                       result.resolved_location)) else "unavailable")
+    return dict(url=candidate.url, final_url=result.final_url,
+                platform=ats_type_for_url(result.final_url or candidate.url) or candidate.source,
+                discovery=candidate.source, fetch_status=result.status, http_status=result.http_status,
+                word_count=result.word_count, resolved_title=result.resolved_title,
+                resolved_company=result.resolved_company, resolved_location=result.resolved_location,
+                posting_id=result.resolved_job_id, id_source=result.resolved_job_id_source,
+                posting_integrity="unavailable", match_to_original=deferred, employer_ownership=deferred,
+                canonical="not evaluated", exact_id="not evaluated", accepted=False)
+
+
 def validate_candidate_result(
     job: dict,
     candidate: OfficialJobCandidate,
     result: JobDescriptionResult,
+    *,
+    diagnostic: dict | None = None,
 ) -> VerifiedOfficialJob | None:
-    if result.status != "enriched" or not candidate_specific_posting_key(job, candidate, result):
+    if result.status != "enriched":
+        if diagnostic is not None:
+            diagnostic.update(stage="fetch_candidate_description", reason="retrieval did not return usable posting evidence")
         return None
+    posting_key = candidate_specific_posting_key(job, candidate, result)
+    if not posting_key:
+        if diagnostic is not None:
+            diagnostic.update(stage="candidate_specific_posting_key",
+                              reason="supported specific posting identity or scope unavailable")
+        return None
+    if diagnostic is not None:
+        diagnostic.update(posting_key=posting_key, posting_integrity="passed")
 
     from src.enrichment.job_identity import compare_posting_evidence
-    if compare_posting_evidence(job, result)['requisition_conflict']:
+    evidence = compare_posting_evidence(job, result)
+    if diagnostic is not None:
+        observe_recording(_record_exact_id, diagnostic, evidence)
+    if evidence['requisition_conflict']:
+        if diagnostic is not None:
+            diagnostic.update(stage="compare_posting_evidence", match_to_original="failed",
+                              reason="explicit employer requisition conflict")
         return None
     from src.verified_posting_identity import posting_urls_equivalent
-    if result.canonical_url and not posting_urls_equivalent(
-            result.final_url or candidate.url, result.canonical_url, result.resolved_job_id):
-        return None
+    if result.canonical_url:
+        consistent = posting_urls_equivalent(
+            result.final_url or candidate.url, result.canonical_url, result.resolved_job_id)
+        if diagnostic is not None:
+            diagnostic["canonical"] = "passed" if consistent else "failed"
+        if not consistent:
+            if diagnostic is not None:
+                diagnostic.update(stage="posting_urls_equivalent", posting_integrity="failed",
+                                  reason="conflicting fetched canonical posting identity")
+            return None
 
     # Candidate fields are discovery/ranking hints, including expected-company
     # values supplied by ATS adapters. Only fetched posting metadata is evidence.
@@ -946,6 +998,8 @@ def validate_candidate_result(
         company_aliases=snapshot_aliases(job),
         **trusted_identity_proof(job, result),
     )
+    if diagnostic is not None:
+        observe_recording(_record_match_details, diagnostic, validation)
 
     if not validation.accepted:
         return None
@@ -953,17 +1007,28 @@ def validate_candidate_result(
     # Posting identity is not employer ownership. An ATS-hosted posting whose
     # tenant ownership is not attested needs exact agreement with the company
     # the ATS itself reports; it can then only be a matched posting.
-    if ownership_unverified_company_reason(job, candidate, result):
+    ownership_rejection = ownership_unverified_company_reason(job, candidate, result)
+    if ownership_rejection:
+        if diagnostic is not None:
+            diagnostic.update(stage="ownership_unverified_company_reason", reason=ownership_rejection,
+                              employer_ownership="unavailable")
         return None
 
     company = job.get("company_name")
-    return VerifiedOfficialJob(
+    verified = VerifiedOfficialJob(
         candidate=candidate,
         result=result,
         validation=validation,
         official_eligible=official_verification_eligible(candidate, result, company),
         ownership_attested=candidate_ownership_attested(candidate, result, company),
     )
+    if diagnostic is not None:
+        observe_recording(lambda: diagnostic.update(
+            stage="accepted", accepted=True, official_eligible=verified.official_eligible,
+            employer_ownership="passed" if verified.ownership_attested else "unavailable",
+            basis=(candidate.employer_provenance or {}).get("basis"),
+        ))
+    return verified
 
 
 def candidate_ownership_attested(candidate: OfficialJobCandidate, result: JobDescriptionResult,
@@ -1010,6 +1075,9 @@ def snapshot_aliases(job: dict) -> set[str]:
 
 def choose_verified_candidate(
     verified_jobs: list[VerifiedOfficialJob],
+    *,
+    job: dict | None = None,
+    route: str | None = None,
 ) -> OfficialJobResolutionResult:
     ranked = sorted(
         verified_jobs,
@@ -1021,13 +1089,13 @@ def choose_verified_candidate(
         reverse=True,
     )
     best = ranked[0]
+    gap = None
 
     if len(ranked) > 1:
         second = ranked[1]
-        if (
-            best.validation.confidence - second.validation.confidence
-            < AMBIGUOUS_CONFIDENCE_MARGIN
-        ):
+        gap = best.validation.confidence - second.validation.confidence
+        if gap < AMBIGUOUS_CONFIDENCE_MARGIN:
+            observe_recording(_record_ranking, job, route, ranked, gap, OFFICIAL_AMBIGUOUS)
             return OfficialJobResolutionResult(
                 status=OFFICIAL_AMBIGUOUS,
                 official_job_url=None,
@@ -1044,6 +1112,7 @@ def choose_verified_candidate(
             )
 
     if not best.official_eligible:
+        observe_recording(_record_ranking, job, route, ranked, gap, OFFICIAL_MATCHED_UNVERIFIED)
         # Same posting, ownership unverified: keep the description evidence,
         # never an official URL, verification or ownership claim.
         return OfficialJobResolutionResult(
@@ -1061,6 +1130,7 @@ def choose_verified_candidate(
             identity_validation=best.validation,
         )
 
+    observe_recording(_record_ranking, job, route, ranked, gap, OFFICIAL_FOUND_VERIFIED)
     return OfficialJobResolutionResult(
         status=OFFICIAL_FOUND_VERIFIED,
         official_job_url=best.result.final_url or best.candidate.url,
@@ -1081,6 +1151,45 @@ def choose_verified_candidate(
     )
 
 
+def _record_ranking(job, route, ranked, gap, outcome):
+    if job is None:
+        return
+    from src.workflow_diagnostics import emit
+
+    for rank, item in enumerate(ranked, 1):
+        emit(job, kind="Ranking", route=route, url=item.result.final_url or item.candidate.url,
+             posting_key=next((trace.get("diagnostic", {}).get("posting_key")
+                               for trace in reversed(job.get("candidate_validation_trace", []))
+                               if trace.get("url") == item.candidate.url), None),
+             rank=rank, confidence=item.validation.confidence, official_eligible=item.official_eligible,
+             word_count=item.result.word_count)
+    emit(job, kind="Selection", route=route, outcome=outcome,
+         comparison=("not evaluated" if gap is None else "below threshold" if outcome == OFFICIAL_AMBIGUOUS
+                     else "met threshold"), confidence_difference=gap, ambiguity_threshold=AMBIGUOUS_CONFIDENCE_MARGIN,
+         reason=("top identity-matched candidates too close" if outcome == OFFICIAL_AMBIGUOUS else
+                 "highest ranked match; employer ownership unavailable" if outcome == OFFICIAL_MATCHED_UNVERIFIED else
+                 "highest ranked eligible candidate"))
+
+
+def _record_resolution(job, source, result):
+    from src.workflow_diagnostics import emit
+    reason = result.official_url_validation_reason
+    if result.status == OFFICIAL_AMBIGUOUS:
+        reason = "Multiple candidates passed posting identity checks and were too close to choose safely"
+    emit(job, kind="Resolution", route=source, outcome=result.status,
+         reason=reason, url=result.official_job_url)
+
+
+def _emit_candidate_diagnostic(job, source, diagnostic):
+    from src.workflow_diagnostics import emit
+    emit(job, kind="Candidate", route=source, **diagnostic)
+
+
+def _emit_ownership_diagnostic(job, url, method, proof):
+    from src.workflow_diagnostics import emit_ownership_attempt
+    emit_ownership_attempt(job, url, method, proof)
+
+
 def resolve_from_candidates(
     job: dict,
     client: httpx.Client,
@@ -1092,8 +1201,10 @@ def resolve_from_candidates(
     """Fetch and validate candidates; one retrieval diagnostic per attempt."""
     attempts: list[tuple[str, JobDescriptionResult | None, int]] = []
     try:
-        return _resolve_from_candidates(job, client, candidates, source,
-                                        deadline=deadline, attempts=attempts)
+        result = _resolve_from_candidates(job, client, candidates, source,
+                                          deadline=deadline, attempts=attempts)
+        observe_recording(_record_resolution, job, source, result)
+        return result
     finally:
         _record_candidate_diagnostics(job, source, attempts)
 
@@ -1104,6 +1215,8 @@ def _record_candidate_diagnostics(job, source, attempts):
     traces = job.get("candidate_validation_trace", [])
     for url, result, index in attempts:
         trace = traces[index] if index < len(traces) else {}
+        if "diagnostic" in trace:
+            observe_recording(_emit_candidate_diagnostic, job, source, trace["diagnostic"])
         if result is None:
             job.setdefault("retrieval_diagnostics", []).append({
                 "record_key": job.get("record_key"), "stage": f"candidate:{source}",
@@ -1183,17 +1296,25 @@ def _resolve_from_candidates(
                 "fetch_status": "skipped_blocked_host",
                 "reason": "another URL on this host was blocked for this job",
                 "elapsed_ms": 0,
+                "diagnostic": {"url": candidate.url, "stage": "blocked_host",
+                               "reason": "another URL on the host was blocked",
+                               "posting_integrity": "not evaluated", "match_to_original": "not evaluated",
+                               "employer_ownership": "not evaluated"},
             })
             continue
 
         fetch_started = time.monotonic()
         result = fetch_candidate_description(candidate, client)
+        diagnostic = observe_recording(_candidate_diagnostic, candidate, result)
+        extra = {"diagnostic": diagnostic} if diagnostic is not None else {}
         attempts.append((candidate.url, result, len(job["candidate_validation_trace"])))
         from src.verified_posting_identity import breezy_posting_scope
         if breezy_posting_scope(result.final_url or '') and result.status == 'enriched':
             from dataclasses import replace
             from src.enrichment.ats.breezy import employer_provenance
             proof = employer_provenance(job, result, client)
+            if diagnostic is not None:
+                observe_recording(_emit_ownership_diagnostic, job, candidate.url, "breezy", proof)
             if proof:
                 candidate = replace(candidate, source='employer', employer_provenance=proof)
         from src.verified_posting_identity import hosted_tenant_posting_scope
@@ -1204,6 +1325,8 @@ def _resolve_from_candidates(
             from dataclasses import replace
             from src.enrichment.ats.hosted_tenants import employer_provenance as hosted_provenance
             proof = hosted_provenance(job, result, client)
+            if diagnostic is not None:
+                observe_recording(_emit_ownership_diagnostic, job, candidate.url, "hosted_tenant", proof)
             if proof:
                 candidate = replace(candidate, source='employer', employer_provenance=proof)
         elapsed_ms = round(1000 * (time.monotonic() - fetch_started), 1)
@@ -1219,12 +1342,17 @@ def _resolve_from_candidates(
                 "url": redact_protected_url(candidate.url), "final_url": result.final_url,
                 "accepted": False, "fetch_status": POLICY_SKIPPED, "elapsed_ms": elapsed_ms,
                 "reason": result.error_message, "potential_posting": possible_posting,
+                **extra,
             })
+            if diagnostic is not None:
+                diagnostic.update(stage="retrieval_policy", reason="retrieval skipped by policy")
             continue
         if result.status == "blocked":
             job["candidate_validation_trace"].append({"url": candidate.url, "accepted": False,
                 "fetch_status": result.status, "elapsed_ms": elapsed_ms,
-                "reason": "identity not evaluated: posting fetch blocked"})
+                "reason": "identity not evaluated: posting fetch blocked", **extra})
+            if diagnostic is not None:
+                diagnostic.update(stage="fetch_candidate_description", reason="posting fetch blocked")
             blocked_count += 1
             if host:
                 blocked_hosts.add(host)
@@ -1234,6 +1362,7 @@ def _resolve_from_candidates(
             job=job,
             candidate=candidate,
             result=result,
+            **extra,
         )
 
         job["candidate_validation_trace"].append({"url": candidate.url,
@@ -1242,7 +1371,7 @@ def _resolve_from_candidates(
             "elapsed_ms": elapsed_ms,
             "reason": verified.validation.reason if verified else "fetched posting did not pass existing identity validation",
             "http_status": result.http_status, "word_count": result.word_count,
-            "resolved_title": result.resolved_title, "resolved_company": result.resolved_company})
+            "resolved_title": result.resolved_title, "resolved_company": result.resolved_company, **extra})
         if verified is None:
             from src.enrichment.job_identity import compare_posting_evidence
             from src.verified_posting_identity import posting_urls_equivalent
@@ -1308,7 +1437,7 @@ def _resolve_from_candidates(
         )
 
     if verified_jobs:
-        chosen = choose_verified_candidate(verified_jobs)
+        chosen = choose_verified_candidate(verified_jobs, job=job, route=source)
         if chosen.description_result:
             from dataclasses import replace
             from src.enrichment.job_identity import compare_posting_evidence

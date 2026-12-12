@@ -91,6 +91,10 @@ class Route:
         stable = self.headers[header] == 1 and re.fullmatch(r"<[\w.%+~-]+@[\w.-]+>",header,re.ASCII)
         uid, delivery = self.server_metadata.get(m.get("message_id"),(None,None))
         account = str(m.get("mailbox_account") or "").casefold()
+        # Independent delivery identity for union rollups, never a change to
+        # route-scoped message, database or processed-marker identity.
+        cross_route = (self.run.token("delivery", account or self.run.routes[self.id]["account"], header)
+                       if stable else None)
         basis = "run_local"
         if uid and self.uids[uid] == 1:
             basis = "scoped_uid"
@@ -111,7 +115,8 @@ class Route:
                 sender = dt.isoformat()
         except (ValueError,TypeError,OverflowError):
             pass
-        self.run.event("message_started",route=self.id,message=self.message_id,basis=basis,sender_date=sender,delivery_date=delivery)
+        self.run.event("message_started",route=self.id,message=self.message_id,basis=basis,sender_date=sender,
+                       delivery_date=delivery, **({"delivery":cross_route} if cross_route else {}))
         self.message("started", examined=1, delivery_known=int(delivery is not None),
                      uid_bound=int(basis == "scoped_uid"))
 

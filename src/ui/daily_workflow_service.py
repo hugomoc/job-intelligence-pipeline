@@ -187,6 +187,8 @@ def run_email_ingestion() -> IngestionSummary:
     """Read configured folders, parse emails, store jobs, and refresh rules."""
     try:
         sources = load_sources()
+        from src.workflow_observability import configured_ingestion_sources
+        configured_ingestion_sources(sources)
 
         inserted_jobs = 0
         duplicate_jobs = 0
@@ -366,7 +368,16 @@ def run_description_enrichment(
         counts = provider_metrics(client)
         tavily_calls = int(counts.get("tavily", {}).get("search_requests", 0))
         serper_calls = int(counts.get("serper", {}).get("search_requests", 0))
-        stage_counts("enrichment", search_tavily=tavily_calls, search_serper=serper_calls)
+        stage_counts("enrichment", search_tavily=tavily_calls, search_serper=serper_calls,
+                     search_duckduckgo=int(counts.get("duckduckgo", {}).get("search_requests", 0)))
+        from src.workflow_observability import observe
+        def report_fresh():
+            from src.run_report import fresh_coverage
+            coverage = fresh_coverage(fresh, getattr(batch_summary, "processed_record_keys", ()), ())
+            if coverage is not None:
+                stage_counts("enrichment", fresh_relevant=coverage.new_relevant, fresh_attempted=coverage.attempted)
+        if CURRENT.get() is not None:
+            observe(report_fresh)
         circuit_statistics = circuit.summary()
         # Historical circuit.calls counts logical invocations (including cache
         # hits), while the dispatch budget counts actual provider requests.
@@ -555,6 +566,17 @@ def run_unscored_job_backlog(
         from src.run_report import build_run_report
         run_report = build_run_report(enrichment_summary, newly_scored=summary.scores_saved,
                                       scored_record_keys=getattr(summary, "saved_record_keys", ()))
+        def report_scored_cohort():
+            keys = set(getattr(summary, "saved_record_keys", ()))
+            if len(keys) == summary.scores_saved:
+                observer.scored_keys = keys
+            fresh = run_report.fresh
+            stage_counts("backlog", **({"remaining_eligible": remaining} if remaining is not None else {}),
+                         **({"fresh_relevant": fresh.new_relevant, "fresh_attempted": fresh.attempted,
+                             "fresh_scored": fresh.scored} if fresh is not None else {}))
+        if observer is not None and observer.health == "available":
+            from src.workflow_observability import observe
+            observe(report_scored_cohort)
         combined_log_lines = (
             (
                 "Automatic description enrichment",

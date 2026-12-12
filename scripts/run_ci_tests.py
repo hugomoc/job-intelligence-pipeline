@@ -127,6 +127,7 @@ CI_TESTS = [
 # These modules use pytest fixtures and parametrization. The deterministic
 # pytest run executes them in full.
 PYTEST_ONLY = {
+    "src/test_consolidated_workflow.py",
     "src/test_p2_p3a_dispatch_membership.py",
     "src/test_ingestion_persistence_boundaries.py",
     "src/test_p2_p3a_enrichment_queue.py",
