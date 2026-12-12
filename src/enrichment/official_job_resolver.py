@@ -39,7 +39,8 @@ from src.enrichment.job_description import (
     policy_skipped_result,
 )
 from src.enrichment.retrieval_policy import (
-    POLICY_SKIPPED, blocked_destination, protect_http_client, protected_lensa_url, redact_lensa_url,
+    POLICY_SKIPPED, blocked_destination, protect_http_client, protected_alert_url,
+    protected_ziprecruiter_url, redact_protected_url,
     skipped_destination_may_be_posting,
 )
 from src.verified_posting_identity import REGISTRY_BASIS
@@ -420,6 +421,8 @@ def discovery_url_decision(url: str, company_name: str | None) -> tuple[bool, st
     """Explain the existing discovery gate; acceptance/verification is unchanged."""
     if not is_valid_http_url(url):
         return False, "invalid_http_url"
+    if protected_ziprecruiter_url(url):
+        return False, "policy_skipped"
     if is_aggregator_domain(url):
         return False, "third_party_domain"
     host = hostname(url)
@@ -647,7 +650,7 @@ def search_candidates(
         for hit in response.untrusted_results:
             url = hit["url"]
             eligible = looks_like_official_or_ats_url(url, company)
-            protected = protected_lensa_url(url)
+            protected = protected_alert_url(url)
             audit.append({"title": "" if protected else hit["title"],
                           "domain": hostname(url), "url": protected or url,
                           "candidate": eligible,
@@ -1176,7 +1179,7 @@ def _resolve_from_candidates(
             skipped_count += 1
             timing["blocked_host_skips"] = timing.get("blocked_host_skips", 0) + 1
             job["candidate_validation_trace"].append({
-                "url": redact_lensa_url(candidate.url), "accepted": False,
+                "url": redact_protected_url(candidate.url), "accepted": False,
                 "fetch_status": "skipped_blocked_host",
                 "reason": "another URL on this host was blocked for this job",
                 "elapsed_ms": 0,
@@ -1213,7 +1216,7 @@ def _resolve_from_candidates(
             possible_posting = skipped_destination_may_be_posting(result.final_url)
             unchecked_postings += possible_posting
             job["candidate_validation_trace"].append({
-                "url": redact_lensa_url(candidate.url), "final_url": result.final_url,
+                "url": redact_protected_url(candidate.url), "final_url": result.final_url,
                 "accepted": False, "fetch_status": POLICY_SKIPPED, "elapsed_ms": elapsed_ms,
                 "reason": result.error_message, "potential_posting": possible_posting,
             })

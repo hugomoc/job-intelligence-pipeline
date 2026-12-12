@@ -1,14 +1,10 @@
-"""Parser for JobLookup email alerts.
-
-The current JobLookup sample exposes title/location and a dispatch URL but no
-company name, so the parser stores an explicit unknown company placeholder.
-"""
+"""Parser for JobLookup email alerts."""
 
 import re
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
 
 JOBLOOKUP_HOST_PATTERN = re.compile(
@@ -41,7 +37,10 @@ def normalize_lines(text: str, html: str | None) -> list[str]:
 
 
 def is_joblookup_job_url(value: str) -> bool:
-    parsed = urlparse(clean_text(value).strip("<>"))
+    try:
+        parsed = urlparse(clean_text(value).strip("<>"))
+    except ValueError:
+        return False
 
     return (
         parsed.scheme in {"http", "https"}
@@ -93,18 +92,102 @@ def extract_source_job_id(url: str) -> str | None:
     return slug or None
 
 
+def parse_primary_card(card: Tag) -> dict[str, Any] | None:
+    titles = card.select("a.a[href] > .a__text")
+    if len(titles) != 1:
+        return None
+
+    title = clean_text(titles[0].get_text(" ", strip=True))
+    url = clean_text(titles[0].parent["href"])
+    if not title or not is_joblookup_job_url(url):
+        return None
+    for anchor in card.select("a[href]"):
+        href = clean_text(anchor["href"])
+        if (is_joblookup_job_url(href) or clean_text(anchor.get_text()).casefold() == "apply now") and href != url:
+            return None
+
+    locations = []
+    salaries = []
+    companies = []
+    for paragraph in card.select("p.text.p"):
+        value = clean_text(paragraph.get_text(" ", strip=True))
+        if value.startswith("📍"):
+            locations.append(clean_text(value.removeprefix("📍")))
+            continue
+
+        spans = [clean_text(span.get_text(" ", strip=True))
+                 for span in paragraph.find_all("span", recursive=False)]
+        for field in filter(None, spans):
+            if field.startswith("$"):
+                salaries.append(field)
+            else:
+                companies.append(field)
+
+    if (len(locations) != 1 or not locations[0]
+            or len(companies) != 1 or len(salaries) > 1):
+        return None
+
+    return {
+        "source": "joblookup",
+        # The digest repeats its alert-level uid across different postings.
+        # The exact card dispatch URL still supplies the existing record key.
+        "source_job_id": None,
+        "title": title,
+        "company_name": companies[0],
+        "location": locations[0],
+        "salary_text": salaries[0] if salaries else None,
+        "description": None,
+        "apply_url": url,
+        "posted_age_text": None,
+    }
+
+
 def parse_joblookup_email(
     text: str = "",
     html: str | None = None,
     links: list[str] | None = None,
 ) -> list[dict[str, Any]]:
+    if html:
+        soup = BeautifulSoup(html, "html.parser")
+        # Primary cards have title/metadata slots and their own dispatch links.
+        # Secondary recommendations are link rows without these slots.
+        cards = [
+            card for card in soup.select("td.job-box")
+            if card.select_one(".a__text, p.text.p")
+            or any(is_joblookup_job_url(a["href"]) for a in card.select("a[href]"))
+        ]
+        primary_fields = [
+            field for field in soup.select("p.text.p")
+            if clean_text(field.get_text()).startswith("📍")
+            or any(clean_text(anchor.get_text()).casefold() == "apply now"
+                   and is_joblookup_job_url(anchor["href"]) for anchor in field.select("a[href]"))
+        ]
+        if cards or primary_fields:
+            recognized = {id(card) for card in cards}
+            if any(id(field.find_parent("td", class_="job-box")) not in recognized for field in primary_fields):
+                return []
+            jobs = []
+            seen = {}
+            for card in cards:
+                job = parse_primary_card(card)
+                if job is None:
+                    return []
+                url = job["apply_url"]
+                if url in seen:
+                    if seen[url] != job:
+                        return []
+                    continue
+                seen[url] = job
+                jobs.append(job)
+            return jobs
+
     lines = normalize_lines(text=text, html=html)
     job_links = extract_job_links(text=text, html=html, links=links)
 
     title = None
     location = None
 
-    for index, line in enumerate(lines):
+    for line in lines:
         if line.casefold().startswith("job title:"):
             title = clean_text(line.split(":", maxsplit=1)[1])
         elif line.casefold().startswith("location:"):

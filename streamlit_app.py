@@ -280,7 +280,7 @@ def get_city(location: str | None) -> str:
     if not location:
         return "Unknown"
 
-    if location.casefold() == "remote":
+    if location.casefold() == "remote" or location.casefold().endswith(" (remote)"):
         return "Remote"
 
     # Example: "San Diego, CA" becomes "San Diego"

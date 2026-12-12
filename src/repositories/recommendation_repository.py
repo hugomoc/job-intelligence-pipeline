@@ -16,7 +16,7 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
-from urllib.request import Request, build_opener
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from src.ai.job_eligibility import (
     ELIGIBILITY_PROMPT_VERSION,
@@ -28,6 +28,7 @@ from src.description_quality import (
     MINIMUM_FULL_DESCRIPTION_WORDS,
     assess_description_quality,
 )
+from src.enrichment.retrieval_policy import protected_ziprecruiter_url
 from src.job_admission import evaluate_job_admission, prepare_resume_admission_signals
 from src.job_title_filter import (
     EXCLUDED_TITLE_SQL_REGEX, FILTERED_OUT, classify_scoring_title,
@@ -220,6 +221,8 @@ def is_redirect_or_tracking_url(apply_url: Any) -> bool:
     """Return true for click-tracking URLs that need a resolved destination."""
     if not apply_url:
         return False
+    if protected_ziprecruiter_url(apply_url):
+        return True
 
     parsed = urlsplit(str(apply_url).strip())
     hostname = (parsed.hostname or "").casefold()
@@ -252,6 +255,8 @@ def extract_embedded_destination_url(apply_url: Any) -> str:
     """Extract a real posting URL carried inside a redirect query parameter."""
     if not apply_url:
         return ""
+    if protected_ziprecruiter_url(apply_url):
+        return ""
 
     parsed = urlsplit(str(apply_url).strip())
     query_parameters = parse_qsl(parsed.query, keep_blank_values=True)
@@ -274,6 +279,13 @@ def extract_embedded_destination_url(apply_url: Any) -> str:
     return ""
 
 
+class SkipZipRecruiterRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if protected_ziprecruiter_url(newurl):
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def resolve_redirect_final_url(
     apply_url: Any,
     opener: Any = None,
@@ -282,12 +294,12 @@ def resolve_redirect_final_url(
     """Resolve a click-tracking URL to its final destination when possible."""
     raw_url = str(apply_url or "").strip()
 
-    if not raw_url or not is_redirect_or_tracking_url(raw_url):
+    if not raw_url or protected_ziprecruiter_url(raw_url) or not is_redirect_or_tracking_url(raw_url):
         return ""
 
     embedded_destination = extract_embedded_destination_url(raw_url)
     if embedded_destination:
-        return embedded_destination
+        return "" if protected_ziprecruiter_url(embedded_destination) else embedded_destination
 
     request = Request(
         raw_url,
@@ -299,12 +311,13 @@ def resolve_redirect_final_url(
     )
 
     try:
-        response = (opener or build_opener()).open(
+        response = (opener or build_opener(SkipZipRecruiterRedirects())).open(
             request,
             timeout=timeout_seconds,
         )
         with response:
-            return str(response.geturl() or "").strip()
+            final_url = str(response.geturl() or "").strip()
+            return "" if protected_ziprecruiter_url(final_url) else final_url
     except (HTTPError, URLError, TimeoutError, OSError, ValueError):
         return ""
 
@@ -500,7 +513,7 @@ def _source_posting_locator(url):
 def _source_url_locations(url, *, depth=0):
     # Trackers can nest destinations. Retain all supplied URL evidence, and
     # treat a missing, conflicting, or over-nested destination as ambiguous.
-    if depth == 5:
+    if depth == 5 or protected_ziprecruiter_url(url):
         return {""}
     query = parse_qsl(urlsplit(url).query, keep_blank_values=True)
     destinations = []

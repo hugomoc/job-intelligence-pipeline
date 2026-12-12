@@ -66,6 +66,10 @@ def description_evidence_label(row):
 
 
 def usable_source_url(url):
+    from src.enrichment.retrieval_policy import protected_ziprecruiter_url
+
+    if protected_ziprecruiter_url(url):
+        return False
     try:
         parsed = urlsplit(url)
     except ValueError:

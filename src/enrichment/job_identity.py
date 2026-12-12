@@ -205,7 +205,7 @@ def location_compatibility(original, resolved, source):
         regions = set()
         for code, name in US_REGIONS.items():
             # Two-letter regions must be comma-delimited, avoiding ordinary words.
-            if re.search(r"(?:^|,)\s*" + code + r"(?:\s*(?:[,;/)]|$))", raw) or re.search(r"\b" + name + r"\b", normalized):
+            if re.search(r"(?:^|,)\s*" + code + r"(?:\s*(?:[,;/()]|$))", raw) or re.search(r"\b" + name + r"\b", normalized):
                 regions.add(code)
         if regions:
             countries.add("US")

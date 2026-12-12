@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import os
 import httpx
-from src.enrichment.retrieval_policy import protected_lensa_url
+from src.enrichment.retrieval_policy import protected_alert_url
 
 SERPER_URL = "https://google.serper.dev/search"
 TAVILY_URL = "https://api.tavily.com/search"
@@ -112,7 +112,7 @@ def _search_hits(rows, url_field):
         if not isinstance(row, dict):
             continue
         url = row.get(url_field, "")
-        protected = protected_lensa_url(url)
+        protected = protected_alert_url(url)
         audit.append({"url": protected or url, "title": "" if protected else row.get("title", "")})
         if isinstance(url, str) and url and not protected:
             actionable.append(url)
