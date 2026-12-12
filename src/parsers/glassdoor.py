@@ -22,6 +22,7 @@ SALARY_PATTERN = re.compile(
     \$[\d,.]+K?
     (?:\s*-\s*\$[\d,.]+K?)?
     (?:\s+(?:an?\s+|per\s+)?(?:hour|day|week|month|year))?
+    (?:\s+\((?:Employer|Glassdoor)\s+est\.\))?
     $
     """,
     re.IGNORECASE | re.VERBOSE,

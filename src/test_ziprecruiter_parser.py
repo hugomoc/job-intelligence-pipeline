@@ -1,17 +1,22 @@
 from email import message_from_bytes
 from pathlib import Path
+from urllib.parse import urlsplit
+
+from bs4 import BeautifulSoup
 
 from src.connectors.yahoo_imap import extract_email_content, extract_links
-from src.database import create_job_fingerprint
-from src.parsers.ziprecruiter import parse_ziprecruiter_email
+from src.database import create_job_fingerprint, create_record_key
+from src.parsers.ziprecruiter import extract_digest_cards, parse_ziprecruiter_email
+from src.repositories.recommendation_repository import association_source_identity
 
 
+FIXTURE = Path(__file__).resolve().parents[1] / "tests/fixtures/authentic_email_replay/ziprecruiter.html"
 SANITIZED_ZIPRECRUITER_HTML = """
 <html>
   <body>
     <a href="https://www.ziprecruiter.com/jobs">Logo</a>
     <p>I recently found a Inventory Analyst job at Volt for you!</p>
-    <a href="https://www.ziprecruiter.com/km/title-redirect?safe=1">
+    <a href="https://www.ziprecruiter.com/km/replay-posting-1?tsid=1">
       Inventory Analyst
     </a>
     <ul>
@@ -25,7 +30,7 @@ SANITIZED_ZIPRECRUITER_HTML = """
     <a href="https://www.ziprecruiter.com/km/apply-redirect?safe=2">
       1-Click Apply
     </a>
-    <a href="https://www.ziprecruiter.com/km/title-redirect?safe=1">
+    <a href="https://www.ziprecruiter.com/ekm/replay-detail">
       View Details
     </a>
     <a href="https://www.ziprecruiter.com/km/more-jobs?safe=3">
@@ -55,7 +60,7 @@ def test_single_recommendation_extraction() -> None:
     assert job["posted_age_text"] == "New"
     assert job["source_job_id"] is None
     assert job["description"] is None
-    assert job["apply_url"].endswith("/km/apply-redirect?safe=2")
+    assert job["apply_url"] == "https://www.ziprecruiter.com/km/replay-posting-1"
 
 
 def test_fingerprint_fallback_is_stable() -> None:
@@ -65,7 +70,22 @@ def test_fingerprint_fallback_is_stable() -> None:
         links=[],
     )[0]
 
-    assert create_job_fingerprint(job) == create_job_fingerprint(job)
+    rotated_html = SANITIZED_ZIPRECRUITER_HTML.replace("?tsid=1", "?auth_token=fake&contact_id=2")
+    rotated = parse_ziprecruiter_email(html=rotated_html)[0]
+    assert create_job_fingerprint(job) == create_job_fingerprint(rotated)
+    assert create_record_key(job, "same-message") == create_record_key(rotated, "same-message")
+    assert create_record_key(job, "same-message") != create_record_key(rotated, "different-message")
+    key = create_record_key(job, "same-message")
+    new_token = parse_ziprecruiter_email(
+        html=SANITIZED_ZIPRECRUITER_HTML.replace("replay-posting-1", "replay-posting-2")
+    )[0]
+    later_key = create_record_key(new_token, "different-message")
+    assert create_job_fingerprint(job) == create_job_fingerprint(new_token)
+    assert key != later_key
+    assert association_source_identity("ziprecruiter", None, job["apply_url"], key) == f"ziprecruiter|record:{key}"
+    assert association_source_identity("ziprecruiter", None, new_token["apply_url"], later_key) == (
+        f"ziprecruiter|record:{later_key}"
+    )
 
 
 def test_malformed_candidate_fails_safely() -> None:
@@ -97,7 +117,7 @@ def test_footer_links_are_excluded() -> None:
     assert "more-jobs" not in job["apply_url"]
 
 
-def test_real_fixture_when_available() -> None:
+def test_legacy_fixture_chooses_title_instead_of_apply_when_available() -> None:
     fixture_path = Path("tests/fixtures/ziprecruiter_job_alert.eml")
 
     if not fixture_path.exists():
@@ -112,15 +132,76 @@ def test_real_fixture_when_available() -> None:
     )
 
     assert len(jobs) == 1
-
     job = jobs[0]
-    assert job["title"] == "Inventory Analyst"
-    assert job["company_name"] == "Volt"
-    assert job["location"] == "San Diego, CA"
-    assert job["salary_text"] == "$39 / hr"
-    assert job["posted_age_text"] == "New"
-    assert job["source_job_id"] is None
-    assert "?" in job["apply_url"]
+    soup = BeautifulSoup(html, "html.parser")
+    title = next(a for a in soup.select("a[href]") if a.get_text(" ", strip=True) == job["title"])
+    apply = next(a for a in soup.select("a[href]") if a.get_text(" ", strip=True).casefold() == "1-click apply")
+    url = urlsplit(job["apply_url"])
+    assert url.path == urlsplit(title["href"]).path
+    assert url.path != urlsplit(apply["href"]).path
+    assert not url.query
+
+
+def test_current_digest_binds_all_card_fields_and_stores_only_title_paths() -> None:
+    html = FIXTURE.read_text(encoding="utf-8")
+    soup = BeautifulSoup(html, "html.parser")
+    cards = extract_digest_cards(soup.select("div.no-inline--inset-card"))
+    assert len(cards) == 26
+    assert all(len(card["title_urls"]) == 1 for card in cards)
+    assert sum(bool(card["action_urls"]) for card in cards) == 16
+    assert sum(bool(card["detail_urls"]) for card in cards) == 10
+    assert sum(card["salary_text"] is None for card in cards) == 5
+    onsite = cards[1]
+    assert onsite["title"] == "Senior Data & Analytics Engineer"
+    assert onsite["company_name"] == "WD-40 Company"
+    assert onsite["location"] == "San Diego, CA (On-site)"
+    assert onsite["salary_text"] == "$115K - $145K/yr"
+    assert "/ekm/" in onsite["title_urls"][0]
+    assert "/ekm/" in onsite["detail_urls"][0]
+    remote = cards[9]
+    assert remote["company_name"] == "Platinum Resource Group"
+    assert remote["location"] == "Newport Beach, CA (Remote)"
+    assert remote["salary_text"] == "$90.07 - $95.07/hr"
+    assert all("/km/" in url for url in remote["action_urls"])
+    assert set(remote["title_urls"]).isdisjoint(remote["action_urls"])
+    jobs = parse_ziprecruiter_email(html=html, links=extract_links(html, ""))
+    assert len(jobs) == 26
+    assert [j["apply_url"] for j in jobs] == [card["title_urls"][0] for card in cards]
+    assert all(job["source_job_id"] is None for job in jobs)
+
+
+def test_current_digest_accepts_campaign_v2_link_and_prefers_title_to_details() -> None:
+    soup = BeautifulSoup(FIXTURE.read_text(encoding="utf-8"), "html.parser")
+    tags = soup.select("div.no-inline--inset-card")
+    urls = ["https://www.ziprecruiter.com/jobs/v2/replay-one",
+            "https://www.ziprecruiter.com/jobs/v2/replay-two"]
+    tags[1].select_one(".no-inline--job-title-link-a")["href"] = urls[0] + "?utm_source=alert&tsid=1"
+    tags[1].select_one(".no-inline--button-a-white")["href"] = urls[1]
+    jobs = parse_ziprecruiter_email(html=str(soup))
+    assert len(jobs) == 26
+    assert jobs[1]["company_name"] == "WD-40 Company" and jobs[1]["apply_url"] == urls[0]
+    assert parse_ziprecruiter_email(html='<a href="' + urls[0] + '">View more jobs</a>') == []
+
+
+def test_current_digest_rejects_entire_email_for_one_unsafe_or_malformed_card() -> None:
+    html = FIXTURE.read_text(encoding="utf-8")
+    for failure in ("same path as apply", "lookalike", "unsupported v2 query", "missing fields", "missing title", "orphaned card"):
+        soup = BeautifulSoup(html, "html.parser")
+        card = soup.select("div.no-inline--inset-card")[2]
+        title = card.select_one(".no-inline--job-title-link-a")
+        if failure == "same path as apply":
+            card.select_one(".no-inline--button-a-white")["href"] = title["href"] + "?auth_token=fake"
+        elif failure == "lookalike":
+            title["href"] = "https://notziprecruiter.com/km/example"
+        elif failure == "unsupported v2 query":
+            title["href"] = "https://www.ziprecruiter.com/jobs/v2/example?apply=true"
+        elif failure == "missing fields":
+            card.select_one("p").decompose()
+        elif failure == "missing title":
+            title.decompose()
+        else:
+            del card["class"]
+        assert parse_ziprecruiter_email(html=str(soup)) == [], failure
 
 
 def main() -> None:
@@ -128,7 +209,10 @@ def main() -> None:
     test_fingerprint_fallback_is_stable()
     test_malformed_candidate_fails_safely()
     test_footer_links_are_excluded()
-    test_real_fixture_when_available()
+    test_legacy_fixture_chooses_title_instead_of_apply_when_available()
+    test_current_digest_binds_all_card_fields_and_stores_only_title_paths()
+    test_current_digest_accepts_campaign_v2_link_and_prefers_title_to_details()
+    test_current_digest_rejects_entire_email_for_one_unsafe_or_malformed_card()
     print("ZipRecruiter parser tests passed.")
 
 

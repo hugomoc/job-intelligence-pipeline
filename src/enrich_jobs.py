@@ -61,7 +61,7 @@ from src.enrichment.official_job_resolver import (
     resolve_official_job,
     should_attempt_official_resolution,
 )
-from src.enrichment.retrieval_policy import POLICY_SKIPPED, redact_lensa_url, redact_lensa_urls_in_text
+from src.enrichment.retrieval_policy import POLICY_SKIPPED, redact_protected_url, redact_protected_urls_in_text
 from src.enrichment_dispatch_membership import ASSOCIATION_COLUMNS, PostingMembership
 from src.job_title_filter import EXCLUDED_TITLE_SQL_REGEX
 from src.repositories.recommendation_repository import (
@@ -2011,7 +2011,7 @@ def confirmed_expired(job: dict[str, Any]) -> bool:
     if job.get("previous_http_status") not in EXPIRED_HTTP_STATUSES:
         return False
     requested = str(job.get("previous_requested_url") or "")
-    if requested and requested == redact_lensa_url(job.get("apply_url")):
+    if requested and requested == redact_protected_url(job.get("apply_url")):
         return True
     return bool(requested and official_status_value(job) == OFFICIAL_FOUND_VERIFIED
                 and requested == str(job.get("official_job_url") or ""))
@@ -2359,7 +2359,7 @@ def safe_posting_url_diagnostic(value: Any) -> str:
     from urllib.parse import parse_qsl, urlencode, urlsplit
     from src.verified_posting_identity import JOB_ID_QUERY_PARAMETERS
     try:
-        value = redact_lensa_url(value)
+        value = redact_protected_url(value)
         parsed = urlsplit(str(value or ""))
         if parsed.scheme.casefold() not in {"http", "https"} or not parsed.hostname:
             return "<absent or malformed>"
@@ -2963,7 +2963,7 @@ def save_enrichment_attempt(
             "or different LinkedIn posting redirect"
         )
 
-    final_error = redact_lensa_urls_in_text(
+    final_error = redact_protected_urls_in_text(
         error_message
         if error_message is not None
         else result.error_message
@@ -3177,8 +3177,8 @@ def save_enrichment_attempt(
                 [
                     job["record_key"],
                     job["source"],
-                    redact_lensa_url(result.requested_url),
-                    redact_lensa_url(attempt_evidence[0]),
+                    redact_protected_url(result.requested_url),
+                    redact_protected_url(attempt_evidence[0]),
                     final_status,
                     result.http_status,
                     result.extraction_method,

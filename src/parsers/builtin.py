@@ -4,7 +4,7 @@ import re
 from typing import Any
 from urllib.parse import urlparse
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
 
 BUILTIN_JOB_HOST_PATTERN = re.compile(
@@ -60,7 +60,10 @@ def normalize_lines(text: str, html: str | None) -> list[str]:
 
 
 def is_builtin_job_url(value: str) -> bool:
-    parsed = urlparse(value)
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        return False
 
     if parsed.scheme not in {"http", "https"}:
         return False
@@ -150,11 +153,84 @@ def find_job_starts(lines: list[str]) -> list[int]:
     return starts
 
 
+def digest_fields(anchor: Tag) -> list[str] | None:
+    matches = []
+    for container in [anchor, *anchor.find_all("div")]:
+        slots = [tag for tag in container.find_all(["div", "span"], recursive=False)
+                 if tag.get_text(strip=True)]
+        if len(slots) < 3 or any(tag.name != "div" for tag in slots[:2]):
+            continue
+
+        # The two heading divs own company/title. Remaining slots contain
+        # work mode, geography and optional salary spans, with or without icons.
+        labels = [clean_text(tag.get_text(" ", strip=True)) for tag in slots[:2]]
+        for slot in slots[2:]:
+            spans = [slot] if slot.name == "span" else [
+                span for span in slot.find_all("span") if span.find_parent("span") is None
+            ]
+            labels.extend(clean_text(span.get_text(" ", strip=True)) for span in spans)
+        if (len(labels) in {4, 5} and all(labels[:4])
+                and labels[2].casefold() in LOCATION_MARKERS
+                and not is_salary(labels[3])
+                and labels[3].casefold() not in LOCATION_MARKERS
+                and (len(labels) == 4 or is_salary(labels[4]))):
+            matches.append(labels)
+    return matches[0] if len(matches) == 1 else None
+
+
+def parse_digest_cards(html: str) -> list[dict[str, Any]] | None:
+    soup = BeautifulSoup(html, "html.parser")
+    anchors = soup.select("a")
+    in_digest = {id(anchor) for anchor in soup.select("td.padded-item a")}
+    job_links = {id(anchor) for anchor in anchors if is_builtin_job_url(anchor.get("href", "").strip())}
+    candidate_anchors = in_digest | job_links
+    card_shape = {id(anchor) for anchor in anchors
+                  if id(anchor) in candidate_anchors and anchor.find("div") and anchor.find("span")}
+    if not card_shape & in_digest and not any(
+        id(anchor) in card_shape and digest_fields(anchor) for anchor in anchors
+    ):
+        return None
+    if not card_shape <= in_digest:
+        return []
+    expected = card_shape | (in_digest & job_links)
+
+    jobs: list[dict[str, Any]] = []
+    seen: dict[str, list[str]] = {}
+    for anchor in anchors:
+        if id(anchor) not in expected:
+            continue
+        url = anchor.get("href", "").strip()
+        fields = digest_fields(anchor)
+        if not fields or not is_builtin_job_url(url):
+            return []
+        if url in seen:
+            if seen[url] != fields:
+                return []
+            continue
+        seen[url] = fields
+        company, title, work_mode, location = fields[:4]
+        jobs.append({
+            "source": "builtin",
+            "source_job_id": None,
+            "title": title,
+            "company_name": company,
+            "location": f"{location} ({work_mode})",
+            "salary_text": fields[4] if len(fields) == 5 else None,
+            "description": None,
+            "apply_url": url,
+            "posted_age_text": None,
+        })
+    return jobs
+
+
 def parse_builtin_email(
     text: str = "",
     html: str | None = None,
     links: list[str] | None = None,
 ) -> list[dict[str, Any]]:
+    if html and (jobs := parse_digest_cards(html)) is not None:
+        return jobs
+
     lines = normalize_lines(text=text, html=html)
     job_links = extract_job_links(html=html, links=links)
     jobs: list[dict[str, Any]] = []

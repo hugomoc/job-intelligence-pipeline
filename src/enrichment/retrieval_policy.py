@@ -41,6 +41,23 @@ def protected_lensa_url(value):
     return None
 
 
+def protected_ziprecruiter_url(value):
+    """Alert trackers and unverified v2 paths may perform application actions."""
+    host, path, _ = _url_parts(value)
+    if host != "ziprecruiter.com" and not host.endswith(".ziprecruiter.com"):
+        return None
+    for _ in range(2):
+        path = posixpath.normpath("/" + unquote(path).replace("\\", "/").lstrip("/")).casefold()
+    for category in ("/km", "/ekm", "/jobs/v2"):
+        if path == category or path.startswith(category + "/"):
+            return f"https://{host}{category}"
+    return None
+
+
+def protected_alert_url(value):
+    return protected_lensa_url(value) or protected_ziprecruiter_url(value)
+
+
 # Account, settings, sign-in, unsubscribe, talent-portal and campaign pages are
 # terminal Lensa pages, not postings. A tracker hides its destination.
 _NON_POSTING_LENSA_PATHS = frozenset(_LENSA_PATHS) - {"/ls/click"}
@@ -56,20 +73,20 @@ def skipped_destination_may_be_posting(destination):
     return not protected or urlsplit(protected).path not in _NON_POSTING_LENSA_PATHS
 
 
-def redact_lensa_url(value):
-    return protected_lensa_url(value) or value
+def redact_protected_url(value):
+    return protected_alert_url(value) or value
 
 
-def redact_lensa_urls_in_text(text):
+def redact_protected_urls_in_text(text):
     if not text:
         return text
     return _URL_IN_TEXT.sub(
-        lambda match: protected_lensa_url(match[0].replace("[:]//", "://")) or match[0], text,
+        lambda match: protected_alert_url(match[0].replace("[:]//", "://")) or match[0], text,
     )
 
 
 def blocked_destination(value):
-    protected = protected_lensa_url(value)
+    protected = protected_alert_url(value)
     if protected:
         return protected
     if os.getenv("ENRICHMENT_SKIP_LEVELS_DIRECT", "1").strip().casefold() in {"0", "false", "no", "off"}:

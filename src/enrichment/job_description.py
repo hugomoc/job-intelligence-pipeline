@@ -127,10 +127,10 @@ class JobDescriptionResult:
 
 
 def policy_skipped_result(url: str, destination: str) -> JobDescriptionResult:
-    from src.enrichment.retrieval_policy import POLICY_SKIPPED, redact_lensa_url
+    from src.enrichment.retrieval_policy import POLICY_SKIPPED, redact_protected_url
 
     return JobDescriptionResult(
-        requested_url=redact_lensa_url(url), final_url=destination,
+        requested_url=redact_protected_url(url), final_url=destination,
         status=POLICY_SKIPPED, http_status=None, extraction_method=None,
         description="", word_count=0, error_message=f"Retrieval skipped by policy: {destination}",
         access_signal=POLICY_SKIPPED,

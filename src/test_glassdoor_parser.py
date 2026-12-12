@@ -1,6 +1,10 @@
 import os
+from email.message import EmailMessage
+from pathlib import Path
 
-from src.connectors.yahoo_imap import read_messages
+from bs4 import BeautifulSoup
+
+from src.connectors.yahoo_imap import extract_email_content, extract_links, read_messages
 from src.parsers.glassdoor import parse_glassdoor_email
 
 
@@ -85,9 +89,28 @@ Review 9 new matches
     assert jobs[0]["source_job_id"] == "2001"
 
 
+def test_glassdoor_digest_keeps_advertised_pay_and_card_associations() -> None:
+    fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/authentic_email_replay/glassdoor.html"
+    message = EmailMessage()
+    message.set_content(fixture.read_text(encoding="utf-8"), subtype="html", cte="quoted-printable")
+    text, html = extract_email_content(message)
+    jobs = parse_glassdoor_email(text, extract_links(html, text))
+    assert len(jobs) == 11
+    for anchor, job in zip(BeautifulSoup(html, "html.parser").select("a[href]"), jobs):
+        company, *fields = anchor.stripped_strings
+        title, location, salary = fields[-3:]
+        assert (job["company_name"], job["title"], job["location"]) == (company, title, location)
+        assert job["salary_text"] == salary
+        assert job["apply_url"] == anchor["href"]
+        assert job["source_job_id"] == anchor["href"].split("=")[1]
+    assert sum("(Glassdoor est.)" in job["salary_text"] for job in jobs) == 3
+    assert sum("(Employer est.)" in job["salary_text"] for job in jobs) == 8
+
+
 def main() -> None:
     test_parse_glassdoor_email_with_extra_job_link()
     test_parse_glassdoor_super_match_email()
+    test_glassdoor_digest_keeps_advertised_pay_and_card_associations()
 
     if os.getenv("RUN_LIVE_EMAIL_TESTS") != "1":
         print("Glassdoor parser offline tests passed.")

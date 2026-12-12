@@ -25,6 +25,11 @@ CAMPAIGN = "https://lensa.com/data-engineer-jobs/tp-jobstop/private-path?tr=priv
 GATEWAY = "https://lensa.com/cgw/private-path?jpsi=private-query"
 LEVELS = "https://www.levels.fyi/jobs?jobId=abc123"
 PUBLIC = "https://employer.example/jobs/123"
+ZIPRECRUITER = [
+    ("https://www.ziprecruiter.com/km/private-path?auth_token=private-query", "/km"),
+    ("https://www.ziprecruiter.com/%2565km/private-path", "/ekm"),
+    ("https://www.ziprecruiter.com/jobs/v2/private-path/apply?apply=true", "/jobs/v2"),
+]
 
 
 @pytest.mark.parametrize("url", [TRACKER, ACCOUNT, CAMPAIGN, GATEWAY, LEVELS])
@@ -48,6 +53,71 @@ def test_redirect_stops_before_protected_destination():
     assert handler.call_count == 1
     assert str(handler.call_args.args[0].url) == PUBLIC
     assert "private" not in retrieval_diagnostics.sanitize_url(result.final_url)
+
+
+@pytest.mark.parametrize("url,category", ZIPRECRUITER)
+def test_ziprecruiter_policy_blocks_direct_http_redirects_browser_and_search(monkeypatch, url, category):
+    from src.enrichment.retrieval_policy import blocked_destination, redact_protected_urls_in_text
+
+    protected = "https://www.ziprecruiter.com" + category
+    assert blocked_destination(url) == protected
+    assert blocked_destination(url.replace("www.ziprecruiter.com", "notziprecruiter.com")) is None
+    assert blocked_destination(PUBLIC) is None
+    assert retrieval_diagnostics.sanitize_url(url) == protected
+    assert redact_protected_urls_in_text(f"candidate {url}") == f"candidate {protected}"
+
+    browser = Mock()
+    monkeypatch.setattr(official_job_resolver, "fetch_dynamic_job_description", browser)
+    handler = Mock(return_value=httpx.Response(302, headers={"Location": url}))
+    with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+        source = fetch_job_description(url, client)
+        assert (source.status, source.requested_url, source.final_url) == (
+            "policy_skipped", protected, protected,
+        )
+        candidate = official_job_resolver.OfficialJobCandidate(url, "", "search")
+        assert official_job_resolver.fetch_candidate_description(candidate, client).status == "policy_skipped"
+        assert asyncio.run(official_job_resolver.fetch_dynamic_job_description_async(url)).status == "policy_skipped"
+        pages = employer_careers.PublicPages(client, [])
+        assert pages.get(url) is None
+        handler.assert_not_called()
+
+        assert fetch_job_description(PUBLIC, client).status == "policy_skipped"
+        assert [str(call.args[0].url) for call in handler.call_args_list] == [PUBLIC]
+        handler.reset_mock()
+        assert pages.get(PUBLIC) is None
+        assert [str(call.args[0].url) for call in handler.call_args_list] == [PUBLIC]
+        assert pages.trace[-1] == {"url": protected, "reason": "policy_skipped"}
+        assert PUBLIC not in pages.cache
+    browser.assert_not_called()
+    assert not official_job_resolver.looks_like_official_or_ats_url(url, "ZipRecruiter")
+    search = _search_hits([{"url": url, "title": "private title"}, {"url": PUBLIC}], "url")
+    assert search.urls == (PUBLIC,)
+    assert search.untrusted_results[0] == {"url": protected, "title": ""}
+
+
+def test_ziprecruiter_legacy_redirect_resolver_and_manual_links_respect_protection():
+    from urllib.request import Request
+
+    from src.repositories import recommendation_repository as repo
+    from src.ui.job_links import select_job_open_target
+    from src.ui.pending_verification import usable_source_url
+
+    protected = ZIPRECRUITER[0][0]
+    opener = Mock()
+    assert repo.resolve_redirect_final_url(protected, opener=opener) == ""
+    assert repo.resolve_redirect_final_url("https://redirect.example/ls/click?url=" + protected, opener=opener) == ""
+    opener.open.assert_not_called()
+    assert repo.SkipZipRecruiterRedirects().redirect_request(
+        Request("https://redirect.example/ls/click"), None, 302, "", {}, protected
+    ) is None
+    assert select_job_open_target({"source": "ziprecruiter", "apply_url": protected}).url is None
+    assert not usable_source_url(protected)
+    assert usable_source_url(PUBLIC)
+    assert select_job_open_target({"source": "ziprecruiter", "apply_url": PUBLIC}).url == PUBLIC
+    assert select_job_open_target({
+        "source": "ziprecruiter", "apply_url": protected, "official_job_url": PUBLIC,
+        "official_url_status": "FOUND_VERIFIED",
+    }).url == PUBLIC
 
 
 def test_browser_fallback_is_not_started_for_protected_candidate(monkeypatch):
@@ -353,9 +423,10 @@ def test_no_attempt_row_for_policy_only_and_genuine_fetch_failure_is_unchanged()
             ).fetchall() == [(failing["record_key"], "fetch_error", 1, 404)]
 
 
-def test_levels_policy_allows_verified_ats_fallback_and_description_save(monkeypatch):
-    job = dict(_queue()[0], source="levels", title="Data Engineer", company_name="Example Co",
-               location="Remote", apply_url=LEVELS, needs_official_resolution=True)
+@pytest.mark.parametrize("source,source_url", [("levels", LEVELS), ("ziprecruiter", ZIPRECRUITER[0][0].split("?")[0])])
+def test_protected_source_allows_verified_ats_fallback_and_description_save(monkeypatch, source, source_url):
+    job = dict(_queue()[0], source=source, title="Data Engineer", company_name="Example Co",
+               location="Remote", apply_url=source_url, needs_official_resolution=True)
     ats_url = "https://boards.greenhouse.io/example/jobs/123"
     monkeypatch.setattr(employer_careers, "discover_employer_candidates",
                         lambda *a, **kw: [_employer_attested(ats_url, job["title"])])
@@ -369,14 +440,13 @@ def test_levels_policy_allows_verified_ats_fallback_and_description_save(monkeyp
         summary = enrich_jobs.process_enrichment_batch([job], client)
         assert summary.descriptions_updated == 1
         assert [str(call.args[0].url) for call in handler.call_args_list] == [ats_url]
-        # Employer-first: the verified ATS posting recovers the description, so the
-        # protected Levels URL is never requested at all (no policy skip needed).
-        assert not any("levels.fyi" in str(call.args[0].url) for call in handler.call_args_list)
+        # Employer-first: the verified ATS posting recovers the description
+        # before the protected source URL is needed.
         with database.get_connection() as connection:
             assert connection.execute(
                 "SELECT official_job_url, official_url_status, attempt_count FROM job_enrichment_attempts"
             ).fetchone() == (ats_url, official_job_resolver.OFFICIAL_FOUND_VERIFIED, 1)
-            assert connection.execute("SELECT apply_url FROM raw_jobs").fetchone() == (LEVELS,)
+            assert connection.execute("SELECT apply_url FROM raw_jobs").fetchone() == (source_url,)
 
 
 # Official candidates whose retrieval stops at a protected destination.
@@ -686,7 +756,8 @@ class _Fixture(__import__("http.server").server.BaseHTTPRequestHandler):
         self.log.append(f"http://{host}{self.path}")
         tracker = f"http://lensa.com:{port}/ls/click/private-path?upn=private-query"
         account = f"http://lensa.com:{port}/talent/job-opportunities/private-path?token=private-query"
-        redirects = {"/redirect": tracker, "/job-v1/out/123": account}
+        zip_tracking = f"http://www.ziprecruiter.com:{port}/ekm/mock-tracker"
+        redirects = {"/redirect": tracker, "/job-v1/out/123": account, "/zip-redirect": zip_tracking}
         pages = {
             "/opener": f'<a id="blank" href="http://fixture.example:{port}/redirect" target="_blank">Open</a>'
                        f'<a id="public" href="http://fixture.example:{port}/public" target="_blank">Public</a>'
@@ -804,6 +875,22 @@ def test_real_chromium_still_opens_public_popups(offline_chromium):
     content, blocked = asyncio.run(run())
     assert "Public posting" in content and blocked is None
     assert _Fixture.log == ["http://fixture.example/opener", "http://fixture.example/public"]
+
+
+def test_ziprecruiter_real_chromium_blocks_mock_direct_request_and_redirect(offline_chromium):
+    async def run():
+        async with PlaywrightClient(headless=True, timeout_ms=5_000) as client:
+            page = await client.new_page()
+            for url, category in (
+                (f"http://www.ziprecruiter.com:{offline_chromium}/jobs/v2/mock-posting/apply", "jobs/v2"),
+                (f"http://fixture.example:{offline_chromium}/zip-redirect", "ekm"),
+            ):
+                with pytest.raises(Exception, match="net::ERR_(?:BLOCKED_BY_CLIENT|ABORTED|FAILED)"):
+                    await page.goto(url)
+                assert client.blocked_document_url == f"https://www.ziprecruiter.com/{category}"
+
+    asyncio.run(run())
+    assert _Fixture.log == ["http://fixture.example/zip-redirect"]
 
 
 # Browser lifecycle when startup fails.

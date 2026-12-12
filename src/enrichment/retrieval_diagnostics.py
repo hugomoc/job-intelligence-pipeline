@@ -34,9 +34,9 @@ def sanitize_url(value: Any) -> str | None:
     if not value:
         return None
     try:
-        from src.enrichment.retrieval_policy import protected_lensa_url
+        from src.enrichment.retrieval_policy import protected_alert_url
         from src.verified_posting_identity import JOB_ID_QUERY_PARAMETERS
-        if protected := protected_lensa_url(value):
+        if protected := protected_alert_url(value):
             return protected
         parsed = urlsplit(str(value))
         if parsed.scheme.casefold() not in {"http", "https"} or not parsed.hostname:
