@@ -45,8 +45,9 @@ from src.enrichment.retrieval_policy import (
     protected_ziprecruiter_url, redact_protected_url,
     skipped_destination_may_be_posting,
 )
-from src.verified_posting_identity import REGISTRY_BASIS
+from src.verified_posting_identity import REGISTRY_BASIS, same_specific_posting
 from src.enrichment.job_identity import (
+    AUTHORITATIVE_CITY_MATCH,
     JobIdentityValidation,
     normalize_company_name,
     validate_job_identity,
@@ -203,6 +204,7 @@ class VerifiedOfficialJob:
     official_eligible: bool = True
     # The candidate's chain is bound to this employer and this exact posting.
     ownership_attested: bool = False
+    exact_original_posting: bool = False
 
 
 @dataclass(frozen=True)
@@ -880,11 +882,21 @@ def ranked_candidates(
     job: dict,
     candidates: Iterable[OfficialJobCandidate],
 ) -> list[OfficialJobCandidate]:
+    origin = _trusted_origin_url(job)
     return sorted(
         candidates,
-        key=lambda candidate: candidate_order_key(job, candidate),
+        key=lambda candidate: (
+            bool(origin and same_specific_posting(origin, candidate.url)),
+            *candidate_order_key(job, candidate),
+        ),
         reverse=True,
     )
+
+
+def _trusted_origin_url(job):
+    from src.enrich_jobs import authoritative_key_url, trusted_original_identity_key
+    return authoritative_key_url(job, trusted_original_identity_key(job))
+
 
 
 def candidate_specific_posting_key(
@@ -987,6 +999,7 @@ def validate_candidate_result(
     # Candidate fields are discovery/ranking hints, including expected-company
     # values supplied by ATS adapters. Only fetched posting metadata is evidence.
     from src.enrich_jobs import trusted_identity_proof
+    identity_proof = trusted_identity_proof(job, result)
     validation = validate_job_identity(
         original_title=job.get("title"),
         original_company=job.get("company_name"),
@@ -996,7 +1009,7 @@ def validate_candidate_result(
         resolved_location=result.resolved_location,
         resolved_location_source=result.resolved_location_source,
         company_aliases=snapshot_aliases(job),
-        **trusted_identity_proof(job, result),
+        **identity_proof,
     )
     if diagnostic is not None:
         observe_recording(_record_match_details, diagnostic, validation)
@@ -1021,6 +1034,9 @@ def validate_candidate_result(
         validation=validation,
         official_eligible=official_verification_eligible(candidate, result, company),
         ownership_attested=candidate_ownership_attested(candidate, result, company),
+        exact_original_posting=bool(identity_proof["resolved_posting_key"]
+                                    and identity_proof["trusted_original_posting_key"]
+                                    == identity_proof["resolved_posting_key"]),
     )
     if diagnostic is not None:
         observe_recording(lambda: diagnostic.update(
@@ -1073,29 +1089,59 @@ def snapshot_aliases(job: dict) -> set[str]:
     return registry.authoritative_aliases(normalize_company_name(job.get("company_name")), snapshot=snapshot)
 
 
+def _has_corroborated_city_match(item):
+    return (item.validation.title_similarity == 1.0
+            and item.validation.location_reason == AUTHORITATIVE_CITY_MATCH)
+
+
+def _posting_match_rank(item):
+    return (item.exact_original_posting, item.validation.confidence, _has_corroborated_city_match(item))
+
+
+def _rank_distinct_postings(verified_jobs):
+    # Ownership can select a representative of the same posting, never decide
+    # which of two distinct postings the original alert described.
+    distinct = []
+    for item in sorted(verified_jobs, key=_posting_match_rank, reverse=True):
+        url = item.result.final_url or item.candidate.url
+        for index, prior in enumerate(distinct):
+            prior_url = prior.result.final_url or prior.candidate.url
+            if url == prior_url or same_specific_posting(url, prior_url):
+                if item.official_eligible and not prior.official_eligible:
+                    distinct[index] = item
+                break
+        else:
+            distinct.append(item)
+    return sorted(distinct, key=_posting_match_rank, reverse=True)
+
+
 def choose_verified_candidate(
     verified_jobs: list[VerifiedOfficialJob],
     *,
     job: dict | None = None,
     route: str | None = None,
 ) -> OfficialJobResolutionResult:
-    ranked = sorted(
-        verified_jobs,
-        key=lambda item: (
-            item.official_eligible,
-            item.validation.confidence,
-            item.result.word_count,
-        ),
-        reverse=True,
-    )
+    ranked = _rank_distinct_postings(verified_jobs)
     best = ranked[0]
     gap = None
-
+    comparison = "not evaluated"
     if len(ranked) > 1:
         second = ranked[1]
         gap = best.validation.confidence - second.validation.confidence
-        if gap < AMBIGUOUS_CONFIDENCE_MARGIN:
-            observe_recording(_record_ranking, job, route, ranked, gap, OFFICIAL_AMBIGUOUS)
+        close = [item for item in ranked[1:]
+                 if item.exact_original_posting == best.exact_original_posting
+                 and best.validation.confidence - item.validation.confidence < AMBIGUOUS_CONFIDENCE_MARGIN]
+        if best.exact_original_posting and not second.exact_original_posting:
+            comparison = "exact original posting"
+        elif not close:
+            comparison = "met threshold"
+        # A competing exact-title posting can still be the right job when its
+        # location is missing, broader, or unresolved.
+        elif _has_corroborated_city_match(best) and all(
+                item.validation.title_similarity != 1.0 for item in close):
+            comparison = "exact title and authoritative city"
+        else:
+            observe_recording(_record_ranking, job, route, ranked, gap, OFFICIAL_AMBIGUOUS, "below threshold")
             return OfficialJobResolutionResult(
                 status=OFFICIAL_AMBIGUOUS,
                 official_job_url=None,
@@ -1112,7 +1158,7 @@ def choose_verified_candidate(
             )
 
     if not best.official_eligible:
-        observe_recording(_record_ranking, job, route, ranked, gap, OFFICIAL_MATCHED_UNVERIFIED)
+        observe_recording(_record_ranking, job, route, ranked, gap, OFFICIAL_MATCHED_UNVERIFIED, comparison)
         # Same posting, ownership unverified: keep the description evidence,
         # never an official URL, verification or ownership claim.
         return OfficialJobResolutionResult(
@@ -1130,7 +1176,7 @@ def choose_verified_candidate(
             identity_validation=best.validation,
         )
 
-    observe_recording(_record_ranking, job, route, ranked, gap, OFFICIAL_FOUND_VERIFIED)
+    observe_recording(_record_ranking, job, route, ranked, gap, OFFICIAL_FOUND_VERIFIED, comparison)
     return OfficialJobResolutionResult(
         status=OFFICIAL_FOUND_VERIFIED,
         official_job_url=best.result.final_url or best.candidate.url,
@@ -1151,7 +1197,7 @@ def choose_verified_candidate(
     )
 
 
-def _record_ranking(job, route, ranked, gap, outcome):
+def _record_ranking(job, route, ranked, gap, outcome, comparison):
     if job is None:
         return
     from src.workflow_diagnostics import emit
@@ -1162,10 +1208,10 @@ def _record_ranking(job, route, ranked, gap, outcome):
                                for trace in reversed(job.get("candidate_validation_trace", []))
                                if trace.get("url") == item.candidate.url), None),
              rank=rank, confidence=item.validation.confidence, official_eligible=item.official_eligible,
+             comparison="exact original posting" if item.exact_original_posting else None,
              word_count=item.result.word_count)
     emit(job, kind="Selection", route=route, outcome=outcome,
-         comparison=("not evaluated" if gap is None else "below threshold" if outcome == OFFICIAL_AMBIGUOUS
-                     else "met threshold"), confidence_difference=gap, ambiguity_threshold=AMBIGUOUS_CONFIDENCE_MARGIN,
+         comparison=comparison, confidence_difference=gap, ambiguity_threshold=AMBIGUOUS_CONFIDENCE_MARGIN,
          reason=("top identity-matched candidates too close" if outcome == OFFICIAL_AMBIGUOUS else
                  "highest ranked match; employer ownership unavailable" if outcome == OFFICIAL_MATCHED_UNVERIFIED else
                  "highest ranked eligible candidate"))

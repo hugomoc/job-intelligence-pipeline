@@ -32,6 +32,8 @@ LEGAL_SUFFIXES = {
 }
 
 OCCUPATION_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("data_center_engineer", r"\bdata cent(?:er|re) engineer\b"),
+    ("design_engineer", r"^(?:(?:senior|staff|lead|principal|junior) )?design engineer(?: [iv]+)?$"),
     ("data_engineer", r"\bdata\s+engineer\b"),
     ("analytics_engineer", r"\banalytics\s+engineer\b"),
     (
@@ -166,8 +168,9 @@ def primary_occupation(title: str | None) -> str | None:
 
 AUTHORITATIVE_LOCATION_SOURCES = {
     "breezy_embedded_position",
-    "jobposting_json_ld", "greenhouse_remix_jobPost", "workday_posting_api",
+    "jobposting_json_ld", "greenhouse_remix_jobPost", "greenhouse_job_board_api", "workday_posting_api",
 }
+AUTHORITATIVE_CITY_MATCH = "matching authoritative city and state"
 US_REGIONS = dict(pair.split(":") for pair in (
     "AL:alabama|AK:alaska|AZ:arizona|AR:arkansas|CA:california|CO:colorado|CT:connecticut|"
     "DE:delaware|DC:district of columbia|FL:florida|GA:georgia|HI:hawaii|ID:idaho|IL:illinois|"
@@ -178,6 +181,30 @@ US_REGIONS = dict(pair.split(":") for pair in (
     "SD:south dakota|TN:tennessee|TX:texas|UT:utah|VT:vermont|VA:virginia|WA:washington|"
     "WV:west virginia|WI:wisconsin|WY:wyoming"
 ).split("|"))
+
+
+_LOCATION_SEPARATOR = re.compile(r"[/|;]")
+_STATE_BY_LABEL = {label: code for code, name in US_REGIONS.items() for label in (code.lower(), name)}
+_STATE_LABEL = "|".join(map(re.escape, _STATE_BY_LABEL))
+_CITY_STATE = re.compile(
+    rf"\s*(?P<city>[^,]+?),\s*(?P<state>{_STATE_LABEL})"
+    r"(?:\s*,\s*(?:United States(?: of America)?|U\.?S\.?A?\.?))?"
+    r"(?:\s*\((?:remote|hybrid|on[- ]?site|in[- ]office)\))?\s*",
+    re.I,
+)
+_STATE_FIELD = re.compile(rf",\s*(?:{_STATE_LABEL})\s*(?=,|\(|$)", re.I)
+
+
+def _city_state(text):
+    match = _CITY_STATE.fullmatch(text)
+    if not match:
+        return None
+    state = match["state"]
+    # Keep the same uppercase requirement as the existing abbreviation check.
+    if len(state) == 2 and not state.isupper():
+        return None
+    city = " ".join(match["city"].casefold().split())
+    return city, _STATE_BY_LABEL[state.casefold()]
 
 
 def location_compatibility(original, resolved, source):
@@ -191,29 +218,63 @@ def location_compatibility(original, resolved, source):
     if not original:
         return "unknown", "original posting geography unavailable"
 
-    def geography(text):
+    originals = _LOCATION_SEPARATOR.split(str(original))
+    candidates = _LOCATION_SEPARATOR.split(str(resolved))
+    if len(originals) == len(candidates) == 1:
+        return _compare_location_options(originals[0], candidates[0])
+
+    # Compare complete alternatives independently. A city in one alternative
+    # must never be combined with the state from a different alternative.
+    checks = [_compare_location_options(left, right) for left in originals for right in candidates]
+    for outcome, reason in checks:
+        if reason == AUTHORITATIVE_CITY_MATCH:
+            return outcome, reason
+    for outcome, reason in checks:
+        if outcome == "compatible":
+            return outcome, reason
+    if any(outcome == "unknown" for outcome, _ in checks):
+        return "unknown", "one or more location alternatives lack comparable geography"
+    return "mismatch", "authoritative geography conflicts with every location alternative"
+
+
+def _compare_location_options(original, resolved):
+    original_city, resolved_city = _city_state(original), _city_state(resolved)
+    # Unsupported alternative formats do not reliably bind each city to its
+    # state. Do not infer coverage by taking an arbitrary first city.
+    if any(not pair and (len(_STATE_FIELD.findall(text)) > 1 or re.search(r"\bor\b", text, re.I))
+           for text, pair in ((original, original_city), (resolved, resolved_city))):
+        return "unknown", "location alternatives cannot be safely separated"
+
+    def geography(text, city_state):
         raw = str(text)
-        normalized = re.sub(r"[^a-z0-9]+", " ", raw.casefold()).strip()
+        folded = unicodedata.normalize("NFKD", raw.casefold())
+        plain = "".join(char for char in folded if not unicodedata.combining(char))
+        normalized = re.sub(r"[^a-z0-9]+", " ", plain).strip()
         countries = set()
         for code, pattern in {
             "US": r"\b(united states(?: of america)?|usa|us|u s a?)\b",
             "GB": r"\b(united kingdom|great britain|gb|uk|u k)\b",
-            "CA": r"\b(canada)\b", "AU": r"\b(australia)\b",
+            "CA": r"\bcanada\b", "AU": r"\baustralia\b",
+            "HK": r"\bhong kong\b",
+            "MX": r"(?<!new )\bmexico\b",
         }.items():
             if re.search(pattern, normalized):
                 countries.add(code)
-        regions = set()
-        for code, name in US_REGIONS.items():
+        if re.search(r"(?:^|[,;/()]|\s-\s)\s*MX\s*(?=$|[,;/()])", raw):
+            countries.add("MX")
+        regions = {city_state[1]} if city_state else {
+            code for code, name in US_REGIONS.items()
             # Two-letter regions must be comma-delimited, avoiding ordinary words.
-            if re.search(r"(?:^|,)\s*" + code + r"(?:\s*(?:[,;/()]|$))", raw) or re.search(r"\b" + name + r"\b", normalized):
-                regions.add(code)
+            if re.search(r"(?:^|,)\s*" + code + r"(?:\s*(?:[,;/()]|$))", raw)
+            or re.search(r"\b" + name + r"\b", normalized)
+        }
         if regions:
             countries.add("US")
         remote = bool(re.search(r"\bremote\b", normalized))
-        return countries, regions, remote, normalized
+        return countries, regions, remote
 
-    oc, os, remote_original, original_text = geography(original)
-    rc, rs, remote_resolved, resolved_text = geography(resolved)
+    oc, os, remote_original = geography(original, original_city)
+    rc, rs, remote_resolved = geography(resolved, resolved_city)
     if oc and rc and not oc.intersection(rc):
         return "mismatch", "authoritative country conflicts with original posting geography"
     if remote_original and not oc:
@@ -225,16 +286,11 @@ def location_compatibility(original, resolved, source):
     if os and rs and not os.intersection(rs):
         return "mismatch", "authoritative US state conflicts with original posting geography"
     if os and rs and os.intersection(rs):
-        def cities(text, regions):
-            aliases = "|".join(re.escape(value) for code in regions for value in (code.lower(), US_REGIONS[code]))
-            return {match.group(1).strip().casefold() for match in re.finditer(
-                r"(?:^|[;,])\s*([^,;]+),\s*(?:" + aliases + r")\b", str(text), re.I
-            )}
-        original_cities = cities(original, os)
-        resolved_cities = cities(resolved, rs)
-        if original_cities and resolved_cities:
-            if original_cities.intersection(resolved_cities):
-                return "compatible", "matching authoritative city and state"
+        # Bay Area is a regional label in Board API results, not a city.
+        if original_city and resolved_city and not any(
+                re.search(r"\bbay area\b", pair[0]) for pair in (original_city, resolved_city)):
+            if original_city == resolved_city:
+                return "compatible", AUTHORITATIVE_CITY_MATCH
             return "mismatch", "authoritative city conflicts with original posting geography"
         return "unknown", "same state; city identity not established"
     if oc and rc and oc.intersection(rc):
