@@ -27,6 +27,17 @@ _API_HOSTS = {"boards-api.greenhouse.io": "boards-api.greenhouse.io",
               "boards-api.eu.greenhouse.io": "boards-api.eu.greenhouse.io"}
 
 
+def greenhouse_region(url):
+    """The region of a known Greenhouse board or API host."""
+    try:
+        host = urlsplit(str(url or '')).hostname
+    except ValueError:
+        return None
+    if host in _POSTING_HOSTS or host in _API_HOSTS:
+        return 'eu' if '.eu.' in host else 'standard'
+    return None
+
+
 def greenhouse_posting_scope(url: str | None) -> tuple[str, str, str] | None:
     """(api_host, board slug, job id) for a Greenhouse-hosted posting URL."""
     try:

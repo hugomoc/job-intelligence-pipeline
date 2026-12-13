@@ -505,10 +505,8 @@ def ownership_record_entry(record, job, url, *, connection=None):
         return None
     from src import employer_ownership_registry as registry
     entry = registry.authoritative_entry(record.get("ownership_registry_entry_id"), connection=connection)
-    scope = registry.scope_identity(url)
     if not (entry and entry.get("relationship_kind") == registry.KIND_RECRUITMENT
-            and entry.get("employer_key") == expected and scope is not None
-            and (entry.get("scope_provider"), entry.get("scope_id")) == scope):
+            and entry.get("employer_key") == expected and registry.recruitment_entry_covers(entry, url)):
         return None
     return entry["entry_id"]
 
@@ -654,14 +652,13 @@ def registry_entry_supports(entry, proof, url, company) -> bool:
     from src import employer_ownership_registry as registry
     from src.enrichment.employer_careers import corporate_roots
     from src.verified_posting_identity import INDEPENDENT_ROOT_SOURCES
-    scope = registry.scope_identity(url)
     posting = str((proof or {}).get("posting_url") or "")
     return bool(entry and registry.is_authoritative(entry)
                 and entry.get("relationship_kind") == registry.KIND_RECRUITMENT
                 and entry.get("employer_key") == normalize_company_name(company)
                 and entry.get("root_source") in INDEPENDENT_ROOT_SOURCES
                 and entry.get("corporate_root") in corporate_roots(company)
-                and scope is not None and (entry.get("scope_provider"), entry.get("scope_id")) == scope
+                and registry.recruitment_entry_covers(entry, url)
                 and posting and same_specific_posting(posting, url))
 
 
