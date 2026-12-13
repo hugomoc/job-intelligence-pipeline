@@ -510,6 +510,13 @@ def recruitment_scope(url):
     return ('host', host)
 
 
+def recruitment_region_covers(destination, url):
+    """Bind known Greenhouse regions without changing stored registry keys."""
+    from src.enrichment.ats.greenhouse import greenhouse_region
+    region = greenhouse_region(destination)
+    return region is None or region == greenhouse_region(url)
+
+
 def employer_ownership_attested(proof, url):
     """True only for an A -> B/C chain from an independent root covering ``url``.
 
@@ -535,7 +542,8 @@ def employer_ownership_attested(proof, url):
     # (published_destination) binds a tenant. An inventory page reached by
     # following links from another tenant's board is not published by the employer.
     destinations = [proof.get(field) for field in ('careers_url', 'published_destination') if proof.get(field)]
-    return any(recruitment_scope(link) == scope for link in destinations)
+    return any(recruitment_scope(link) == scope and recruitment_region_covers(link, url)
+               for link in destinations)
 
 
 def same_specific_posting(left, right):
@@ -548,7 +556,8 @@ def same_specific_posting(left, right):
     """
     left_key, right_key = verified_posting_key_from_url(left), verified_posting_key_from_url(right)
     scope = recruitment_scope(left)
-    return bool(left_key and left_key == right_key and scope[1] and scope == recruitment_scope(right))
+    return bool(left_key and left_key == right_key and scope[1] and scope == recruitment_scope(right)
+                and recruitment_region_covers(left, right) and recruitment_region_covers(right, left))
 
 
 def registry_claim_covers(proof, url):
@@ -565,6 +574,7 @@ def registry_claim_covers(proof, url):
     except (TypeError, ValueError):
         return False
     return bool(scope and list(scope) == list(proof.get('registry_scope') or [])
+                and recruitment_region_covers(proof.get('published_destination'), url)
                 and proof.get('registry_policy_version') == registry.POLICY_VERSION
                 and registry.now_utc() < expires and proof.get('registry_entry_id'))
 

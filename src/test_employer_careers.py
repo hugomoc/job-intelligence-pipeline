@@ -1330,5 +1330,307 @@ class P1bCorporateEvidenceTests(unittest.TestCase):
         self.assertIsNotNone(careers.corporate_brand_failure_reason(html, P1B_COMPANY, P1B_ROOT))
 
 
+class RenderedCareersShellTests(unittest.TestCase):
+    """A first-party app shell can publish an exact Greenhouse board."""
+
+    client = Tests.client
+    setUp = Tests.setUp
+
+    ROOT = 'https://examplewidget.com/'
+    MODULE = ROOT + 'assets/app.js'
+    BOARD = 'https://boards.greenhouse.io/example-widget'
+    DESTINATION = 'https://job-boards.greenhouse.io/example-widget'
+    DETAIL = DESTINATION + '/jobs/12345'
+
+    def shell(self, *, name='Example Widget', module=None):
+        organization = {'@type': 'Organization', 'name': name, 'url': self.ROOT}
+        return ('<script type="application/ld+json">' + json.dumps(organization)
+                + '</script><script type="module" src="' + (module or self.MODULE)
+                + '"></script><body><div id="root"></div></body>')
+
+    def shell_pages(self):
+        return {
+            self.ROOT: self.shell(),
+            self.MODULE: httpx.Response(200, content=b'/* first-party module */',
+                                         headers={'content-type': 'application/javascript'}),
+            self.BOARD: httpx.Response(301, headers={'location': self.DESTINATION}),
+            self.DESTINATION: ('<title>Jobs at Example Widget</title>'
+                               f'<a href="{self.DETAIL}">Data Engineer</a>'),
+            self.DETAIL: posting(req='12345', canonical=self.DETAIL),
+        }
+
+    def resolve_shell(self, pages, job=None):
+        from src.enrichment import careers_shell
+
+        if job is None:
+            job = original()
+        with self.client(pages) as client, \
+                patch.object(careers_shell, '_render_board', return_value=self.BOARD) as render, \
+                patch.object(resolver, 'fetch_dynamic_job_description', return_value=None):
+            candidates = careers.discover_employer_candidates(job, client)
+            resolution = resolver.resolve_from_candidates(job, client, candidates, 'employer') if candidates else None
+        return resolution, render.call_count
+
+    def test_shell_board_and_exact_posting_pass_existing_identity(self):
+        result, rendered = self.resolve_shell(self.shell_pages())
+        self.assertEqual(rendered, 1)
+        self.assertEqual(result.status, 'FOUND_VERIFIED')
+        self.assertEqual(result.official_job_url, self.DETAIL)
+        self.assertEqual(result.ownership_attestation, 'chain')
+        self.assertEqual(result.description_result.description, DESCRIPTION.strip())
+        self.assertEqual(self.requests[:5], [self.ROOT, self.MODULE, self.BOARD,
+                                             self.DESTINATION, self.DETAIL])
+
+    def test_unrelated_employer_or_external_script_never_renders(self):
+        for root in (self.shell(name='Other Employer'),
+                     self.shell(module='https://unrelated.example.org/app.js')):
+            with self.subTest(root=root):
+                pages = self.shell_pages()
+                pages[self.ROOT] = root
+                self.assertEqual(self.resolve_shell(pages), (None, 0))
+                self.assertNotIn(self.BOARD, self.requests)
+
+    def test_first_party_script_redirect_is_not_followed(self):
+        pages = self.shell_pages()
+        external = 'https://unrelated.example.org/app.js'
+        pages[self.MODULE] = httpx.Response(302, headers={'location': external})
+        self.assertEqual(self.resolve_shell(pages), (None, 0))
+        self.assertNotIn(external, self.requests)
+
+    def test_wrong_tenant_or_generic_redirect_does_not_attest(self):
+        for destination in ('https://job-boards.greenhouse.io/other-widget',
+                            'https://job-boards.greenhouse.io/'):
+            with self.subTest(destination=destination):
+                careers.CAREERS_CACHE.clear()
+                pages = self.shell_pages()
+                pages[self.BOARD] = httpx.Response(302, headers={'location': destination})
+                pages[destination] = pages[self.DESTINATION]
+                self.assertEqual(self.resolve_shell(pages), (None, 1))
+                self.assertNotIn(self.DETAIL, self.requests)
+
+    def test_redirected_board_with_another_tenants_posting_does_not_attest(self):
+        pages = self.shell_pages()
+        other_post = 'https://job-boards.greenhouse.io/other-widget/jobs/12345'
+        pages[self.DESTINATION] = ('<title>Jobs at Example Widget</title>'
+                                   f'<a href="{other_post}">Data Engineer</a>')
+        self.assertEqual(self.resolve_shell(pages), (None, 1))
+        self.assertNotIn(other_post, self.requests)
+
+    def test_matching_title_does_not_override_different_posting_id(self):
+        job = original(original_requisition_id='67890')
+        result, rendered = self.resolve_shell(self.shell_pages(), job)
+        self.assertEqual(rendered, 1)
+        self.assertEqual(result.status, 'OFFICIAL_NOT_FOUND')
+
+    def test_cached_rendered_board_cannot_move_to_another_tenant(self):
+        pages = self.shell_pages()
+        valid, _ = self.resolve_shell(pages)
+        self.assertEqual(valid.status, 'FOUND_VERIFIED')
+        other = 'https://job-boards.greenhouse.io/other-widget'
+        pages[self.BOARD] = httpx.Response(302, headers={'location': other})
+        pages[other] = pages[self.DESTINATION]
+        self.assertEqual(self.resolve_shell(pages), (None, 0))
+
+    def test_cross_region_inventory_redirect_is_not_requested(self):
+        eu_board = self.DESTINATION.replace('.greenhouse.io', '.eu.greenhouse.io')
+        pages = self.shell_pages()
+        pages[self.BOARD] = httpx.Response(302, headers={'location': eu_board})
+        self.assertEqual(self.resolve_shell(pages), (None, 1))
+        self.assertNotIn(eu_board, self.requests)
+
+    def test_cross_region_inventory_candidate_is_not_requested(self):
+        eu_detail = self.DETAIL.replace('.greenhouse.io', '.eu.greenhouse.io')
+        api = 'https://boards-api.greenhouse.io/v1/boards/example-widget/jobs?content=true'
+        pages = self.shell_pages()
+        pages[self.DESTINATION] = '<title>Jobs at Example Widget</title>'
+        pages[api] = httpx.Response(200, json={'jobs': [
+            {'title': 'Data Engineer', 'id': 12345, 'absolute_url': eu_detail},
+        ]})
+        self.assertEqual(self.resolve_shell(pages), (None, 1))
+        self.assertIn(api, self.requests)
+        self.assertNotIn(eu_detail, self.requests)
+
+    def test_cached_eu_rendered_link_is_not_reused(self):
+        job = original()
+        first, _ = self.resolve_shell(self.shell_pages(), job)
+        self.assertEqual(first.status, 'FOUND_VERIFIED')
+        proof = job['employer_careers_provenance']
+        eu_board = self.BOARD.replace('.greenhouse.io', '.eu.greenhouse.io')
+        careers.cache_attested_careers('example widget', dict(proof, careers_url=eu_board))
+        self.assertEqual(self.resolve_shell(self.shell_pages()), (None, 0))
+        self.assertNotIn(eu_board, self.requests)
+
+    def test_cross_region_posting_redirect_cannot_verify(self):
+        eu_detail = self.DETAIL.replace('.greenhouse.io', '.eu.greenhouse.io')
+        pages = self.shell_pages()
+        pages[self.DETAIL] = httpx.Response(302, headers={'location': eu_detail})
+        pages[eu_detail] = posting(req='12345', canonical=eu_detail)
+        result, rendered = self.resolve_shell(pages)
+        self.assertEqual(rendered, 1)
+        self.assertIn(eu_detail, self.requests)
+        self.assertNotEqual(result.status, 'FOUND_VERIFIED')
+
+    def test_cross_region_cached_board_and_persisted_authority_cannot_transfer(self):
+        from src import employer_ownership_registry as registry
+        from src.enrich_jobs import ownership_registry_entry_for_save
+        from src.test_enrich_jobs_official_retry import with_temp_database
+
+        def scenario():
+            job = original()
+            result, _ = self.resolve_shell(self.shell_pages(), job)
+            self.assertEqual(result.status, 'FOUND_VERIFIED')
+            registry.persist_discovery_outcomes(job)
+            self.assertTrue(ownership_registry_entry_for_save(job, result))
+
+            eu_board = self.DESTINATION.replace('.greenhouse.io', '.eu.greenhouse.io')
+            eu_detail = self.DETAIL.replace('.greenhouse.io', '.eu.greenhouse.io')
+            pages = self.shell_pages()
+            pages[self.BOARD] = httpx.Response(302, headers={'location': eu_board})
+            pages[self.DESTINATION] = httpx.Response(302, headers={'location': eu_board})
+            authority = registry.employer_snapshot('example widget')
+            self.assertEqual(self.resolve_shell(pages), (None, 0))
+            self.assertNotIn(eu_board, self.requests)
+
+            careers.CAREERS_CACHE.clear()
+            job['employer_registry_snapshot'] = authority
+            registry_result, rendered = self.resolve_shell(self.shell_pages(), job)
+            self.assertEqual(rendered, 0)
+            self.assertEqual(registry_result.ownership_attestation, 'registry')
+            self.assertTrue(ownership_registry_entry_for_save(job, registry_result))
+            self.assertEqual(self.resolve_shell(pages, job), (None, 0))
+            self.assertNotIn(eu_board, self.requests)
+
+            forged = replace(registry_result, official_job_url=eu_detail, employer_provenance={
+                **registry_result.employer_provenance, 'posting_url': eu_detail,
+            })
+            self.assertIsNone(ownership_registry_entry_for_save(job, forged))
+
+        with_temp_database(scenario)
+
+    def test_similar_distinct_postings_remain_ambiguous(self):
+        pages = self.shell_pages()
+        other = self.DESTINATION + '/jobs/67890'
+        pages[self.DESTINATION] += f'<a href="{other}">Data Engineer</a>'
+        pages[other] = posting(req='67890', canonical=other)
+        result, rendered = self.resolve_shell(pages)
+        self.assertEqual(rendered, 1)
+        self.assertEqual(result.status, 'AMBIGUOUS')
+
+    def test_expired_or_blocked_posting_does_not_verify(self):
+        for status, expected in ((404, 'OFFICIAL_NOT_FOUND'), (403, 'BLOCKED')):
+            with self.subTest(status=status):
+                careers.CAREERS_CACHE.clear()
+                pages = self.shell_pages()
+                pages[self.DETAIL] = httpx.Response(status)
+                result, rendered = self.resolve_shell(pages)
+                self.assertEqual(rendered, 1)
+                self.assertEqual(result.status, expected)
+
+
+class OfflineCareersBrowserTests(unittest.TestCase):
+    ROOT = 'https://careers-fixture.example/'
+    ENTRY = ROOT + 'assets/entry.js'
+    DEPENDENCY = ROOT + 'assets/dependency.js'
+    BOARD = 'https://boards.greenhouse.io/example-widget'
+    EU_BOARD = 'https://boards.eu.greenhouse.io/example-widget'
+    SHELL = '<script type="module" src="/assets/entry.js"></script><body><div id="root"></div></body>'
+
+    @classmethod
+    def setUpClass(cls):
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as playwright:
+            if not Path(playwright.chromium.executable_path).is_file():
+                raise unittest.SkipTest('Local Playwright Chromium is required for offline renderer tests')
+
+    def render(self, entry, *, limit=2, **additional):
+        from bs4 import BeautifulSoup
+        from src.enrichment.careers_shell import published_shell_board
+
+        assets = {self.ENTRY: entry, **additional}
+        self.requests = []
+
+        def respond(request):
+            url = str(request.url)
+            self.requests.append(url)
+            self.assertIn(url, assets, 'Browser attempted an unexpected public fetch')
+            return httpx.Response(200, text=assets[url], headers={'Content-Type': 'text/javascript'})
+
+        with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+            pages = careers.PublicPages(client, [], limit=limit)
+            board = published_shell_board(BeautifulSoup(self.SHELL, 'html.parser'), self.ROOT, pages)
+            self.assertEqual(pages.attempts, len(self.requests))
+        return board
+
+    @staticmethod
+    def link(board):
+        return f"""
+            const a = document.createElement('a');
+            a.href = {board};
+            a.textContent = 'Careers';
+            document.querySelector('#root').append(a);
+        """
+
+    def test_renders_standard_board_in_real_chromium(self):
+        self.assertEqual(self.render(self.link(json.dumps(self.BOARD))), self.BOARD)
+        self.assertEqual(self.requests, [self.ENTRY])
+
+    def test_one_dependency_uses_the_existing_public_request_budget(self):
+        entry = """
+            let board;
+            try { ({board} = await import('./dependency.js')); }
+            catch { board = 'https://boards.greenhouse.io/fallback-fixture'; }
+        """ + self.link('board')
+        modules = {self.DEPENDENCY: f'export const board = {json.dumps(self.BOARD)};'}
+        self.assertEqual(self.render(entry, **modules), self.BOARD)
+        self.assertEqual(self.requests, [self.ENTRY, self.DEPENDENCY])
+        self.assertEqual(self.render(entry, limit=1, **modules), 'https://boards.greenhouse.io/fallback-fixture')
+        self.assertEqual(self.requests, [self.ENTRY])
+
+    def test_blocks_external_requests_other_directories_and_additional_dependencies(self):
+        entry = """
+            const {board} = await import('./dependency.js');
+            for (const path of [
+                './extra.js', '../outside.js', 'https://unrelated.example/foreign.js'
+            ]) {
+                try { await import(path); throw new Error('Unexpected script success'); }
+                catch (error) { if (error.message === 'Unexpected script success') throw error; }
+            }
+            let connected = false;
+            try { await fetch('https://unrelated.example/'); connected = true; } catch {}
+            if (connected) throw new Error('Unexpected external connection');
+        """ + self.link('board')
+        self.assertEqual(self.render(entry, limit=8, **{
+            self.DEPENDENCY: f'export const board = {json.dumps(self.BOARD)};',
+        }), self.BOARD)
+        self.assertEqual(self.requests, [self.ENTRY, self.DEPENDENCY])
+
+    def test_rejects_multiple_destinations_and_eu_only(self):
+        for boards in ((self.EU_BOARD,), (self.BOARD, self.EU_BOARD),
+                       (self.BOARD, 'https://job-boards.greenhouse.io/other-widget')):
+            with self.subTest(boards=boards):
+                entry = ''.join('{' + self.link(json.dumps(board)) + '}' for board in boards)
+                self.assertIsNone(self.render(entry))
+                self.assertEqual(self.requests, [self.ENTRY])
+
+    def test_browser_start_failure_degrades_safely(self):
+        from playwright.async_api import Error
+
+        with patch('playwright.async_api.async_playwright', side_effect=Error('synthetic launch failure')):
+            self.assertIsNone(self.render(self.link(json.dumps(self.BOARD))))
+        self.assertEqual(self.requests, [self.ENTRY])
+
+    def test_javascript_that_never_yields_cannot_hang_the_renderer(self):
+        import time
+        from src.enrichment import careers_shell
+
+        started = time.monotonic()
+        with patch.object(careers_shell, '_RENDER_SECONDS', 2):
+            entry = self.link(json.dumps(self.BOARD)) + 'while (true) {}'
+            self.assertIsNone(self.render(entry))
+        self.assertLess(time.monotonic() - started, 8)
+        self.assertEqual(self.requests, [self.ENTRY])
+
+
 if __name__ == '__main__':
     unittest.main()

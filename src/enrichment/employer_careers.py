@@ -58,10 +58,13 @@ class PublicPages:
         self.failures = getattr(client, '_employer_failed_probes', {})
         client._employer_failed_probes = self.failures
 
-    def get(self, url):
+    def get(self, url, *, timeout=8, follow_redirects=True, allowed_url=None):
         from src.enrichment.retrieval_policy import blocked_destination
 
         for _ in range(3):
+            if allowed_url is not None and not allowed_url(url):
+                self.trace.append(dict(url=url, reason='careers_redirect_scope_changed'))
+                return None
             if destination := blocked_destination(url):
                 self.trace.append(dict(url=destination, reason='policy_skipped'))
                 return None
@@ -87,7 +90,7 @@ class PublicPages:
                 event = dict(url=url, method='GET')
                 self.trace.append(event)
                 try:
-                    response = self.client.get(url, timeout=8, follow_redirects=False)
+                    response = self.client.get(url, timeout=timeout, follow_redirects=False)
                     event['http_status'] = response.status_code
                 except (httpx.RequestError, httpx.InvalidURL) as error:
                     event['reason'] = type(error).__name__
@@ -104,6 +107,8 @@ class PublicPages:
                     self.cache.pop(next(iter(self.cache)))
                 self.cache[url] = response
             if response.status_code in (301, 302, 303, 307, 308):
+                if not follow_redirects:
+                    return None
                 url = urljoin(url, response.headers.get('location', ''))
                 continue
             return response if response.status_code == 200 else None
@@ -511,6 +516,7 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
         ats_type_for_url, is_aggregator_domain, looks_like_individual_posting_url,
     )
     from src.enrichment.ats import workday, greenhouse, lever, ashby, smartrecruiters
+    from src.enrichment.careers_shell import greenhouse_board_scope, published_shell_board
     from src.verified_posting_identity import hosted_tenant_posting_scope, hosted_tenant_url_matches
     trace = job.setdefault('employer_discovery_trace', [])
     pages = PublicPages(client, trace, deadline=deadline, excluded_url=excluded_corporate_lead)
@@ -520,7 +526,9 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
         return []
     confirmed_brands = []
     from src import employer_ownership_registry as registry
-    from src.verified_posting_identity import INDEPENDENT_ROOT_SOURCES, recruitment_scope
+    from src.verified_posting_identity import (
+        INDEPENDENT_ROOT_SOURCES, recruitment_region_covers, recruitment_scope,
+    )
     now = registry.now_utc()
     snapshot = job.get('employer_registry_snapshot') or {}
     snapshot_entries = [e for e in snapshot.get('entries', []) if e.get('employer_key') == key]
@@ -667,6 +675,13 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
                     fresh_brand = brand_admission
                     trace.append(dict(url=target, reason='published_careers_link_found'))
                     break
+                if not proof and brand_admission is not None:
+                    shell_board = published_shell_board(soup, final_root, pages)
+                    if greenhouse_board_scope(shell_board):
+                        proof = dict(brand, careers_url=shell_board, rendered_careers_board=True,
+                                     basis='fetched_corporate_brand_and_published_careers_link')
+                        fresh_brand = brand_admission
+                        trace.append(dict(url=shell_board, reason='published_careers_link_found'))
                 if proof:
                     break
                 trace.append(dict(url=str(response.url), reason='published_careers_link_missing'))
@@ -684,7 +699,16 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
         if url in visited:
             continue
         visited.add(url)
-        response = pages.get(url)
+        current = proof if not registry_proofs else registry_proofs.get(recruitment_scope(url))
+        scope_guard = None
+        if current and current.get('rendered_careers_board'):
+            rendered_tenant = greenhouse_board_scope(current['careers_url'])
+            if not rendered_tenant:
+                continue
+            scope_guard = lambda target: greenhouse_board_scope(target) == rendered_tenant
+        elif current and registry_proofs:
+            scope_guard = lambda target: recruitment_region_covers(current['published_destination'], target)
+        response = pages.get(url, allowed_url=scope_guard)
         if response is None:
             trace.append(dict(url=url, reason='careers_inventory_unavailable'))
             continue
@@ -692,12 +716,10 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
         # Careers redirects may lead to an ATS, but never an aggregator.
         if excluded_corporate_lead(final):
             continue
-        from src.verified_posting_identity import recruitment_scope
-        current = proof
         if registry_proofs:
             # Registry authority covers its exact recorded scope only.
             current = registry_proofs.get(recruitment_scope(final))
-            if current is None:
+            if current is None or not recruitment_region_covers(current['published_destination'], final):
                 trace.append(dict(url=final, reason='registry_scope_not_covering'))
                 continue
         soup = BeautifulSoup(response.text, 'html.parser')
@@ -753,7 +775,9 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
                 'smartrecruiters': f'https://api.smartrecruiters.com/v1/companies/{slug}/postings',
             }
             if not found:
-                api = pages.get(endpoints[provider])
+                api = pages.get(endpoints[provider],
+                                follow_redirects=not current.get('rendered_careers_board'),
+                                allowed_url=scope_guard if registry_proofs else None)
                 if api is not None:
                     try:
                         payload = api.json()
@@ -809,6 +833,8 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
                           candidates_found=len(candidates) - before_admission))
         if candidates:
             break
+        if current.get('rendered_careers_board'):
+            continue
         queue.extend(inventory_search_urls(soup, final, str(job['title'])))
         for a in soup.find_all('a', href=True):
             target = urljoin(final, a['href'])

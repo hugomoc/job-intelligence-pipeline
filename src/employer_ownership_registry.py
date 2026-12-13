@@ -139,6 +139,14 @@ def scope_identity(url: str | None) -> tuple[str, str] | None:
     return provider, scope_id
 
 
+def recruitment_entry_covers(entry, url):
+    """Check the persisted destination as well as the indexed provider and tenant."""
+    from src.verified_posting_identity import recruitment_region_covers
+    scope = scope_identity(url)
+    return bool(scope and (entry.get("scope_provider"), entry.get("scope_id")) == scope
+                and recruitment_region_covers(entry.get("published_destination"), url))
+
+
 def corporate_host(url: str | None) -> str:
     from urllib.parse import urlsplit
     return (urlsplit(str(url or "")).hostname or "").casefold().removeprefix("www.")
