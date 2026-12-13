@@ -766,9 +766,11 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
                             found += parser(payload, slug, company)
                     except ValueError:
                         pass
+        trace.append(dict(url=final, reason='careers_inventory_extracted', candidates_found=len(found)))
         ranked = filter_and_rank_candidates(job, found, max_results=5)
         trace.append(dict(url=final, reason='careers_inventory_candidates',
                           candidates_found=len(ranked)))
+        before_admission = len(candidates)
         for candidate in ranked:
             # An arbitrary external link must not inherit employer provenance.
             same_host = urlsplit(candidate.url).hostname == urlsplit(final).hostname
@@ -803,6 +805,8 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
                 trace.append(dict(url=candidate.url, reason='ats_tenant_ownership_not_attested'))
                 continue
             candidates.append(replace(candidate, source='employer', employer_provenance=evidence))
+        trace.append(dict(url=final, reason='careers_inventory_admitted',
+                          candidates_found=len(candidates) - before_admission))
         if candidates:
             break
         queue.extend(inventory_search_urls(soup, final, str(job['title'])))

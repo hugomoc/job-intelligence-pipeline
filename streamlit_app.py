@@ -793,8 +793,8 @@ def show_workflow_recording(evaluation=None, jobs=None):
         st.warning(status)
     else:
         st.caption(status)
-    if observed_workflow.consolidated_publication == "published":
-        render_run_log("Consolidated daily workflow log", tuple(observed_workflow.consolidated_log.splitlines()))
+    if observed_workflow.kind == "daily" and observed_workflow.consolidated_publication == "published":
+        st.session_state["last_consolidated_daily_log"] = tuple(observed_workflow.consolidated_log.splitlines())
     elif observed_workflow.consolidated_publication in {"failed", "unavailable"}:
         st.warning(f"Consolidated daily workflow log publication {observed_workflow.consolidated_publication}.")
 
@@ -1296,6 +1296,7 @@ with jobs_tab:
             if not failed:
                 observed_workflow.outcome = "partial" if workflow_kind == "daily" else "failed"
         show_workflow_recording(review_evaluation, all_jobs)
+    render_run_log("Consolidated daily workflow log", st.session_state.get("last_consolidated_daily_log", ()))
 
     job_dates = [
         job_date

@@ -24,6 +24,45 @@ class LocationTests(unittest.TestCase):
         for original,resolved,source in [('Remote',None,'jobposting_json_ld'),('Remote','Remote - GB','jobposting_json_ld'),('US','London, UK','search_snippet'),('US','London, UK',None),('US','London', 'jobposting_json_ld')]:
             v=self.validation(original,resolved,source);self.assertTrue(v.accepted);self.assertEqual(v.location_compatibility,'unknown')
 
+    def test_p2_multi_location_delimiters_and_order(self):
+        from src.enrichment.job_identity import AUTHORITATIVE_CITY_MATCH
+
+        target = "San Francisco, CA"
+        for separator in (" / ", " | ", "; ", "/", "|"):
+            for alternatives in (("New York, NY", target), (target, "New York, NY")):
+                listing = separator.join(alternatives)
+                for original, resolved in ((target, listing), (listing, target)):
+                    with self.subTest(original=original, resolved=resolved):
+                        checked = self.validation(original, resolved, "greenhouse_job_board_api")
+                        self.assertTrue(checked.accepted)
+                        self.assertEqual(checked.location_compatibility, "compatible")
+                        self.assertEqual(checked.location_reason, AUTHORITATIVE_CITY_MATCH)
+
+    def test_p2_nonmatching_lists_keep_each_city_with_its_state(self):
+        for original, resolved in (
+            ("Portland, OR", "Portland, ME / Salem, OR"),
+            ("San Francisco, CA", "Los Angeles, CA | New York, NY"),
+            ("Chicago, IL", "New York, NY; San Francisco, CA"),
+            ("New York, NY | San Francisco, CA", "San Francisco, NY / New York, CA"),
+        ):
+            with self.subTest(original=original, resolved=resolved):
+                checked = self.validation(original, resolved, "greenhouse_job_board_api")
+                self.assertFalse(checked.accepted)
+                self.assertEqual(checked.location_compatibility, "mismatch")
+
+    def test_p2_incomplete_location_alternatives_remain_unknown(self):
+        for original, resolved in (
+            ("San Francisco, CA", "New York, NY / San Francisco"),
+            ("San Francisco, CA", "Boston, MA | remote"),
+            ("New York, NY | San Francisco", "San Francisco, CA"),
+            ("San Francisco, CA", "New York, NY, San Francisco, CA"),
+            ("San Francisco, CA", "San Francisco, CA or New York, NY"),
+        ):
+            with self.subTest(original=original, resolved=resolved):
+                checked = self.validation(original, resolved, "greenhouse_job_board_api")
+                self.assertTrue(checked.accepted)
+                self.assertEqual(checked.location_compatibility, "unknown")
+
     def test_remote_country_requirements_extracted(self):
         node={'@type':'JobPosting','title':'Data Engineer','hiringOrganization':{'name':'Example'},'jobLocationType':'TELECOMMUTE','applicantLocationRequirements':{'@type':'Country','name':'GB'}}
         r=extract_job_description_from_html('https://example.com/job/1',None,200,'<script type="application/ld+json">'+json.dumps(node)+'</script>')

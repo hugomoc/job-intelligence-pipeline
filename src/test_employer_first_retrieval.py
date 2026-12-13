@@ -682,3 +682,212 @@ def test_plan_loader_captures_the_fresh_cohort_once_from_the_full_inventory(monk
 @pytest.mark.parametrize("name", ["Softworld", "Softworld, a Kelly Company", "Sira Consulting", "Flexton Inc."])
 def test_added_staffing_agencies_are_recognized(name):
     assert is_staffing_agency(name)
+
+
+def _replay_postings(monkeypatch, job, postings, *, provider):
+    """Replay retained title/location fields with offline, posting-bound data."""
+    from src.enrichment.ats.greenhouse import API_SOURCE, fetch_job_board_api_posting
+    from src.enrichment.job_description import JobDescriptionResult
+
+    description = "Build reliable data pipelines using Python and SQL. " * 12
+    ids = {url.rsplit("/", 1)[1]: fields for url, fields in postings.items()}
+
+    def api(request):
+        posting_id = request.url.path.rsplit("/", 1)[1]
+        title, location = ids[posting_id]
+        return httpx.Response(200, json={"id": posting_id, "title": title,
+                                        "company_name": job["company_name"], "location": {"name": location},
+                                        "content": description})
+
+    def fetch(candidate, client):
+        if provider == "greenhouse":
+            result = fetch_job_board_api_posting(candidate.url, client)
+            assert result.resolved_location_source == API_SOURCE
+            return result
+        title, location = postings[candidate.url]
+        return JobDescriptionResult(
+            requested_url=candidate.url, final_url=candidate.url, status="enriched", http_status=200,
+            description=description, word_count=96, error_message=None, extraction_method="jobposting_json_ld",
+            resolved_title=title, resolved_company=job["company_name"], resolved_location=location,
+            resolved_location_source="jobposting_json_ld", resolved_company_source="jobposting_json_ld",
+        )
+
+    monkeypatch.setattr(resolver, "fetch_candidate_description", fetch)
+    candidates = [resolver.OfficialJobCandidate(url, title, provider) for url, (title, _) in postings.items()]
+    with httpx.Client(transport=httpx.MockTransport(api)) as client:
+        return resolver.resolve_from_candidates(job, client, candidates, "ats")
+
+
+def test_p2_floqast_rejects_design_but_unknown_country_stays_ambiguous(monkeypatch):
+    job = _order_job("FloQast", title="Senior Data Engineer", location="San Jose, CA")
+    urls = [f"https://jobs.lever.co/example/00000000-0000-0000-0000-{n:012d}" for n in range(3)]
+    postings = dict(zip(urls, [
+        ("Senior Data Engineer", "Pune"),
+        ("Senior Data Engineer", "San Jose, California"),
+        ("Senior Design Engineer", "Los Angeles, California, Chicago, Illinois, Austin, Texas, New York City, NY, San Jose, California"),
+    ]))
+    result = _replay_postings(monkeypatch, job, postings, provider="lever")
+    assert result.status == resolver.OFFICIAL_AMBIGUOUS
+    assert result.description_result is None
+    traces = {row["url"]: row for row in job["candidate_validation_trace"]}
+    assert "primary occupation mismatch" in traces[urls[2]]["reason"]
+    assert traces[urls[0]]["accepted"] is True
+    assert traces[urls[1]]["accepted"] is True
+
+
+def test_p2_jane_street_api_geography_and_occupation_preserve_nyc_ambiguity(monkeypatch):
+    job = _order_job("Jane Street", title="Data Engineer", location="New York, NY")
+    postings = {f"https://job-boards.greenhouse.io/example/jobs/{identifier}": (title, location)
+                for identifier, title, location in (
+                    (6558007002, "Data Engineer", "New York, New York, United States"),
+                    (8631973002, "Data Engineer", "New York, New York, United States"),
+                    (7229633002, "Data Engineer", "London, England, United Kingdom"),
+                    (7668113002, "Data Engineer", "Hong Kong, Hong Kong"),
+                    (5002846002, "Data Center Engineer", "New York, New York, United States"),
+                )}
+    result = _replay_postings(monkeypatch, job, postings, provider="greenhouse")
+    assert result.status == resolver.OFFICIAL_AMBIGUOUS
+    assert result.official_job_url is None and result.description_result is None
+    traces = {trace["url"].rsplit("/", 1)[1]: trace for trace in job["candidate_validation_trace"]}
+    assert {key for key, trace in traces.items() if trace["accepted"]} == {"6558007002", "8631973002"}
+    for identifier in ("7229633002", "7668113002"):
+        assert "authoritative country conflicts" in traces[identifier]["reason"]
+    assert "primary occupation mismatch" in traces["5002846002"]["reason"]
+
+
+def test_p2_block_bound_greenhouse_api_location_veto(monkeypatch):
+    job = _order_job("Block", title="Senior Data Engineer, Product", location="New York, NY")
+    result = _replay_postings(monkeypatch, job, {
+        "https://job-boards.greenhouse.io/example/jobs/5442647008": (
+            "Senior Data Engineer, Product", "Bay Area, CA, United States of America"),
+    }, provider="greenhouse")
+    assert result.status == resolver.OFFICIAL_NOT_FOUND
+    assert "authoritative US state conflicts" in result.official_url_validation_reason
+
+
+def test_p2_oportun_bare_remote_preserves_unverified_match(monkeypatch):
+    job = _order_job("Oportun", title="Sr. Data Analytics Engineer (R14153)", location="Remote")
+    result = _replay_postings(monkeypatch, job, {
+        "https://job-boards.greenhouse.io/example/jobs/4722688005": (
+            "Sr. Data Analytics Engineer (R14153)", "Remote - MX"),
+    }, provider="greenhouse")
+    assert result.status == resolver.OFFICIAL_MATCHED_UNVERIFIED
+    assert result.official_job_url is None
+    assert result.identity_validation.location_compatibility == "unknown"
+
+
+def test_p2_explicit_remote_country_and_untrusted_location_are_separate():
+    from src.enrichment.job_identity import location_compatibility
+
+    assert location_compatibility("United States (Remote)", "Remote - MX", "greenhouse_job_board_api")[0] == "mismatch"
+    assert location_compatibility("United States (Remote)", "Remote - MX", "url_slug")[0] == "unknown"
+    assert location_compatibility("USA (Remote)", "Santa Fe, New Mexico (Remote)", "greenhouse_job_board_api")[0] == "compatible"
+
+
+def test_p2_exact_original_posting_beats_owned_but_unproven_competitor():
+    from dataclasses import replace
+    from src.enrichment.job_description import JobDescriptionResult
+    from src.enrichment.job_identity import validate_job_identity
+
+    exact_url = "https://job-boards.greenhouse.io/example/jobs/111"
+    competing_url = "https://job-boards.greenhouse.io/other/jobs/111"
+    job = _order_job(apply_url=exact_url, source="greenhouse")
+    accepted = validate_job_identity(
+        original_title=job["title"], original_company=job["company_name"],
+        resolved_title=job["title"], resolved_company=job["company_name"],
+    )
+
+    def candidate(url):
+        return resolver.OfficialJobCandidate(url, job["title"], "greenhouse")
+
+    def fetched(url):
+        return JobDescriptionResult(requested_url=url, final_url=url, status="enriched", http_status=200,
+                                    extraction_method="jobposting_json_ld", description="Example description",
+                                    word_count=2, error_message=None, resolved_title=job["title"],
+                                    resolved_company=job["company_name"], resolved_company_source="jobposting_json_ld")
+
+    exact = resolver.validate_candidate_result(job, candidate(exact_url), fetched(exact_url))
+    competitor = resolver.validate_candidate_result(job, candidate(competing_url), fetched(competing_url))
+    assert exact is not None and competitor is not None
+    competitor = replace(competitor, official_eligible=True)
+    exact = replace(exact, validation=replace(accepted, confidence=0.92))
+    chosen = resolver.choose_verified_candidate([competitor, exact])
+    assert chosen.status == resolver.OFFICIAL_MATCHED_UNVERIFIED
+    assert chosen.description_result.final_url == exact_url
+    assert exact.exact_original_posting and not competitor.exact_original_posting
+
+    # A stronger word count or ownership on a distinct tenant cannot break a tie.
+    competing_description = replace(competitor.result, word_count=500)
+    ambiguous = resolver.choose_verified_candidate([
+        replace(competitor, result=competing_description),
+        replace(exact, exact_original_posting=False, validation=accepted),
+    ])
+    assert ambiguous.status == resolver.OFFICIAL_AMBIGUOUS
+
+    ordered = resolver.ranked_candidates(job, [candidate(competing_url), candidate(exact_url)])
+    assert [item.url for item in ordered] == [exact_url, competing_url]
+
+
+@pytest.mark.parametrize("exact_location, competitor_title, outcome", [
+    ("New York, NY / San Francisco, CA", "Senior Data Engineer II", resolver.OFFICIAL_MATCHED_UNVERIFIED),
+    ("California", "Senior Data Engineer II", resolver.OFFICIAL_AMBIGUOUS),
+    ("San Francisco, CA", "Senior Data Engineer", resolver.OFFICIAL_AMBIGUOUS),
+])
+def test_p2_exact_title_city_tiebreak_requires_discriminating_evidence(
+    monkeypatch, exact_location, competitor_title, outcome,
+):
+    job = _order_job("Example Co", title="Senior Data Engineer", location="San Francisco, CA")
+    exact_url = "https://job-boards.greenhouse.io/example/jobs/543"
+    competing_url = "https://job-boards.greenhouse.io/example/jobs/544"
+    result = _replay_postings(monkeypatch, job, {
+        competing_url: (competitor_title, "California"),
+        exact_url: (job["title"], exact_location),
+    }, provider="greenhouse")
+
+    traces = job["candidate_validation_trace"]
+    assert len(traces) == 2
+    assert all(trace["accepted"] for trace in traces)
+    assert result.status == outcome
+    if outcome == resolver.OFFICIAL_MATCHED_UNVERIFIED:
+        assert result.description_result.requested_url.endswith("/543")
+    else:
+        assert result.description_result is None
+
+
+def test_p2_same_posting_aliases_keep_owned_representative_without_joining_tenants():
+    from src.enrichment.job_description import JobDescriptionResult
+    from src.enrichment.job_identity import validate_job_identity
+
+    validation = validate_job_identity(
+        "Senior Data Engineer", "Example Co", "Senior Data Engineer", "Example Co",
+        "San Francisco, CA", "San Francisco, CA", "greenhouse_job_board_api",
+    )
+    public = "https://job-boards.greenhouse.io/example/jobs/111"
+    api = "https://boards-api.greenhouse.io/v1/boards/example/jobs/111"
+    other = "https://job-boards.greenhouse.io/other/jobs/111"
+
+    def candidate(url, *, owned=False):
+        return resolver.VerifiedOfficialJob(
+            resolver.OfficialJobCandidate(url, "Senior Data Engineer", "greenhouse"),
+            JobDescriptionResult(
+                requested_url=url, final_url=url, status="enriched", http_status=200,
+                extraction_method="greenhouse_job_board_api", description="Posting description",
+                word_count=2, error_message=None,
+            ),
+            validation,
+            official_eligible=owned,
+            ownership_attested=owned,
+        )
+
+    public_copy = candidate(public)
+    owned_copy = candidate(api, owned=True)
+    for aliases in ([public_copy, owned_copy], [owned_copy, public_copy]):
+        selected = resolver.choose_verified_candidate(aliases)
+        assert selected.status == resolver.OFFICIAL_FOUND_VERIFIED
+        assert selected.official_job_url == api
+
+    # Equal numerical posting IDs cannot merge otherwise plausible candidates
+    # across independent tenants, even when one is owned.
+    result = resolver.choose_verified_candidate([public_copy, owned_copy, candidate(other)])
+    assert result.status == resolver.OFFICIAL_AMBIGUOUS
+    assert result.description_result is None

@@ -274,7 +274,12 @@ class DiscoveryIntegrationTests(Base):
                                                            if str(r.url) in pages else httpx.Response(404))) as client:
             with_lead = careers.discover_employer_candidates(job(), client, corporate_leads=[CORP])
             careers.CAREERS_CACHE.clear()
-            candidates = careers.discover_employer_candidates(job(), client)
+            original = job()
+            candidates = careers.discover_employer_candidates(original, client)
+            counts = {event['reason']: event['candidates_found']
+                      for event in original['employer_discovery_trace'] if 'candidates_found' in event}
+            self.assertEqual(counts['careers_inventory_admitted'], 1)
+            self.assertGreaterEqual(counts['careers_inventory_extracted'], counts['careers_inventory_admitted'])
             self.assertEqual([c.url for c in candidates], [RIP])
             self.assertEqual(candidates[0].source, 'employer')
             found = resolver.resolve_from_candidates(job(), client, candidates, 'employer')
