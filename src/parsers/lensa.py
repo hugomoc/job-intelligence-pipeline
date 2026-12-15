@@ -3,6 +3,13 @@
 Lensa emails mix real job cards with header, image, and Markdown tracking-link
 fragments. The validation helpers are conservative so wrapper text does not
 become fake jobs in the UI.
+
+The text reading below accepts the original sg3email click links. Mail sent
+through Lensa's other click hosts (sg1/sg2email, email.mg2/mg3, email.lensa.com)
+and the personalised "Company › Title" layout are read from the HTML part, where
+one anchor encloses each whole card; that anchor's link is the card's own. Cards
+are never paired with links by position, and the tracker links are never
+retrieved (see src/enrichment/retrieval_policy.py).
 """
 
 import re
@@ -30,6 +37,19 @@ SALARY_PATTERN = re.compile(
     """,
     re.IGNORECASE | re.VERBOSE,
 )
+
+# Lensa's click-tracking hosts and the path each one uses for job cards.
+CARD_TRACKERS = {
+    "sg1email.lensa.com": "/ls/click",
+    "sg2email.lensa.com": "/ls/click",
+    "sg3email.lensa.com": "/ls/click",
+    "email.mg2.lensa.com": "/c/",
+    "email.mg3.lensa.com": "/c/",
+    "email.lensa.com": "/f/a/",
+}
+CARD_LOCATION_PATTERN = re.compile(r"^[A-Za-z][A-Za-z .'()-]*(?:,\s*[A-Za-z][A-Za-z .'()-]*){0,2}$")
+CARD_PLACE_PATTERN = re.compile(r"^[A-Za-z][A-Za-z .'-]*,\s*[A-Z]{2}$")
+POSTED_PATTERN = re.compile(r"^Posted\s.+\sago$", re.IGNORECASE)
 
 DATE_LINE_PATTERN = re.compile(
     r"^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{1,2},\s+\d{4}$",
@@ -332,4 +352,106 @@ def parse_lensa_email(
             }
         )
 
+    if not jobs:
+        return parse_card_anchors(html)
+
     return jobs
+
+
+def is_lensa_card_url(value: str) -> bool:
+    try:
+        parsed = urlparse(value)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").casefold()
+    prefix = CARD_TRACKERS.get(host)
+    if not prefix or parsed.scheme != "https" or parsed.netloc.casefold() != host:
+        return False
+    if prefix == "/ls/click":
+        return parsed.path == prefix and bool(parsed.query)
+    return parsed.path.startswith(prefix) and len(parsed.path) > len(prefix)
+
+
+def is_company_name(value: str) -> bool:
+    return bool(
+        value
+        and re.search(r"[A-Za-z0-9]", value)
+        and value not in INVALID_COMPANY_NAMES
+        and value.casefold() not in IGNORED_LINES
+        and not DATE_LINE_PATTERN.fullmatch(value)
+        and not extract_salary(value)
+    )
+
+
+def parse_card_parts(parts: list[str]) -> tuple[str, str, str | None, str | None] | None:
+    """(company, title, salary, location) of one card anchor's text, or None.
+
+    * digest card: company / title / [salary] / ["Posted … ago"] / details joined by "•"
+    * personalised card: company / "›" / title / [salary] / [location]
+    """
+    if len(parts) >= 3 and parts[1] in {"›", ">"}:
+        company, title, rest = parts[0], parts[2], parts[3:]
+        salary = rest[0] if rest and extract_salary(rest[0]) else None
+        rest = rest[1:] if salary else rest
+        if len(rest) > 1:
+            return None
+        location = rest[0] if rest else None
+        if location is not None and not CARD_LOCATION_PATTERN.fullmatch(location):
+            return None
+        details = location
+    elif len(parts) >= 3:
+        company, title, rest = parts[0], parts[1], parts[2:]
+        salary = rest[0] if extract_salary(rest[0]) else None
+        rest = rest[1:] if salary else rest
+        if rest and POSTED_PATTERN.fullmatch(rest[0]):
+            rest = rest[1:]
+        tokens = [part for part in rest if part != "•"]
+        if any(len(token) > 60 or extract_salary(token) for token in tokens):
+            return None
+        details = " • ".join(tokens)
+        places = [token for token in tokens if CARD_PLACE_PATTERN.fullmatch(token)]
+        if len(places) > 1:
+            return None
+        if places:
+            location = places[0]
+        else:
+            location = "Remote" if any(token.casefold() == "remote" for token in tokens) else None
+    else:
+        return None
+    if not is_company_name(company) or not is_valid_title(title) or title == company:
+        return None
+    if not has_job_details(salary_text=extract_salary(salary), details=details):
+        return None
+    return company, title, extract_salary(salary), location
+
+
+def parse_card_anchors(html: str | None) -> list[dict[str, Any]]:
+    """Cards that each sit inside one anchor carrying the card's own link.
+
+    A link shown with two different cards identifies neither; both are dropped.
+    """
+    if not html:
+        return []
+    by_url: dict[str, list[dict[str, Any]]] = {}
+    for anchor in BeautifulSoup(html, "html.parser").find_all("a", href=True):
+        href = clean_text(anchor["href"])
+        if not is_lensa_card_url(href):
+            continue
+        parts = [part for part in (clean_text(value) for value in anchor.stripped_strings) if part]
+        fields = parse_card_parts(parts)
+        if not fields:
+            continue
+        company, title, salary, location = fields
+        by_url.setdefault(href, []).append({
+            "source": "lensa",
+            "source_job_id": None,
+            "title": title,
+            "company_name": company,
+            "location": location,
+            "salary_text": salary,
+            "description": None,
+            "apply_url": href,
+            "posted_age_text": None,
+        })
+    return [variants[0] for variants in by_url.values()
+            if all(variant == variants[0] for variant in variants)]

@@ -1,0 +1,1258 @@
+{
+ "note": "Reduced reconstructions: card text of each jobListingId anchor; synthetic IDs; generic headers.",
+ "emails": [
+  {
+   "label": "control_dec10_digest",
+   "template": "digest",
+   "header": [
+    "Your job listings for December 1, 2026",
+    "Data Engineer",
+    "Example City, GA"
+   ],
+   "footer": [
+    "See more jobs"
+   ],
+   "cards": [
+    {
+     "id": "2000000000001",
+     "parts": [
+      "System One",
+      "3.3 ★",
+      "Senior Data Engineer",
+      "Atlanta, GA",
+      "$155K (Employer est.)",
+      "Easy Apply",
+      "1d"
+     ]
+    },
+    {
+     "id": "2000000000002",
+     "parts": [
+      "CVS Health",
+      "3.3 ★",
+      "Senior Data Engineer - Security Automation",
+      "Atlanta, GA",
+      "$83K - $204K (Employer est.)",
+      "11h"
+     ]
+    },
+    {
+     "id": "2000000000003",
+     "parts": [
+      "Deluxe Corporation",
+      "3.7 ★",
+      "Data Engineer, Senior Staff",
+      "Atlanta, GA",
+      "$89K - $137K (Glassdoor est.)",
+      "2d"
+     ]
+    },
+    {
+     "id": "2000000000004",
+     "parts": [
+      "OneTrust",
+      "3.3 ★",
+      "Principal Software Engineer – Data Analytics",
+      "Atlanta, GA",
+      "$140K - $210K (Employer est.)",
+      "Easy Apply",
+      "1d"
+     ]
+    },
+    {
+     "id": "2000000000005",
+     "parts": [
+      "Deluxe Corporation",
+      "3.7 ★",
+      "Data Engineer - Associate",
+      "Atlanta, GA",
+      "$62K - $90K (Glassdoor est.)",
+      "2d"
+     ]
+    },
+    {
+     "id": "2000000000006",
+     "parts": [
+      "GranularTek LLC",
+      "Full Stack / Big Data Engineer (Agentic AI)",
+      "Alpharetta, GA",
+      "$50 - $60 (Employer est.)",
+      "2d"
+     ]
+    },
+    {
+     "id": "2000000000007",
+     "parts": [
+      "Accordion",
+      "3.5 ★",
+      "Forward Deployed Engineer, Data & Analytics",
+      "Atlanta, GA",
+      "$145K - $240K (Employer est.)",
+      "1d"
+     ]
+    },
+    {
+     "id": "2000000000008",
+     "parts": [
+      "Truist",
+      "3.3 ★",
+      "Sr. Infrastructure Engineer - Data Network Engineer",
+      "Atlanta, GA",
+      "$105K - $140K (Glassdoor est.)",
+      "1d"
+     ]
+    },
+    {
+     "id": "2000000000009",
+     "parts": [
+      "Google",
+      "4.4 ★",
+      "Practice Customer Engineer, Data Management, North America, Google Cloud",
+      "Atlanta, GA",
+      "$192K - $267K (Employer est.)",
+      "Best Place to Work",
+      "2d"
+     ]
+    },
+    {
+     "id": "2000000000010",
+     "parts": [
+      "Google",
+      "4.4 ★",
+      "Senior Data Center Mechanical Engineer",
+      "Atlanta, GA",
+      "$144K - $208K (Employer est.)",
+      "Best Place to Work",
+      "Just posted"
+     ]
+    },
+    {
+     "id": "2000000000011",
+     "parts": [
+      "Amazon",
+      "3.6 ★",
+      "Product Design Engineer, LV Power Distribution, Data Center Engineering, Electrical Products and Services",
+      "Atlanta, GA",
+      "$117K - $160K (Employer est.)",
+      "2d"
+     ]
+    }
+   ],
+   "expected": [
+    [
+     "System One",
+     "Senior Data Engineer",
+     "Atlanta, GA",
+     "$155K (Employer est.)",
+     "2000000000001"
+    ],
+    [
+     "CVS Health",
+     "Senior Data Engineer - Security Automation",
+     "Atlanta, GA",
+     "$83K - $204K (Employer est.)",
+     "2000000000002"
+    ],
+    [
+     "Deluxe Corporation",
+     "Data Engineer, Senior Staff",
+     "Atlanta, GA",
+     "$89K - $137K (Glassdoor est.)",
+     "2000000000003"
+    ],
+    [
+     "OneTrust",
+     "Principal Software Engineer – Data Analytics",
+     "Atlanta, GA",
+     "$140K - $210K (Employer est.)",
+     "2000000000004"
+    ],
+    [
+     "Deluxe Corporation",
+     "Data Engineer - Associate",
+     "Atlanta, GA",
+     "$62K - $90K (Glassdoor est.)",
+     "2000000000005"
+    ],
+    [
+     "GranularTek LLC",
+     "Full Stack / Big Data Engineer (Agentic AI)",
+     "Alpharetta, GA",
+     "$50 - $60 (Employer est.)",
+     "2000000000006"
+    ],
+    [
+     "Accordion",
+     "Forward Deployed Engineer, Data & Analytics",
+     "Atlanta, GA",
+     "$145K - $240K (Employer est.)",
+     "2000000000007"
+    ],
+    [
+     "Truist",
+     "Sr. Infrastructure Engineer - Data Network Engineer",
+     "Atlanta, GA",
+     "$105K - $140K (Glassdoor est.)",
+     "2000000000008"
+    ],
+    [
+     "Google",
+     "Practice Customer Engineer, Data Management, North America, Google Cloud",
+     "Atlanta, GA",
+     "$192K - $267K (Employer est.)",
+     "2000000000009"
+    ],
+    [
+     "Google",
+     "Senior Data Center Mechanical Engineer",
+     "Atlanta, GA",
+     "$144K - $208K (Employer est.)",
+     "2000000000010"
+    ],
+    [
+     "Amazon",
+     "Product Design Engineer, LV Power Distribution, Data Center Engineering, Electrical Products and Services",
+     "Atlanta, GA",
+     "$117K - $160K (Employer est.)",
+     "2000000000011"
+    ]
+   ]
+  },
+  {
+   "label": "op_690",
+   "template": "great_fit",
+   "header": [
+    "Apply Now!",
+    "You would be a great fit for these roles"
+   ],
+   "footer": [
+    "See more jobs"
+   ],
+   "cards": [
+    {
+     "id": "2000000000012",
+     "parts": [
+      "Macquarie Group",
+      "3.6 ★",
+      "Data Platform Engineer",
+      "Houston, TX",
+      "$92K - $141K (Glassdoor est.)"
+     ]
+    },
+    {
+     "id": "2000000000013",
+     "parts": [
+      "GuruSchools",
+      "4.4 ★",
+      "Expert Data Analytics Engineer",
+      "Spring, TX",
+      "$80 - $90 (Employer est.)",
+      "Easy Apply"
+     ]
+    },
+    {
+     "id": "2000000000014",
+     "parts": [
+      "Seattle Children's",
+      "3.7 ★",
+      "Data Engineer, Lead",
+      "Seattle, WA",
+      "$147K - $220K (Employer est.)"
+     ]
+    },
+    {
+     "id": "2000000000015",
+     "parts": [
+      "Confidential",
+      "Cloud Data Architect (Part-Time)",
+      "Remote",
+      "Easy Apply",
+      "1d"
+     ]
+    },
+    {
+     "id": "2000000000016",
+     "parts": [
+      "Knoxville TVA Employees Credit Union",
+      "3.3 ★",
+      "Power BI Developer I",
+      "Knoxville, TN",
+      "$69K - $95K (Glassdoor est.)",
+      "Easy Apply",
+      "7d"
+     ]
+    }
+   ],
+   "expected": [
+    [
+     "Macquarie Group",
+     "Data Platform Engineer",
+     "Houston, TX",
+     "$92K - $141K (Glassdoor est.)",
+     "2000000000012"
+    ],
+    [
+     "GuruSchools",
+     "Expert Data Analytics Engineer",
+     "Spring, TX",
+     "$80 - $90 (Employer est.)",
+     "2000000000013"
+    ],
+    [
+     "Seattle Children's",
+     "Data Engineer, Lead",
+     "Seattle, WA",
+     "$147K - $220K (Employer est.)",
+     "2000000000014"
+    ],
+    [
+     "Confidential",
+     "Cloud Data Architect (Part-Time)",
+     "Remote",
+     null,
+     "2000000000015"
+    ],
+    [
+     "Knoxville TVA Employees Credit Union",
+     "Power BI Developer I",
+     "Knoxville, TN",
+     "$69K - $95K (Glassdoor est.)",
+     "2000000000016"
+    ]
+   ]
+  },
+  {
+   "label": "op_695",
+   "template": "recently_viewed",
+   "header": [
+    "Your recently viewed jobs",
+    "Jobs you might like"
+   ],
+   "footer": [
+    "See all jobs"
+   ],
+   "cards": [
+    {
+     "id": "2000000000017",
+     "parts": [
+      "MANTECH",
+      "3.9 ★",
+      "Senior Data Engineer",
+      "Tampa, FL",
+      "Best-Led Company"
+     ]
+    },
+    {
+     "id": "2000000000018",
+     "parts": [
+      "Med-Metrix",
+      "3.2 ★",
+      "Senior Data Engineer",
+      "Remote"
+     ]
+    },
+    {
+     "id": "2000000000019",
+     "parts": [
+      "Jack Henry",
+      "4.1 ★",
+      "Business Intelligence Engineer III",
+      "Kansas",
+      "$80K - $105K (Glassdoor est.)"
+     ]
+    },
+    {
+     "id": "2000000000020",
+     "parts": [
+      "UnityPoint Health",
+      "3.5 ★",
+      "Analytics Engineering Solutions Architect",
+      "West Des Moines, IA",
+      "$84K - $147K (Glassdoor est.)"
+     ]
+    },
+    {
+     "id": "2000000000021",
+     "parts": [
+      "Intrinsic",
+      "4.7 ★",
+      "Senior Data Engineer",
+      "Tampa, FL",
+      "$125K - $220K (Employer est.)",
+      "Easy Apply"
+     ]
+    },
+    {
+     "id": "2000000000022",
+     "parts": [
+      "GEICO",
+      "2.8 ★",
+      "Senior Analytics Data Engineer",
+      "Tampa, FL",
+      "$74K - $141K (Employer est.)"
+     ]
+    },
+    {
+     "id": "2000000000023",
+     "parts": [
+      "GEICO",
+      "2.8 ★",
+      "Senior Marketing Data Ops Engineer II",
+      "Tampa, FL",
+      "$95K - $215K (Employer est.)"
+     ]
+    },
+    {
+     "id": "2000000000024",
+     "parts": [
+      "Deloitte",
+      "3.8 ★",
+      "AI and Data Science Engineer I",
+      "Tampa, FL",
+      "$89K - $148K (Employer est.)"
+     ]
+    }
+   ],
+   "expected": [
+    [
+     "MANTECH",
+     "Senior Data Engineer",
+     "Tampa, FL",
+     null,
+     "2000000000017"
+    ],
+    [
+     "Med-Metrix",
+     "Senior Data Engineer",
+     "Remote",
+     null,
+     "2000000000018"
+    ],
+    [
+     "Jack Henry",
+     "Business Intelligence Engineer III",
+     "Kansas",
+     "$80K - $105K (Glassdoor est.)",
+     "2000000000019"
+    ],
+    [
+     "UnityPoint Health",
+     "Analytics Engineering Solutions Architect",
+     "West Des Moines, IA",
+     "$84K - $147K (Glassdoor est.)",
+     "2000000000020"
+    ],
+    [
+     "Intrinsic",
+     "Senior Data Engineer",
+     "Tampa, FL",
+     "$125K - $220K (Employer est.)",
+     "2000000000021"
+    ],
+    [
+     "GEICO",
+     "Senior Analytics Data Engineer",
+     "Tampa, FL",
+     "$74K - $141K (Employer est.)",
+     "2000000000022"
+    ],
+    [
+     "GEICO",
+     "Senior Marketing Data Ops Engineer II",
+     "Tampa, FL",
+     "$95K - $215K (Employer est.)",
+     "2000000000023"
+    ],
+    [
+     "Deloitte",
+     "AI and Data Science Engineer I",
+     "Tampa, FL",
+     "$89K - $148K (Employer est.)",
+     "2000000000024"
+    ]
+   ]
+  },
+  {
+   "label": "op_699",
+   "template": "great_fit",
+   "header": [
+    "Apply Now!",
+    "You would be a great fit for these roles"
+   ],
+   "footer": [
+    "See more jobs"
+   ],
+   "cards": [
+    {
+     "id": "2000000000025",
+     "parts": [
+      "Deloitte",
+      "3.8 ★",
+      "Sr Databricks Data Engineer",
+      "Detroit, MI",
+      "$116K - $229K (Employer est.)"
+     ]
+    },
+    {
+     "id": "2000000000026",
+     "parts": [
+      "Art of Problem Solving",
+      "3.9 ★",
+      "Analytics Engineer II",
+      "San Diego, CA",
+      "$100K - $110K (Employer est.)",
+      "Easy Apply"
+     ]
+    },
+    {
+     "id": "2000000000027",
+     "parts": [
+      "RelMap Consulting",
+      "4.8 ★",
+      "Senior Data Engineer (Remote) (Contract-to-Hire)",
+      "Remote",
+      "$70 - $80 (Employer est.)",
+      "Easy Apply"
+     ]
+    },
+    {
+     "id": "2000000000028",
+     "parts": [
+      "Tennessee Oncology",
+      "3.0 ★",
+      "Data Engineer",
+      "Nashville, TN",
+      "$81K - $122K (Glassdoor est.)",
+      "Easy Apply",
+      "2d"
+     ]
+    },
+    {
+     "id": "2000000000029",
+     "parts": [
+      "NTENT",
+      "3.0 ★",
+      "Senior Data Engineer",
+      "Carlsbad, CA",
+      "$103K - $154K (Glassdoor est.)",
+      "Easy Apply"
+     ]
+    }
+   ],
+   "expected": [
+    [
+     "Deloitte",
+     "Sr Databricks Data Engineer",
+     "Detroit, MI",
+     "$116K - $229K (Employer est.)",
+     "2000000000025"
+    ],
+    [
+     "Art of Problem Solving",
+     "Analytics Engineer II",
+     "San Diego, CA",
+     "$100K - $110K (Employer est.)",
+     "2000000000026"
+    ],
+    [
+     "RelMap Consulting",
+     "Senior Data Engineer (Remote) (Contract-to-Hire)",
+     "Remote",
+     "$70 - $80 (Employer est.)",
+     "2000000000027"
+    ],
+    [
+     "Tennessee Oncology",
+     "Data Engineer",
+     "Nashville, TN",
+     "$81K - $122K (Glassdoor est.)",
+     "2000000000028"
+    ],
+    [
+     "NTENT",
+     "Senior Data Engineer",
+     "Carlsbad, CA",
+     "$103K - $154K (Glassdoor est.)",
+     "2000000000029"
+    ]
+   ]
+  },
+  {
+   "label": "op_707",
+   "template": "great_fit",
+   "header": [
+    "Apply Now!",
+    "You would be a great fit for these roles"
+   ],
+   "footer": [
+    "See more jobs"
+   ],
+   "cards": [
+    {
+     "id": "2000000000030",
+     "parts": [
+      "Legence",
+      "2.1 ★",
+      "Data Engineer",
+      "Remote",
+      "$105K - $120K (Employer est.)",
+      "Easy Apply"
+     ]
+    },
+    {
+     "id": "2000000000031",
+     "parts": [
+      "Majestic Care",
+      "3.0 ★",
+      "Fabric Data Engineer",
+      "Westfield, IN",
+      "Easy Apply",
+      "8d"
+     ]
+    },
+    {
+     "id": "2000000000032",
+     "parts": [
+      "The Akanksha",
+      "Senior BI Architect",
+      "Beverly Hills, CA",
+      "$70 - $75 (Employer est.)",
+      "Easy Apply"
+     ]
+    },
+    {
+     "id": "2000000000033",
+     "parts": [
+      "together.ai (CA)",
+      "4.7 ★",
+      "GTM Data Analytics Engineer",
+      "San Francisco, CA",
+      "$111K - $155K (Glassdoor est.)"
+     ]
+    },
+    {
+     "id": "2000000000034",
+     "parts": [
+      "Intuit",
+      "3.9 ★",
+      "Senior Data Scientist - Intuit Customer Success",
+      "San Diego, CA",
+      "$150K - $203K (Employer est.)",
+      "2d"
+     ]
+    }
+   ],
+   "expected": [
+    [
+     "Legence",
+     "Data Engineer",
+     "Remote",
+     "$105K - $120K (Employer est.)",
+     "2000000000030"
+    ],
+    [
+     "Majestic Care",
+     "Fabric Data Engineer",
+     "Westfield, IN",
+     null,
+     "2000000000031"
+    ],
+    [
+     "The Akanksha",
+     "Senior BI Architect",
+     "Beverly Hills, CA",
+     "$70 - $75 (Employer est.)",
+     "2000000000032"
+    ],
+    [
+     "together.ai (CA)",
+     "GTM Data Analytics Engineer",
+     "San Francisco, CA",
+     "$111K - $155K (Glassdoor est.)",
+     "2000000000033"
+    ],
+    [
+     "Intuit",
+     "Senior Data Scientist - Intuit Customer Success",
+     "San Diego, CA",
+     "$150K - $203K (Employer est.)",
+     "2000000000034"
+    ]
+   ]
+  },
+  {
+   "label": "op_712",
+   "template": "recently_viewed",
+   "header": [
+    "Your recently viewed jobs",
+    "Jobs you might like"
+   ],
+   "footer": [
+    "See all jobs"
+   ],
+   "cards": [
+    {
+     "id": "2000000000035",
+     "parts": [
+      "System One",
+      "3.3 ★",
+      "Senior Data Engineer",
+      "Atlanta, GA",
+      "$155K (Glassdoor est.)",
+      "Easy Apply"
+     ]
+    },
+    {
+     "id": "2000000000036",
+     "parts": [
+      "Travelers",
+      "4.2 ★",
+      "Data Engineer I (AWS, Databricks)",
+      "Atlanta, GA",
+      "$112K - $185K (Employer est.)",
+      "Best Place to Work"
+     ]
+    },
+    {
+     "id": "2000000000037",
+     "parts": [
+      "Anchor Mission Critical",
+      "Data Center Commissioning Engineer - Mechanical (REMOTE)",
+      "Atlanta, GA",
+      "$90K - $118K (Employer est.)",
+      "Easy Apply"
+     ]
+    },
+    {
+     "id": "2000000000038",
+     "parts": [
+      "Anchor Mission Critical, LLC",
+      "Data Center Lead Electrical Commissioning Engineer (REMOTE)",
+      "Atlanta, GA",
+      "$159K - $170K (Employer est.)",
+      "Easy Apply"
+     ]
+    },
+    {
+     "id": "2000000000039",
+     "parts": [
+      "Trinity Consultants",
+      "4.0 ★",
+      "Commissioning Engineer - Data Centers",
+      "Atlanta, GA",
+      "$80K - $110K (Employer est.)",
+      "Easy Apply"
+     ]
+    },
+    {
+     "id": "2000000000040",
+     "parts": [
+      "Dev10",
+      "3.7 ★",
+      "Entry Level Data Engineer",
+      "Atlanta, GA",
+      "$50K - $60K (Employer est.)"
+     ]
+    }
+   ],
+   "expected": [
+    [
+     "System One",
+     "Senior Data Engineer",
+     "Atlanta, GA",
+     "$155K (Glassdoor est.)",
+     "2000000000035"
+    ],
+    [
+     "Travelers",
+     "Data Engineer I (AWS, Databricks)",
+     "Atlanta, GA",
+     "$112K - $185K (Employer est.)",
+     "2000000000036"
+    ],
+    [
+     "Anchor Mission Critical",
+     "Data Center Commissioning Engineer - Mechanical (REMOTE)",
+     "Atlanta, GA",
+     "$90K - $118K (Employer est.)",
+     "2000000000037"
+    ],
+    [
+     "Anchor Mission Critical, LLC",
+     "Data Center Lead Electrical Commissioning Engineer (REMOTE)",
+     "Atlanta, GA",
+     "$159K - $170K (Employer est.)",
+     "2000000000038"
+    ],
+    [
+     "Trinity Consultants",
+     "Commissioning Engineer - Data Centers",
+     "Atlanta, GA",
+     "$80K - $110K (Employer est.)",
+     "2000000000039"
+    ],
+    [
+     "Dev10",
+     "Entry Level Data Engineer",
+     "Atlanta, GA",
+     "$50K - $60K (Employer est.)",
+     "2000000000040"
+    ]
+   ]
+  },
+  {
+   "label": "op_716",
+   "template": "great_fit",
+   "header": [
+    "Apply Now!",
+    "You would be a great fit for these roles"
+   ],
+   "footer": [
+    "See more jobs"
+   ],
+   "cards": [
+    {
+     "id": "2000000000041",
+     "parts": [
+      "Oddball",
+      "4.5 ★",
+      "Senior Integration Engineer",
+      "Remote",
+      "$125K - $155K (Employer est.)",
+      "Easy Apply"
+     ]
+    },
+    {
+     "id": "2000000000042",
+     "parts": [
+      "Viasat",
+      "3.9 ★",
+      "Senior Data Engineer",
+      "Carlsbad, CA",
+      "$141K - $261K (Employer est.)",
+      "1d"
+     ]
+    },
+    {
+     "id": "2000000000043",
+     "parts": [
+      "American Food & Vending",
+      "3.3 ★",
+      "Data and BI Engineer",
+      "Liverpool, NY",
+      "$110K - $140K (Employer est.)",
+      "Easy Apply",
+      "3d"
+     ]
+    },
+    {
+     "id": "2000000000044",
+     "parts": [
+      "Resmed",
+      "4.0 ★",
+      "Technical Lead, Supply Chain",
+      "San Diego, CA",
+      "$140K - $175K (Employer est.)"
+     ]
+    },
+    {
+     "id": "2000000000045",
+     "parts": [
+      "Attain, Inc.",
+      "2.4 ★",
+      "Software Engineer, Data",
+      "Redwood City, CA",
+      "$108K - $162K (Glassdoor est.)",
+      "Easy Apply",
+      "2d"
+     ]
+    }
+   ],
+   "expected": [
+    [
+     "Oddball",
+     "Senior Integration Engineer",
+     "Remote",
+     "$125K - $155K (Employer est.)",
+     "2000000000041"
+    ],
+    [
+     "Viasat",
+     "Senior Data Engineer",
+     "Carlsbad, CA",
+     "$141K - $261K (Employer est.)",
+     "2000000000042"
+    ],
+    [
+     "American Food & Vending",
+     "Data and BI Engineer",
+     "Liverpool, NY",
+     "$110K - $140K (Employer est.)",
+     "2000000000043"
+    ],
+    [
+     "Resmed",
+     "Technical Lead, Supply Chain",
+     "San Diego, CA",
+     "$140K - $175K (Employer est.)",
+     "2000000000044"
+    ],
+    [
+     "Attain, Inc.",
+     "Software Engineer, Data",
+     "Redwood City, CA",
+     "$108K - $162K (Glassdoor est.)",
+     "2000000000045"
+    ]
+   ]
+  },
+  {
+   "label": "op_718",
+   "template": "digest",
+   "header": [
+    "Your job listings for December 1, 2026",
+    "Data Engineer",
+    "Example City, GA"
+   ],
+   "footer": [
+    "See more jobs"
+   ],
+   "cards": [
+    {
+     "id": "2000000000046",
+     "parts": [
+      "Capgemini",
+      "4.3 ★",
+      "Data Engineer L4",
+      "Atlanta, GA",
+      "$64 - $101 (Employer est.)",
+      "1d"
+     ]
+    },
+    {
+     "id": "2000000000047",
+     "parts": [
+      "Truist",
+      "3.3 ★",
+      "Sr. Data Transmission Infrastructure Engineer",
+      "Atlanta, GA",
+      "$104K - $141K (Glassdoor est.)",
+      "2d"
+     ]
+    },
+    {
+     "id": "2000000000048",
+     "parts": [
+      "The Home Depot",
+      "3.7 ★",
+      "Data Engineer - Customer Solutions",
+      "Atlanta, GA",
+      "$75K - $83K (Employer est.)",
+      "2d"
+     ]
+    },
+    {
+     "id": "2000000000049",
+     "parts": [
+      "Intercontinental Exchange",
+      "3.2 ★",
+      "Lead Data QA Engineer, AI",
+      "Atlanta, GA",
+      "$100K - $142K (Glassdoor est.)",
+      "1d"
+     ]
+    },
+    {
+     "id": "2000000000050",
+     "parts": [
+      "Amazon",
+      "3.6 ★",
+      "Senior Product Design Engineer, Power Generation, Data Center Engineering - Electrical Products and Services (DCE-EPS)",
+      "Atlanta, GA",
+      "$137K - $185K (Employer est.)",
+      "2d"
+     ]
+    },
+    {
+     "id": "2000000000051",
+     "parts": [
+      "Amazon Web Services",
+      "3.7 ★",
+      "Controls Engineer, Amazon Data Services, Inc",
+      "Covington, GA",
+      "$111K - $186K (Employer est.)",
+      "10h"
+     ]
+    },
+    {
+     "id": "2000000000052",
+     "parts": [
+      "Amazon",
+      "3.6 ★",
+      "Data Center Project Engineer, ATL089",
+      "Covington, GA",
+      "$96K - $166K (Employer est.)",
+      "2d"
+     ]
+    }
+   ],
+   "expected": [
+    [
+     "Capgemini",
+     "Data Engineer L4",
+     "Atlanta, GA",
+     "$64 - $101 (Employer est.)",
+     "2000000000046"
+    ],
+    [
+     "Truist",
+     "Sr. Data Transmission Infrastructure Engineer",
+     "Atlanta, GA",
+     "$104K - $141K (Glassdoor est.)",
+     "2000000000047"
+    ],
+    [
+     "The Home Depot",
+     "Data Engineer - Customer Solutions",
+     "Atlanta, GA",
+     "$75K - $83K (Employer est.)",
+     "2000000000048"
+    ],
+    [
+     "Intercontinental Exchange",
+     "Lead Data QA Engineer, AI",
+     "Atlanta, GA",
+     "$100K - $142K (Glassdoor est.)",
+     "2000000000049"
+    ],
+    [
+     "Amazon",
+     "Senior Product Design Engineer, Power Generation, Data Center Engineering - Electrical Products and Services (DCE-EPS)",
+     "Atlanta, GA",
+     "$137K - $185K (Employer est.)",
+     "2000000000050"
+    ],
+    [
+     "Amazon Web Services",
+     "Controls Engineer, Amazon Data Services, Inc",
+     "Covington, GA",
+     "$111K - $186K (Employer est.)",
+     "2000000000051"
+    ],
+    [
+     "Amazon",
+     "Data Center Project Engineer, ATL089",
+     "Covington, GA",
+     "$96K - $166K (Employer est.)",
+     "2000000000052"
+    ]
+   ]
+  },
+  {
+   "label": "op_724",
+   "template": "great_fit",
+   "header": [
+    "Apply Now!",
+    "You would be a great fit for these roles"
+   ],
+   "footer": [
+    "See more jobs"
+   ],
+   "cards": [
+    {
+     "id": "2000000000053",
+     "parts": [
+      "Prologis",
+      "4.6 ★",
+      "Senior Semantic Data Engineer",
+      "San Francisco, CA",
+      "$130K - $178K (Employer est.)"
+     ]
+    },
+    {
+     "id": "2000000000054",
+     "parts": [
+      "Deloitte",
+      "3.8 ★",
+      "Analytics and Insights Data Engineer III",
+      "San Diego, CA",
+      "$105K - $208K (Employer est.)"
+     ]
+    },
+    {
+     "id": "2000000000055",
+     "parts": [
+      "Google",
+      "4.4 ★",
+      "Senior Business Intelligence Analyst",
+      "Sunnyvale, CA",
+      "$141K - $205K (Employer est.)",
+      "Best Place to Work"
+     ]
+    },
+    {
+     "id": "2000000000056",
+     "parts": [
+      "Google",
+      "4.4 ★",
+      "Senior Data Engineer, Merchant Shopping",
+      "Mountain View, CA",
+      "$156K - $226K (Employer est.)",
+      "Best Place to Work",
+      "9d"
+     ]
+    },
+    {
+     "id": "2000000000057",
+     "parts": [
+      "Delegata",
+      "2.8 ★",
+      "Lead Data Architect",
+      "Sacramento, CA",
+      "$100K - $150K (Employer est.)",
+      "Easy Apply",
+      "4d"
+     ]
+    }
+   ],
+   "expected": [
+    [
+     "Prologis",
+     "Senior Semantic Data Engineer",
+     "San Francisco, CA",
+     "$130K - $178K (Employer est.)",
+     "2000000000053"
+    ],
+    [
+     "Deloitte",
+     "Analytics and Insights Data Engineer III",
+     "San Diego, CA",
+     "$105K - $208K (Employer est.)",
+     "2000000000054"
+    ],
+    [
+     "Google",
+     "Senior Business Intelligence Analyst",
+     "Sunnyvale, CA",
+     "$141K - $205K (Employer est.)",
+     "2000000000055"
+    ],
+    [
+     "Google",
+     "Senior Data Engineer, Merchant Shopping",
+     "Mountain View, CA",
+     "$156K - $226K (Employer est.)",
+     "2000000000056"
+    ],
+    [
+     "Delegata",
+     "Lead Data Architect",
+     "Sacramento, CA",
+     "$100K - $150K (Employer est.)",
+     "2000000000057"
+    ]
+   ]
+  },
+  {
+   "label": "op_732",
+   "template": "great_fit",
+   "header": [
+    "Apply Now!",
+    "You would be a great fit for these roles"
+   ],
+   "footer": [
+    "See more jobs"
+   ],
+   "cards": [
+    {
+     "id": "2000000000058",
+     "parts": [
+      "Deloitte",
+      "3.8 ★",
+      "Sr Databricks Data Engineer",
+      "New York, NY",
+      "$116K - $229K (Employer est.)"
+     ]
+    },
+    {
+     "id": "2000000000059",
+     "parts": [
+      "Norah Ai",
+      "3.3 ★",
+      "Senior Data Engineer",
+      "Boston, MA",
+      "$115K - $200K (Employer est.)",
+      "Easy Apply"
+     ]
+    },
+    {
+     "id": "2000000000060",
+     "parts": [
+      "Bridgestone Americas",
+      "3.8 ★",
+      "Senior, AI Data Engineer",
+      "Nashville, TN",
+      "$114K - $158K (Glassdoor est.)"
+     ]
+    },
+    {
+     "id": "2000000000061",
+     "parts": [
+      "Amazon",
+      "3.6 ★",
+      "Data Engineer II, Veritas, Security Tools Foundation",
+      "San Diego, CA",
+      "$132K - $179K (Employer est.)"
+     ]
+    },
+    {
+     "id": "2000000000062",
+     "parts": [
+      "Deloitte",
+      "3.8 ★",
+      "Sr Databricks Data Engineer",
+      "Houston, TX",
+      "$116K - $229K (Employer est.)"
+     ]
+    }
+   ],
+   "expected": [
+    [
+     "Deloitte",
+     "Sr Databricks Data Engineer",
+     "New York, NY",
+     "$116K - $229K (Employer est.)",
+     "2000000000058"
+    ],
+    [
+     "Norah Ai",
+     "Senior Data Engineer",
+     "Boston, MA",
+     "$115K - $200K (Employer est.)",
+     "2000000000059"
+    ],
+    [
+     "Bridgestone Americas",
+     "Senior, AI Data Engineer",
+     "Nashville, TN",
+     "$114K - $158K (Glassdoor est.)",
+     "2000000000060"
+    ],
+    [
+     "Amazon",
+     "Data Engineer II, Veritas, Security Tools Foundation",
+     "San Diego, CA",
+     "$132K - $179K (Employer est.)",
+     "2000000000061"
+    ],
+    [
+     "Deloitte",
+     "Sr Databricks Data Engineer",
+     "Houston, TX",
+     "$116K - $229K (Employer est.)",
+     "2000000000062"
+    ]
+   ]
+  }
+ ]
+}

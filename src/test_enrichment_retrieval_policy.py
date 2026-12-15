@@ -42,6 +42,46 @@ def test_policy_skips_before_a_request(url):
     handler.assert_not_called()
 
 
+INDEED_TRACKER = "https://CTS.INDEED.COM./v3/private-path/private-token"
+
+
+def test_indeed_email_tracker_is_protected_and_redacted():
+    from src.enrichment.retrieval_policy import blocked_destination, redact_protected_urls_in_text
+
+    handler = Mock(return_value=httpx.Response(200, text="should never be retrieved"))
+    with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+        assert fetch_job_description(INDEED_TRACKER, client).status == "policy_skipped"
+    handler.assert_not_called()
+    assert blocked_destination(INDEED_TRACKER) == "https://cts.indeed.com"
+    assert retrieval_diagnostics.sanitize_url(INDEED_TRACKER) == "https://cts.indeed.com"
+    assert redact_protected_urls_in_text(f"candidate {INDEED_TRACKER}") == "candidate https://cts.indeed.com"
+    # Other Indeed hosts and lookalike hosts are unchanged.
+    for url in ("https://www.indeed.com/rc/clk?jk=123", "https://www.indeed.com/viewjob?jk=123",
+                "https://cts.indeed.com.example/v3/a/b", "https://notcts.indeed.com/v3/a/b"):
+        assert blocked_destination(url) is None, url
+
+
+@pytest.mark.parametrize("url,protected", [
+    ("https://email.mg3.lensa.com/c/private-token", "https://email.mg3.lensa.com/c"),
+    ("https://EMAIL.MG2.LENSA.COM./c/private-token", "https://email.mg2.lensa.com/c"),
+    ("https://email.lensa.com/f/a/private-path/AAVYYhA~/private-token", "https://email.lensa.com/f/a"),
+    ("https://sg1email.lensa.com/ls/click?upn=private-query", "https://sg1email.lensa.com/ls/click"),
+])
+def test_lensa_email_click_hosts_are_protected_and_redacted(url, protected):
+    from src.enrichment.retrieval_policy import blocked_destination, skipped_destination_may_be_posting
+
+    handler = Mock(return_value=httpx.Response(200, text="should never be retrieved"))
+    with httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+        assert fetch_job_description(url, client).status == "policy_skipped"
+    handler.assert_not_called()
+    assert blocked_destination(url) == protected
+    assert retrieval_diagnostics.sanitize_url(url) == protected
+    # A tracker hides its destination, which may still be a competing posting.
+    assert skipped_destination_may_be_posting(url)
+    lookalike = url.lower().replace(".lensa.com", ".lensa.com.example")
+    assert lookalike != url.lower() and blocked_destination(lookalike) is None
+
+
 def test_redirect_stops_before_protected_destination():
     handler = Mock(side_effect=[
         httpx.Response(302, headers={"Location": ACCOUNT}),

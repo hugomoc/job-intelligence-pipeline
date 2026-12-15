@@ -21,7 +21,7 @@ def main() -> None:
     total_skipped = 0
 
     for message in messages:
-        jobs = parse_indeed_email(message["text"])
+        jobs = parse_indeed_email(message["text"], subject=message.get("subject"))
 
         if not jobs:
             print(

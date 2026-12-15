@@ -25,6 +25,7 @@ def main() -> None:
             jobs = parse_glassdoor_email(
                 text=message["text"],
                 links=message["links"],
+                html=message.get("html"),
             )
         except ValueError as error:
             print(f"\nUnable to parse email: {message['subject']}")

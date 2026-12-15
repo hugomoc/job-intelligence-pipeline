@@ -1,4 +1,12 @@
-"""Parser for RemoteHunter job-alert emails."""
+"""Parser for RemoteHunter job-alert emails.
+
+Two card layouts are supported. Older digests end each card with
+"Optimize For This Role". The "Latest Remote Job Matches" digest ends each card
+with "Apply Now →"; there the card is read from the plain-text part, where the
+title line and the "Apply Now →" line carry the same apply-with-ai URL. That
+shared URL binds the card to its own posting; the HTML links are opaque
+trackers and are never used. A card without a location is not emitted.
+"""
 
 import re
 from typing import Any
@@ -56,6 +64,15 @@ LOCATION_PATTERN = re.compile(
     """,
     re.IGNORECASE | re.VERBOSE,
 )
+
+APPLY_NOW_PREFIX = "Apply Now →"
+WRAPPED_URL_PATTERN = re.compile(r"^\(\s*https?://\S+\s*\)$")
+ARRANGEMENTS = {"remote", "hybrid", "on-site", "onsite"}
+COMPACT_DETAIL_PATTERN = re.compile(
+    r"^(?P<arrangement>Remote|Hybrid|On-site|Onsite)\s+(?:(?P<salary>\$\S+)\s+)?(?P<location>.+)$",
+    re.IGNORECASE,
+)
+CARD_LOCATION_PATTERN = re.compile(r"^(?:[A-Za-z .'-]+,\s*)?(?:[A-Z]{2},\s*)?US$|^United States$")
 
 SECTION_MARKERS = {
     "best match",
@@ -362,4 +379,87 @@ def parse_remotehunter_email(
 
         segment_start = index + 1
 
+    if not jobs:
+        return parse_apply_now_cards(text)
+
     return jobs
+
+
+def joined_text_lines(text: str) -> list[str]:
+    """Plain-text lines with a wrapped "( URL )" line joined to the line it ends."""
+    lines: list[str] = []
+    for raw_line in (text or "").splitlines():
+        line = clean_text(raw_line)
+        if not line:
+            continue
+        if WRAPPED_URL_PATTERN.fullmatch(line) and lines:
+            lines[-1] = f"{lines[-1]} {line}"
+        else:
+            lines.append(line)
+    return lines
+
+
+def strip_url(line: str) -> str:
+    return clean_text(re.sub(r"\(\s*https?://\S+\s*\)", "", line))
+
+
+def card_details(lines: list[str]) -> tuple[str | None, str | None] | None:
+    """(salary, location) from the lines between a card's title and "Apply Now →"."""
+    if len(lines) == 1:
+        compact = COMPACT_DETAIL_PATTERN.fullmatch(lines[0])
+        if not compact:
+            return None
+        salary, location = compact.group("salary"), compact.group("location")
+    elif len(lines) in {2, 3} and lines[0].casefold() in ARRANGEMENTS:
+        salary = lines[1] if len(lines) == 3 else None
+        location = lines[-1]
+    else:
+        return None
+    if salary is not None and not is_salary(salary):
+        return None
+    if not CARD_LOCATION_PATTERN.fullmatch(location):
+        return None
+    return salary, location
+
+
+def parse_apply_now_cards(text: str) -> list[dict[str, Any]]:
+    lines = joined_text_lines(text)
+    by_id: dict[str, list[dict[str, Any]]] = {}
+    card_start = 0
+    for index, line in enumerate(lines):
+        if not line.startswith(APPLY_NOW_PREFIX):
+            continue
+        start, card_start = card_start, index + 1
+        apply_url = marker_line_to_url(line)
+        if not apply_url or not is_remotehunter_apply_url(apply_url):
+            continue
+        titles = [
+            position for position in range(start + 1, index)
+            if marker_line_to_url(lines[position]) == apply_url
+            and strip_url(lines[position]).casefold() != "best match"
+        ]
+        if len(titles) != 1:
+            continue
+        title_index = titles[0]
+        title = strip_url(lines[title_index])
+        company_name = lines[title_index - 1]
+        details = card_details(lines[title_index + 1:index])
+        if (not title or not details or marker_line_to_url(company_name)
+                or company_name.casefold() in SECTION_MARKERS):
+            continue
+        salary, location = details
+        job_id = extract_source_job_id(apply_url)
+        by_id.setdefault(job_id or apply_url, []).append({
+            "source": "remotehunter",
+            "source_job_id": job_id,
+            "title": title,
+            "company_name": company_name,
+            "location": location,
+            "salary_text": salary,
+            "description": None,
+            "apply_url": apply_url,
+            "posted_age_text": None,
+        })
+    # A posting ID shown with two different cards identifies neither.
+    return [variants[0] for variants in by_id.values()
+            if all(variant == variants[0] for variant in variants)]

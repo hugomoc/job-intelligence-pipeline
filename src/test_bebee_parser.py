@@ -212,6 +212,144 @@ def test_p1a_same_email_replay_keeps_exact_record_keys_and_historical_fields() -
                             historical["title"], historical["company_name"]) in rows
 
 
+LAYOUT_DIR = Path(__file__).resolve().parents[1] / "tests/fixtures/parser_layout_corrections"
+
+
+def layout_text(name: str) -> str:
+    return (LAYOUT_DIR / name).read_text(encoding="utf-8")
+
+
+def card_fields(jobs: list[dict]) -> list[tuple]:
+    return [(j["title"], j["company_name"], j["location"], j["salary_text"], j["apply_url"]) for j in jobs]
+
+
+def test_sponsored_block_inside_recommendations_is_skipped() -> None:
+    text = layout_text("bebee_sponsored_block.txt")
+    jobs = parse_bebee_email(text=text)
+    assert len(jobs) == 18
+    assert [j["source_job_id"] for j in jobs] == [f"example-{n:02d}" for n in range(1, 19)]
+    assert card_fields(jobs)[:2] == [
+        ("Analytics Engineer II", "Art of Problem Solving", "San Diego", None, "https://bebee.com/us/jobs/example-01"),
+        ("Senior Analytics Engineer - Finance", "Shield AI", "San Diego", None, "https://bebee.com/us/jobs/example-02"),
+    ]
+    assert not any("Premium" in j["title"] or "advertise" in j["apply_url"] for j in jobs)
+    # Without the advertising block the same digest gives the same records.
+    plain = "\n".join(line for line in text.splitlines()
+                      if not line.startswith("[Sponsored]") and "Try Premium:" not in line)
+    assert parse_bebee_email(text=plain) == jobs
+
+
+def test_sponsored_line_without_advertising_link_keeps_digest_unparsed() -> None:
+    text = layout_text("bebee_sponsored_block.txt")
+    advert = "  Try Premium: https://bebee.com/api/advertise/email/click"
+    assert advert in text
+    for replacement in (
+        "  View role: https://bebee.com/us/jobs/example-99",
+        "  Try Premium: https://notbebee.com/api/advertise/email/click",
+        "  Try Premium: https://bebee.com/api/t/c/synthetic-tracker",
+        "",
+    ):
+        assert parse_bebee_email(text=text.replace(advert, replacement, 1)) == []
+
+
+def test_numbered_opportunities_bind_each_item_to_its_own_link() -> None:
+    text = layout_text("bebee_numbered_opportunities.txt")
+    jobs = parse_bebee_email(text=text)
+    assert len(jobs) == 20
+    assert [j["source_job_id"] for j in jobs] == [f"example-{n:02d}" for n in range(1, 21)]
+    assert card_fields(jobs)[0] == (
+        "Data Engineer, Finance (R6329)", "Shield AI", "San Diego", None, "https://bebee.com/us/jobs/example-01",
+    )
+    assert all(j["location"] == "San Diego" and j["company_name"] for j in jobs)
+
+
+def test_numbered_item_salary_and_parenthesised_employer() -> None:
+    text = (
+        "We found 2 new opportunities matching your profile:\n"
+        "1. Senior Business Intelligence Analyst — Exol (Remote) [$120,750-$177,100 /year]\n"
+        "   https://bebee.com/us/jobs/example-a\n"
+        "2. Analytics Engineer — Stealth Startup (Health Tech) (New York)\n"
+        "   https://bebee.com/us/jobs/example-b\n"
+    )
+    assert card_fields(parse_bebee_email(text=text)) == [
+        ("Senior Business Intelligence Analyst", "Exol", "Remote", "$120,750-$177,100 /year",
+         "https://bebee.com/us/jobs/example-a"),
+        ("Analytics Engineer", "Stealth Startup (Health Tech)", "New York", None,
+         "https://bebee.com/us/jobs/example-b"),
+    ]
+    assert parse_bebee_email(text=text.replace("[$120,750-$177,100 /year]", "[Top pick]")) == []
+
+
+def test_list_layouts_reject_unbound_inconsistent_or_unlocated_items() -> None:
+    text = layout_text("bebee_numbered_opportunities.txt")
+    for invalid in (
+        text.replace("We found 20 new", "We found 21 new", 1),
+        text.replace("https://bebee.com/us/jobs/example-05", "https://bebee.com/us/jobs/example-05?apply=true", 1),
+        text.replace("https://bebee.com/us/jobs/example-05", "https://bebee.com/api/t/c/synthetic-tracker", 1),
+        text.replace("   https://bebee.com/us/jobs/example-05\n", "", 1),
+        text.replace("5. Staff Engineer", "6. Staff Engineer", 1),
+        text.replace("https://bebee.com/us/jobs/example-06", "https://bebee.com/us/jobs/example-05", 1),
+        # A location-less item cannot be told apart from an employer suffix.
+        text.replace("Overstory (San Diego)", "Overstory", 1),
+        text.replace("10. Staff Data Engineer — Overstory (San Diego)", "- Staff Data Engineer — Overstory · San Diego", 1),
+    ):
+        assert parse_bebee_email(text=invalid) == []
+
+
+def test_posted_on_bebee_and_recruiter_pick_lists() -> None:
+    posted = parse_bebee_email(text=layout_text("bebee_posted_on_bebee.txt"))
+    assert card_fields(posted)[0] == (
+        "Analytics Engineer", "Stripe, Inc.", "New York", None, "https://bebee.com/us/jobs/example-01",
+    )
+    assert len(posted) == 5
+    four_parts = layout_text("bebee_posted_on_bebee.txt").replace(
+        "Stripe, Inc. · New York", "Stripe, Inc. · New York · Hybrid", 1)
+    assert parse_bebee_email(text=four_parts) == []
+
+    picks = parse_bebee_email(text=layout_text("bebee_recruiter_picks.txt"))
+    assert [(j["title"], j["company_name"], j["location"], j["salary_text"]) for j in picks] == [
+        ("Reports & Visualization Developer - Looker", "InfoVision Inc.", "Dallas-Fort Worth Metroplex",
+         "$105,000-$185,000 /year"),
+        ("Looker SME", "HCL Technologies", "SECAUCUS, New Jersey", "$115,000-$170,000 /year"),
+        ("LookML Developer", "NLB Services", "US", "$124,800-$135,200 /year"),
+        ("Looker Developer", "Rootshell Enterprise Technologies", "Sunnyvale, California", "$115,000-$180,000 /year"),
+        ("Looker Developer", "BV Teck", "Jersey City, NJ", "$9,583-$13,750 /month"),
+    ]
+    # The "Discover Premium" link after the list is not a card.
+    assert len({j["apply_url"] for j in picks}) == 5
+
+
+def test_companies_hiring_and_roles_today_headings() -> None:
+    hiring = layout_text("bebee_companies_hiring.txt")
+    jobs = parse_bebee_email(text=hiring)
+    # The featured role names neither employer nor location in the text, so
+    # it is not emitted; the four listed companies are.
+    assert [(j["company_name"], j["location"], j["source_job_id"]) for j in jobs] == [
+        ("Softworld, a Kelly Company", "Village of Westbury", "example-02"),
+        ("Apex Systems", "Livonia", "example-03"),
+        ("Stealth Startup (Health Tech)", "New York", "example-04"),
+        ("Industrial Electric Mfg.", "Remote", "example-05"),
+    ]
+    assert parse_bebee_email(text="Featured role\n" + hiring) == []
+    assert parse_bebee_email(text=hiring.replace(
+        "View role and apply: https://bebee.com/us/jobs/example-01",
+        "View role and apply: https://bebee.com/api/t/c/synthetic-tracker", 1)) == []
+    # The relaxed prelude applies only to the "companies hiring" heading.
+    assert parse_bebee_email(text=hiring.replace("4 more companies hiring", "4 more roles", 1)) == []
+
+    today = parse_bebee_email(text=layout_text("bebee_roles_today.txt"))
+    assert len(today) == 5
+    assert (today[1]["title"], today[1]["location"], today[1]["salary_text"]) == (
+        "BUSINESS INTELLIGENCE DEVELOPER - BUSINESS INTELLIGENCE", "Wausau, Wisconsin", "$59,000-$105,000 /year",
+    )
+
+
+def test_sign_in_email_is_not_a_job_alert() -> None:
+    text = ("Sign in to your account\nClick the button below to sign in to your BeBee account.\n"
+            "https://bebee.com/auth/magic-link/callback\nThis link expires in 15 minutes.\n")
+    assert parse_bebee_email(text=text) == []
+
+
 def main() -> None:
     test_bebee_digest_jobs_are_extracted()
     test_authentic_bullets_bind_fields_to_public_links_and_deduplicate_featured()
@@ -224,6 +362,14 @@ def main() -> None:
     test_ambiguous_details_are_rejected_without_guessing_at_location()
     test_bulleted_digest_rejects_bad_or_unbound_cards_and_keeps_exact_repeats_once()
     test_p1a_same_email_replay_keeps_exact_record_keys_and_historical_fields()
+    test_sponsored_block_inside_recommendations_is_skipped()
+    test_sponsored_line_without_advertising_link_keeps_digest_unparsed()
+    test_numbered_opportunities_bind_each_item_to_its_own_link()
+    test_numbered_item_salary_and_parenthesised_employer()
+    test_list_layouts_reject_unbound_inconsistent_or_unlocated_items()
+    test_posted_on_bebee_and_recruiter_pick_lists()
+    test_companies_hiring_and_roles_today_headings()
+    test_sign_in_email_is_not_a_job_alert()
     print("Bebee parser tests passed.")
 
 

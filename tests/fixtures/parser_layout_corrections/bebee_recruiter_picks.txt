@@ -1,0 +1,24 @@
+Hi Example,
+
+Example Recruiter — Senior Talent Attraction at beBee
+
+This week I reviewed your profile and found 5 roles that match your experience.
+
+- Reports & Visualization Developer - Looker — InfoVision Inc. · Dallas-Fort Worth Metroplex · $105,000-$185,000 /year
+  https://bebee.com/us/jobs/example-01
+- Looker SME — HCL Technologies · SECAUCUS, New Jersey · $115,000-$170,000 /year
+  https://bebee.com/us/jobs/example-02
+- LookML Developer — NLB Services · US · $124,800-$135,200 /year
+  https://bebee.com/us/jobs/example-03
+- Looker Developer — Rootshell Enterprise Technologies · Sunnyvale, California · $115,000-$180,000 /year
+  https://bebee.com/us/jobs/example-04
+- Looker Developer — BV Teck · Jersey City, NJ · $9,583-$13,750 /month
+  https://bebee.com/us/jobs/example-05
+
+See my opportunities: https://bebee.com/us/jobs)
+If this role interests you, Premium lets you tailor your CV to the offer and download it as a PDF.
+Discover Premium: https://bebee.com/us/jobs/example-01
+
+You receive this email because you subscribed to an alert on beBee.
+Would you prefer fewer emails? Change your alert frequency.: https://bebee.com/api/t/u/example-preferences
+Cancel all my alerts: https://bebee.com/api/t/u/example-preferences

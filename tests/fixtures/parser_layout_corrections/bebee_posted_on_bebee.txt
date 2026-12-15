@@ -1,0 +1,22 @@
+Hi Example,
+
+We've got 5 new jobs posted directly by companies on beBee for your analytics engineer alert:
+
+1. Analytics Engineer · Stripe, Inc. · New York
+   https://bebee.com/us/jobs/example-01
+
+2. Analytics Engineer · Perplexity · San Francisco
+   https://bebee.com/us/jobs/example-02
+
+3. Analytics Engineer · Colgate-Palmolive · Piscataway
+   https://bebee.com/us/jobs/example-03
+
+4. Analytics Engineer · Centris Headquarters · Omaha
+   https://bebee.com/us/jobs/example-04
+
+5. Analytics Engineer · Candid Health · Denver
+   https://bebee.com/us/jobs/example-05
+
+See all beBee-posted jobs: https://bebee.com/us/jobs
+
+You're receiving this because you have an active alert for "analytics engineer".

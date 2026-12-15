@@ -27,11 +27,19 @@ def _url_parts(value):
     return host, path, parse_qsl(parts.query, keep_blank_values=True)
 
 
+# Lensa email click hosts: every path on them is an opaque tracker.
+_LENSA_EMAIL_TRACKER_HOSTS = {
+    "email.lensa.com": "/f/a", "email.mg2.lensa.com": "/c", "email.mg3.lensa.com": "/c",
+}
+
+
 def protected_lensa_url(value):
     """Return only the normalized host and fixed path category, never a token."""
     host, path, _ = _url_parts(value)
     if host != "lensa.com" and not host.endswith(".lensa.com"):
         return None
+    if host in _LENSA_EMAIL_TRACKER_HOSTS:
+        return f"https://{host}{_LENSA_EMAIL_TRACKER_HOSTS[host]}"
     for category in _LENSA_PATHS:
         if path == category or path.startswith(category + "/"):
             return f"https://{host}{category}"
@@ -54,8 +62,14 @@ def protected_ziprecruiter_url(value):
     return None
 
 
+def protected_indeed_url(value):
+    """Indeed email click trackers hide their destination ("View job" and "Apply now")."""
+    host, _, _ = _url_parts(value)
+    return "https://cts.indeed.com" if host == "cts.indeed.com" else None
+
+
 def protected_alert_url(value):
-    return protected_lensa_url(value) or protected_ziprecruiter_url(value)
+    return protected_lensa_url(value) or protected_ziprecruiter_url(value) or protected_indeed_url(value)
 
 
 # Account, settings, sign-in, unsubscribe, talent-portal and campaign pages are

@@ -5,6 +5,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup
+from bs4.element import Comment, Declaration, Doctype, ProcessingInstruction
 
 
 SALARY_PATTERN = re.compile(
@@ -58,6 +59,12 @@ IGNORED_LINK_TEXT = IGNORED_LINES | {
 
 MINIMUM_TITLE_LETTERS = 3
 
+# Card layouts whose fields sit on "|"-delimited lines. A card is bound to the
+# link of the anchor that carries its title, never to a link by position.
+ESTIMATED_SALARY_PATTERN = re.compile(r"\$[\d,.]+K?(?:\s*[-–]\s*\$[\d,.]+K?)?\*?")
+NON_TEXT_STRINGS = (Comment, Declaration, Doctype, ProcessingInstruction)
+NON_TEXT_PARENTS = {"head", "script", "style", "template", "title"}
+
 
 def clean_text(value: str | None) -> str:
     if not value:
@@ -80,17 +87,21 @@ def normalize_lines(text: str, html: str | None) -> list[str]:
     ]
 
 
+LADDERS_DOMAINS = ("ladders.com", "theladders.com", "ladders.co")
+
+
 def is_ladders_url(value: str) -> bool:
-    parsed = urlparse(value)
-    host = parsed.netloc.casefold()
+    """A Ladders domain or a proper subdomain of one; lookalikes such as notladders.co are not."""
+    try:
+        parsed = urlparse(value)
+        host = parsed.hostname or ""
+    except ValueError:
+        return False
 
     return (
         parsed.scheme in {"http", "https"}
-        and (
-            host.endswith("ladders.com")
-            or host.endswith("theladders.com")
-            or host.endswith("ladders.co")
-        )
+        and parsed.netloc.casefold() == host
+        and any(host == domain or host.endswith("." + domain) for domain in LADDERS_DOMAINS)
     )
 
 
@@ -239,6 +250,188 @@ def parse_listing_text(
     return jobs
 
 
+def anchored_lines(html: str) -> list[tuple[str, str | None, int | None]]:
+    """Visible text lines with the href and identity of the anchor that contains each."""
+    soup = BeautifulSoup(html, "html.parser")
+    lines: list[tuple[str, str | None, int | None]] = []
+    for node in soup.find_all(string=True):
+        if isinstance(node, NON_TEXT_STRINGS) or any(
+            parent.name in NON_TEXT_PARENTS for parent in node.parents
+        ):
+            continue
+        anchor = node.find_parent("a", href=True)
+        href = clean_text(anchor["href"]) if anchor else None
+        for raw_line in str(node).splitlines():
+            if line := clean_text(raw_line):
+                lines.append((line, href, id(anchor) if anchor else None))
+    return lines
+
+
+def is_estimated_salary(value: str) -> bool:
+    return bool(ESTIMATED_SALARY_PATTERN.fullmatch(value))
+
+
+def is_company(value: str) -> bool:
+    return bool(
+        value
+        and re.search(r"[A-Za-z]", value)
+        and not is_ignored_line(value)
+        and not is_location(value)
+        and not is_salary(value)
+    )
+
+
+def split_fields(line: str) -> list[str]:
+    return [clean_text(part) for part in line.split("|")]
+
+
+def parse_card_fields(
+    lines: list[tuple[str, str | None, int | None]],
+    index: int,
+) -> tuple[str, str, str | None, str | None, int] | None:
+    """Returns (title, company, location, salary, line count) for a card starting at index.
+
+    A metadata line (company, location or salary) that links somewhere other
+    than the title anchor's posting belongs to another card, so the card is
+    rejected. Unlinked metadata lines are fine.
+    """
+    fields = card_layout_fields(lines, index)
+    if fields is None:
+        return None
+    title_href = lines[index][1]
+    span = fields[-1]
+    if any(href is not None and href != title_href for _, href, _ in lines[index + 1:index + span]):
+        return None
+    return fields
+
+
+def card_layout_fields(
+    lines: list[tuple[str, str | None, int | None]],
+    index: int,
+) -> tuple[str, str, str | None, str | None, int] | None:
+    """(title, company, location, salary, line count) by layout, before the link check.
+
+    Layouts (one line each, in order):
+    * title / [salary*] / "| company | location"   ("… Is Hiring", "New Jobs Posted")
+    * title [| location] / "| company" / ["| salary*"]   ("Work Remotely")
+    * title / "company | location | salary*"   ("Recent Actions")
+    """
+    title_line, _, _ = lines[index]
+    following = [text for text, _, _ in lines[index + 1:index + 4]]
+    title_fields = split_fields(title_line)
+    title, title_location = title_fields[0], None
+    if len(title_fields) == 2 and is_location(title_fields[1]):
+        title_location = title_fields[1]
+    elif len(title_fields) != 1:
+        return None
+    if not is_valid_title(title):
+        return None
+
+    salary = None
+    position = 0
+    if following and is_estimated_salary(following[0]) and title_location is None:
+        salary, position = following[0], 1
+    if position >= len(following):
+        return None
+    detail = following[position]
+    fields = split_fields(detail)
+
+    if detail.startswith("|") and len(fields) == 3 and not fields[0]:
+        company, location = fields[1], fields[2]
+        if title_location is None and is_company(company) and is_location(location):
+            return title, company, location, salary, position + 2
+        return None
+
+    if detail.startswith("|") and len(fields) == 2 and not fields[0] and salary is None:
+        company = fields[1]
+        if not is_company(company):
+            return None
+        rest = following[position + 1:position + 2]
+        rest_fields = split_fields(rest[0]) if rest else []
+        if (len(rest_fields) == 2 and not rest_fields[0]
+                and is_estimated_salary(rest_fields[1])):
+            salary = rest_fields[1]
+        return title, company, title_location, salary, 3 if salary else 2
+
+    if (not detail.startswith("|") and salary is None and title_location is None
+            and len(fields) in {2, 3}):
+        company, location = fields[0], fields[1]
+        card_salary = fields[2] if len(fields) == 3 else None
+        if (is_company(company) and is_location(location)
+                and (card_salary is None or is_estimated_salary(card_salary))):
+            return title, company, location, card_salary, 2
+    return None
+
+
+REMOTE_SECTION_HEADING = "Remote Jobs for You:"
+
+
+def apply_remote_section_heading(
+    lines: list[tuple[str, str | None, int | None]],
+    cards: list[tuple[int, int, dict[str, Any]]],
+) -> None:
+    """Sets location "Remote" from the "Remote Jobs for You:" heading.
+
+    Only when the structure ties the heading to every card: the heading occurs
+    once, the first card starts on the next line, the cards follow one another
+    with no other line between them, and no card names a location other than
+    Remote. Otherwise locations are left as the cards give them.
+    """
+    headings = [index for index, (text, _, _) in enumerate(lines) if text == REMOTE_SECTION_HEADING]
+    if len(headings) != 1 or not cards or cards[0][0] != headings[0] + 1:
+        return
+    for (start, span, _), (next_start, _, _) in zip(cards, cards[1:]):
+        if start + span != next_start:
+            return
+    if any(job["location"] not in {None, "Remote"} for _, _, job in cards):
+        return
+    for _, _, job in cards:
+        job["location"] = "Remote"
+
+
+def parse_anchored_cards(html: str | None) -> list[dict[str, Any]]:
+    """Cards whose title is the text of a Ladders job anchor.
+
+    A card without its own anchor is skipped. Two different cards sharing
+    one link are both dropped, because the link cannot identify either.
+    """
+    if not html:
+        return []
+    lines = anchored_lines(html)
+    cards: list[tuple[int, int, dict[str, Any]]] = []
+    for index, (text, href, anchor) in enumerate(lines):
+        # Only the first line of an anchor can be a card title.
+        if (not href or not is_ladders_url(href)
+                or text.casefold() in IGNORED_LINK_TEXT
+                or (index > 0 and lines[index - 1][2] == anchor)):
+            continue
+        fields = parse_card_fields(lines, index)
+        if not fields:
+            continue
+        title, company, location, salary, span = fields
+        cards.append((index, span, {
+            "source": "ladders",
+            "source_job_id": None,
+            "title": title,
+            "company_name": company,
+            "location": location,
+            "salary_text": salary,
+            "description": None,
+            "apply_url": href,
+            "posted_age_text": None,
+        }))
+    apply_remote_section_heading(lines, cards)
+
+    by_link: dict[str, list[dict[str, Any]]] = {}
+    for _, _, job in cards:
+        by_link.setdefault(job["apply_url"], []).append(job)
+    jobs = []
+    for href, variants in by_link.items():
+        if all(variant == variants[0] for variant in variants):
+            jobs.append(variants[0])
+    return jobs
+
+
 def parse_ladders_email(
     text: str = "",
     html: str | None = None,
@@ -248,7 +441,7 @@ def parse_ladders_email(
     jobs = parse_listing_text(lines)
 
     if not jobs:
-        return []
+        return parse_anchored_cards(html)
 
     job_links = extract_job_links(
         html=html,
