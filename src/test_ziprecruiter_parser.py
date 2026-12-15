@@ -183,9 +183,12 @@ def test_current_digest_accepts_campaign_v2_link_and_prefers_title_to_details() 
     assert parse_ziprecruiter_email(html='<a href="' + urls[0] + '">View more jobs</a>') == []
 
 
-def test_current_digest_rejects_entire_email_for_one_unsafe_or_malformed_card() -> None:
+def test_one_unsafe_or_malformed_card_is_skipped_without_discarding_the_others() -> None:
     html = FIXTURE.read_text(encoding="utf-8")
-    for failure in ("same path as apply", "lookalike", "unsupported v2 query", "missing fields", "missing title", "orphaned card"):
+    baseline = parse_ziprecruiter_email(html=html)
+    assert len(baseline) == 26
+    for failure in ("same path as apply", "lookalike", "unsupported v2 query", "missing fields",
+                    "missing location", "missing title", "orphaned card"):
         soup = BeautifulSoup(html, "html.parser")
         card = soup.select("div.no-inline--inset-card")[2]
         title = card.select_one(".no-inline--job-title-link-a")
@@ -197,11 +200,97 @@ def test_current_digest_rejects_entire_email_for_one_unsafe_or_malformed_card() 
             title["href"] = "https://www.ziprecruiter.com/jobs/v2/example?apply=true"
         elif failure == "missing fields":
             card.select_one("p").decompose()
+        elif failure == "missing location":
+            # The authentic case: "Company" alone instead of "Company • City, ST".
+            details = next(p for p in card.find_all("p") if " • " in p.get_text(" ", strip=True))
+            details.string = details.get_text(" ", strip=True).split(" • ")[0]
         elif failure == "missing title":
             title.decompose()
         else:
             del card["class"]
-        assert parse_ziprecruiter_email(html=str(soup)) == [], failure
+        assert parse_ziprecruiter_email(html=str(soup)) == baseline[:2] + baseline[3:], failure
+
+
+def test_a_link_shared_by_different_cards_identifies_neither() -> None:
+    html = FIXTURE.read_text(encoding="utf-8")
+    baseline = parse_ziprecruiter_email(html=html)
+    soup = BeautifulSoup(html, "html.parser")
+    titles = soup.select(".no-inline--job-title-link-a")
+    titles[4]["href"] = titles[3]["href"]
+    assert parse_ziprecruiter_email(html=str(soup)) == baseline[:3] + baseline[5:]
+    # The same card shown twice under one link is one job.
+    soup = BeautifulSoup(html, "html.parser")
+    cards = soup.select("div.no-inline--inset-card")
+    cards[-1].insert_after(BeautifulSoup(str(cards[0]), "html.parser"))
+    assert parse_ziprecruiter_email(html=str(soup)) == baseline
+
+
+def test_jobs_like_digest_cards_outside_inset_containers() -> None:
+    # "Jobs like ..." digests use the same card markup without the inset class.
+    soup = BeautifulSoup(FIXTURE.read_text(encoding="utf-8"), "html.parser")
+    for card in soup.select("div.no-inline--inset-card"):
+        card["class"] = [name for name in card["class"] if name != "no-inline--inset-card"]
+        assert "no-inline--two-col-jc" in card["class"]
+    assert parse_ziprecruiter_email(html=str(soup)) == parse_ziprecruiter_email(html=FIXTURE.read_text(encoding="utf-8"))
+    # A title link outside every card container identifies no card.
+    stray = soup.new_tag("a", href="https://www.ziprecruiter.com/ekm/stray-title", **{"class": "no-inline--job-title-link-a"})
+    stray.string = "Stray Data Engineer"
+    soup.body.insert(0, stray)
+    assert len(parse_ziprecruiter_email(html=str(soup))) == 26
+
+
+SINGLE_CARD_HTML = """
+<html><body>
+<p>Hi Example,</p>
+<p>Here's a NEW job at Workada. I wanted to get it in front of you before the competition.</p>
+<div class="block rounded-xl">
+  <a href="https://www.ziprecruiter.com/ekm/example-title">Data Analyst (Tableau &amp; Power BI)</a>
+  <p>Workada</p>
+  <p>San Diego, CA • On-site +1</p>
+  <p>$70K - $90K/yr</p>
+  <p>Full-time</p>
+  <p>New</p>
+  <a class="no-inline--button-a-primary" href="https://www.ziprecruiter.com/km/example-apply">1-Click Apply</a>
+  <a class="no-inline--button-a-white" href="https://www.ziprecruiter.com/ekm/example-details">View Details</a>
+</div>
+<a href="https://www.ziprecruiter.com/km/example-more">View More Jobs</a>
+<p class="no-inline--footer"><a href="https://www.ziprecruiter.com/ekm/example-privacy">Privacy Policy</a> |
+<a href="https://www.ziprecruiter.com/ekm/example-unsubscribe">Unsubscribe</a></p>
+</body></html>
+"""
+
+
+def test_single_job_card_without_intro_sentence() -> None:
+    assert parse_ziprecruiter_email(html=SINGLE_CARD_HTML) == [{
+        "source": "ziprecruiter",
+        "source_job_id": None,
+        "title": "Data Analyst (Tableau & Power BI)",
+        "company_name": "Workada",
+        "location": "San Diego, CA (On-site +1)",
+        "salary_text": "$70K - $90K/yr",
+        "description": None,
+        "apply_url": "https://www.ziprecruiter.com/ekm/example-title",
+        "posted_age_text": "New",
+    }]
+    plain = parse_ziprecruiter_email(html=SINGLE_CARD_HTML.replace("San Diego, CA • On-site +1", "San Diego, CA"))
+    assert [job["location"] for job in plain] == ["San Diego, CA"]
+    cases = {
+        # The location requirement is kept: company and buttons only.
+        "no location": SINGLE_CARD_HTML.replace("<p>San Diego, CA • On-site +1</p>", ""),
+        "remote without a place": SINGLE_CARD_HTML.replace("San Diego, CA • On-site +1", "Remote"),
+        # The title link is also the 1-Click Apply link.
+        "title is the apply link": SINGLE_CARD_HTML.replace("km/example-apply", "ekm/example-title"),
+        "two different cards": SINGLE_CARD_HTML.replace("</div>", "</div>" + SINGLE_CARD_HTML.split("<body>")[1].split(
+            "</div>")[0].split('<div class="block rounded-xl">')[1].replace("Data Analyst", "Data Engineer").replace(
+            "example-title", "example-title-2") + "</div>", 1),
+        "one title, two links": SINGLE_CARD_HTML.replace("</div>", '<a href="https://www.ziprecruiter.com/ekm/other">'
+                                                          "Data Analyst (Tableau &amp; Power BI)</a></div>", 1),
+        "lookalike host": SINGLE_CARD_HTML.replace("https://www.ziprecruiter.com/ekm/example-title",
+                                                   "https://www.ziprecruiter.com.example/ekm/example-title"),
+    }
+    for label, html in cases.items():
+        assert html != SINGLE_CARD_HTML, label
+        assert parse_ziprecruiter_email(html=html) == [], label
 
 
 def main() -> None:
@@ -212,7 +301,10 @@ def main() -> None:
     test_legacy_fixture_chooses_title_instead_of_apply_when_available()
     test_current_digest_binds_all_card_fields_and_stores_only_title_paths()
     test_current_digest_accepts_campaign_v2_link_and_prefers_title_to_details()
-    test_current_digest_rejects_entire_email_for_one_unsafe_or_malformed_card()
+    test_one_unsafe_or_malformed_card_is_skipped_without_discarding_the_others()
+    test_a_link_shared_by_different_cards_identifies_neither()
+    test_jobs_like_digest_cards_outside_inset_containers()
+    test_single_job_card_without_intro_sentence()
     print("ZipRecruiter parser tests passed.")
 
 

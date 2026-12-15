@@ -50,10 +50,12 @@ sources:
     mailbox_folder: jobs/Builtin
     enabled: true
 
+  # Disabled: Jobot cards name no employer and link only to click trackers and
+  # "1-Click Apply", so records cannot pass identity validation.
   - source_id: jobot
     source_name: Jobot
     mailbox_folder: jobs/Jobot
-    enabled: true
+    enabled: false
 
   - source_id: levels
     source_name: Levels
@@ -90,58 +92,60 @@ sources:
     mailbox_folder: jobs/Wellfound
     enabled: true
 
+  # Secondary mailbox routes: disabled until that account is configured. The
+  # credential variable names are kept so the routes can be re-enabled.
   - source_id: linkedin
     source_name: LinkedIn (hugobatista20)
     mailbox_folder: jobs/Linkedin
     username_env: YAHOO_HUGOBATISTA20_EMAIL
     password_env: YAHOO_HUGOBATISTA20_APP_PASSWORD
-    enabled: true
+    enabled: false
 
   - source_id: indeed
     source_name: Indeed (hugobatista20)
     mailbox_folder: jobs/Indeed
     username_env: YAHOO_HUGOBATISTA20_EMAIL
     password_env: YAHOO_HUGOBATISTA20_APP_PASSWORD
-    enabled: true
+    enabled: false
 
   - source_id: glassdoor
     source_name: Glassdoor (hugobatista20)
     mailbox_folder: jobs/glassdoor
     username_env: YAHOO_HUGOBATISTA20_EMAIL
     password_env: YAHOO_HUGOBATISTA20_APP_PASSWORD
-    enabled: true
+    enabled: false
 
   - source_id: ladders
     source_name: Ladders (hugobatista20)
     mailbox_folder: jobs/Ladders
     username_env: YAHOO_HUGOBATISTA20_EMAIL
     password_env: YAHOO_HUGOBATISTA20_APP_PASSWORD
-    enabled: true
+    enabled: false
 
   - source_id: lensa
     source_name: Lensa (hugobatista20)
     mailbox_folder: jobs/Lensa
     username_env: YAHOO_HUGOBATISTA20_EMAIL
     password_env: YAHOO_HUGOBATISTA20_APP_PASSWORD
-    enabled: true
+    enabled: false
 
   - source_id: jobright
     source_name: Jobright (hugobatista20)
     mailbox_folder: jobs/Jobright
     username_env: YAHOO_HUGOBATISTA20_EMAIL
     password_env: YAHOO_HUGOBATISTA20_APP_PASSWORD
-    enabled: true
+    enabled: false
 
   - source_id: remotehunter
     source_name: RemoteHunter (hugobatista20)
     mailbox_folder: jobs/RemoteHunter
     username_env: YAHOO_HUGOBATISTA20_EMAIL
     password_env: YAHOO_HUGOBATISTA20_APP_PASSWORD
-    enabled: true
+    enabled: false
 
   - source_id: ziprecruiter
     source_name: ZipRecruiter (hugobatista20)
     mailbox_folder: jobs/ZipRecruiter
     username_env: YAHOO_HUGOBATISTA20_EMAIL
     password_env: YAHOO_HUGOBATISTA20_APP_PASSWORD
-    enabled: true
+    enabled: false

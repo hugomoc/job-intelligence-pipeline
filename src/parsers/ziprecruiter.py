@@ -1,4 +1,12 @@
-"""Parser for ZipRecruiter job-alert emails."""
+"""Parser for ZipRecruiter job-alert emails.
+
+Digest cards are read one at a time: a card that is malformed, has no
+location, or has no safe title link of its own is skipped without discarding
+the other cards. A link shown on two different cards identifies neither.
+Single-job emails are read from the intro sentence or, failing that, from the
+one title anchor followed by its company and location lines. Location stays
+required, and a title link that is also labelled Apply is never used.
+"""
 
 import re
 from typing import Any
@@ -31,6 +39,9 @@ ACTION_LABEL = re.compile(
     re.IGNORECASE,
 )
 POSTING_PATH = re.compile(r"/(?:km|ekm|jobs/v2)/[A-Za-z0-9_-]+/?")
+CARD_CLASSES = ["no-inline--inset-card", "no-inline--two-col-jc"]
+TITLE_SELECTOR = "a.no-inline--job-title-link-a"
+NON_TITLE_LABELS = IGNORED_TITLE_TEXT | {"privacy policy", "unsubscribe", "show me more", "show me more →"}
 ALERT_HOSTS = {"ziprecruiter.com", "www.ziprecruiter.com"}
 CAMPAIGN_PARAMETERS = {"tsid", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term"}
 TRACKER_PARAMETERS = CAMPAIGN_PARAMETERS | {"auth_token", "contact_id", "expires"}
@@ -117,19 +128,33 @@ def select_posting_url(
     return None if urlparse(url).path.rstrip("/") in action_paths else url
 
 
+def card_containers(soup: BeautifulSoup) -> list[Tag]:
+    """The innermost card container of each job title link.
+
+    A title link outside every container, or a container holding more than
+    one title link, identifies no card and is skipped.
+    """
+    containers: dict[int, Tag] = {}
+    for title in soup.select(TITLE_SELECTOR):
+        container = title.find_parent("div", class_=CARD_CLASSES)
+        if container is not None and len(container.select(TITLE_SELECTOR)) == 1:
+            containers.setdefault(id(container), container)
+    return list(containers.values())
+
+
 def extract_digest_cards(card_tags: list[Tag]) -> list[dict[str, Any]]:
     cards = []
     for card in card_tags:
-        titles = card.select("a.no-inline--job-title-link-a[href]")
+        titles = card.select(f"{TITLE_SELECTOR}[href]")
         metadata = [clean_text(p.get_text(" ", strip=True)).split(" • ")
                     for p in card.find_all("p")]
         details = [fields for fields in metadata if len(fields) in {2, 3}]
         if len(titles) != 1 or len(details) != 1:
-            return []
+            continue
         title = clean_text(titles[0].get_text(" ", strip=True))
         company, location, *work_arrangement = details[0]
         if not all((title, company, location)):
-            return []
+            continue
         lines = [clean_text(line) for line in card.stripped_strings]
         title_urls, detail_urls, action_urls = extract_card_links(card, title, titles[0])
         cards.append({
@@ -242,21 +267,15 @@ def parse_ziprecruiter_email(
         return []
 
     soup = BeautifulSoup(html, "html.parser")
-    card_tags = soup.select("div.no-inline--inset-card")
-    title_nodes = soup.select("a.no-inline--job-title-link-a")
-    if card_tags or title_nodes:
-        if any(node.find_parent("div", class_="no-inline--inset-card") is None for node in title_nodes):
-            return []
-        jobs = []
-        cards = extract_digest_cards(card_tags)
+    if soup.select(TITLE_SELECTOR):
+        cards = extract_digest_cards(card_containers(soup))
         _, _, action_urls = extract_card_links(soup, None)
-        seen = set()
+        by_url: dict[str, list[dict[str, Any]]] = {}
         for card in cards:
             url = select_posting_url(card["title_urls"], action_urls)
-            if not url or url in seen:
-                return []
-            seen.add(url)
-            jobs.append({
+            if not url:
+                continue
+            by_url.setdefault(url, []).append({
                 "source": "ziprecruiter",
                 "source_job_id": None,
                 "title": card["title"],
@@ -267,13 +286,14 @@ def parse_ziprecruiter_email(
                 "apply_url": url,
                 "posted_age_text": card["posted_age_text"],
             })
-        return jobs
+        return [variants[0] for variants in by_url.values()
+                if all(variant == variants[0] for variant in variants)]
 
     lines = extract_lines(text=text, html=html)
     title = extract_title(lines)
 
     if not title:
-        return []
+        return parse_single_card(soup, lines)
 
     title_urls, _, action_urls = extract_card_links(soup, title)
     selected_url = select_posting_url(title_urls, action_urls)
@@ -281,7 +301,7 @@ def parse_ziprecruiter_email(
     location = extract_location(lines)
 
     if not selected_url or not company or not location:
-        return []
+        return parse_single_card(soup, lines)
 
     return [
         {
@@ -296,3 +316,54 @@ def parse_ziprecruiter_email(
             "posted_age_text": extract_posted_age(lines),
         }
     ]
+
+
+def split_card_location(value: str) -> str | None:
+    """"City, ST" or "City, ST • arrangement" as the digest cards format it."""
+    location, *work_arrangement = [clean_text(part) for part in value.split(" • ")]
+    if len(work_arrangement) > 1 or not LOCATION_PATTERN.fullmatch(location):
+        return None
+    return f"{location} ({work_arrangement[0]})" if work_arrangement else location
+
+
+def parse_single_card(soup: BeautifulSoup, lines: list[str]) -> list[dict[str, Any]]:
+    """A single-job card: one title anchor followed by company and location lines."""
+    _, _, action_urls = extract_card_links(soup, None)
+    found = []
+    for anchor in soup.find_all("a", href=True):
+        href = anchor["href"].strip()
+        title = clean_text(anchor.get_text(" ", strip=True))
+        if (not is_ziprecruiter_link(href) or not re.search(r"[A-Za-z]", title)
+                or ACTION_LABEL.match(title) or title.casefold() in NON_TITLE_LABELS):
+            continue
+        for index in [position for position, line in enumerate(lines) if line == title]:
+            card = lines[index + 1:]
+            company = card[0] if card else ""
+            location = split_card_location(card[1]) if len(card) > 1 else None
+            if (not location or " • " in company or LOCATION_PATTERN.fullmatch(company)
+                    or SALARY_PATTERN.fullmatch(company) or not re.search(r"[A-Za-z]", company)
+                    or company.casefold() in NON_TITLE_LABELS):
+                continue
+            details = []
+            for line in card[2:]:
+                if ACTION_LABEL.match(line) or line.casefold() in NON_TITLE_LABELS:
+                    break
+                details.append(line)
+            found.append((title, company, location, details, href))
+    if len({(title, company, location) for title, company, location, _, _ in found}) != 1:
+        return []
+    title, company, location, details, _ = found[0]
+    url = select_posting_url([href for *_, href in found], action_urls)
+    if not url:
+        return []
+    return [{
+        "source": "ziprecruiter",
+        "source_job_id": None,
+        "title": title,
+        "company_name": company,
+        "location": location,
+        "salary_text": extract_salary(details),
+        "description": None,
+        "apply_url": url,
+        "posted_age_text": extract_posted_age(details),
+    }]

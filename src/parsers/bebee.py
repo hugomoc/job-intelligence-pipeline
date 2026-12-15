@@ -15,13 +15,28 @@ BEBEE_JOB_HOST_PATTERN = re.compile(
 JOB_LINE_PATTERN = re.compile(
     r"^\d+\.\s+(?P<title>.+?)\s+[—-]\s+(?P<company>.+?)\s+·\s+(?P<details>.+)$"
 )
-RECOMMENDATION_HEADING = re.compile(r"([1-9][0-9]*) more roles?", re.IGNORECASE)
+RECOMMENDATION_HEADING = re.compile(
+    r"([1-9][0-9]*) (more roles?|roles? today|more compan(?:y|ies) hiring)", re.IGNORECASE,
+)
+COMPANIES_HIRING_HEADING = re.compile(r"more compan(?:y|ies) hiring", re.IGNORECASE)
+SPONSORED_LINE = re.compile(r"\[Sponsored\]\s.+", re.IGNORECASE)
+SPONSORED_LINK_PATH = re.compile(r"/api/advertise/[A-Za-z0-9/_-]*")
 FEATURED_HEADING = re.compile(r"(?:featured role|.+, this one['’]s for you)", re.IGNORECASE)
 FEATURED_BADGE = re.compile(r"(?:[A-Z][a-z]{2}, [A-Z][a-z]{2} [0-9]{1,2}|Applicants: .+)")
 FEATURED_MATCH_BADGE = re.compile(r" \((?:[0-9]{1,2}|100)% match\)$", re.IGNORECASE)
 FEATURED_LINK_LABELS = {"view role", "view role and apply"}
 WORK_ARRANGEMENTS = {"hybrid", "remote", "on-site", "onsite", "in office", "in-office"}
 PUBLIC_POSTING_PATH = re.compile(r"/us/jobs/[A-Za-z0-9][A-Za-z0-9_-]*/?")
+# Plain-text list layouts. Each item is followed on the next line by the bare
+# public posting URL, and the introduction states how many items follow.
+LIST_ITEM_START = re.compile(r"(?:[1-9][0-9]*\.|-)\s")
+NUMBERED_EMPLOYER_LOCATION_ITEM = re.compile(
+    r"(?P<number>[1-9][0-9]*)\.\s+(?P<title>.+)\s—\s(?P<company>.+?)\s\((?P<location>[^()]+)\)"
+    r"(?:\s\[(?P<salary>[^\[\]]+)\])?"
+)
+NUMBERED_DOTTED_ITEM = re.compile(r"(?P<number>[1-9][0-9]*)\.\s+(?P<card>.+)")
+RECRUITER_PICK_ITEM = re.compile(r"-\s+(?P<card>.+)")
+LIST_COUNT = re.compile(r"\b([1-9][0-9]*) (?:new )?(?:opportunities|jobs|roles|openings)\b", re.IGNORECASE)
 
 SALARY_PATTERN = re.compile(
     r"\$[\d,]+(?:\s*[-–]\s*\$[\d,]+)?\s*/\s*(?:year|yr|hour|hr|month|week|day)",
@@ -176,6 +191,48 @@ def parse_featured(lines: list[str]) -> tuple[dict[str, Any], bool] | None:
     return (job, bool(view_link)) if job else None
 
 
+def strip_sponsored_blocks(lines: list[str]) -> list[str]:
+    """Drops "[Sponsored] …" lines whose next line is a beBee advertising link.
+
+    A sponsored line followed by anything else is kept, so the strict card
+    pairing below still rejects the digest.
+    """
+    kept: list[str] = []
+    index = 0
+    while index < len(lines):
+        if SPONSORED_LINE.fullmatch(lines[index]) and index + 1 < len(lines):
+            _, separator, href = lines[index + 1].partition(": ")
+            try:
+                parts = urlparse(href.strip())
+            except ValueError:
+                parts = None
+            if (separator and parts and parts.scheme == "https"
+                    and parts.netloc.lower() in {"bebee.com", "www.bebee.com"}
+                    and SPONSORED_LINK_PATH.fullmatch(parts.path)):
+                index += 2
+                continue
+        kept.append(lines[index])
+        index += 1
+    return kept
+
+
+def is_title_only_featured(prelude: list[str]) -> bool:
+    """The "companies hiring" layout opens with a title and an apply link only.
+
+    It names neither the employer nor the location in the text part, so it
+    cannot yield a record; it is accepted as a prelude but never emitted.
+    """
+    if len(prelude) != 2:
+        return False
+    title, (label, _, href) = prelude[0], prelude[1].partition(": ")
+    return (
+        label.casefold() == "view role and apply"
+        and public_posting_url(href.strip()) is not None
+        and ":" not in title and " — " not in title and " · " not in title
+        and not FEATURED_HEADING.fullmatch(title)
+    )
+
+
 def parse_recommendations(lines: list[str]) -> list[dict[str, Any]] | None:
     sections = [(index, match) for index, line in enumerate(lines)
                 if (match := RECOMMENDATION_HEADING.fullmatch(line))]
@@ -204,6 +261,8 @@ def parse_recommendations(lines: list[str]) -> list[dict[str, Any]] | None:
             return []
 
     prelude = lines[:index]
+    if COMPANIES_HIRING_HEADING.search(heading[2]) and is_title_only_featured(prelude):
+        return list(jobs.values())
     if any(FEATURED_HEADING.fullmatch(line) or line.partition(":")[0].casefold() in FEATURED_LINK_LABELS
            for line in prelude):
         if not (featured := parse_featured(prelude)):
@@ -224,13 +283,67 @@ def parse_recommendations(lines: list[str]) -> list[dict[str, Any]] | None:
     return list(jobs.values())
 
 
+def parse_list_item(line: str, url: str) -> dict[str, Any] | None:
+    if match := NUMBERED_EMPLOYER_LOCATION_ITEM.fullmatch(line):
+        salary = match["salary"]
+        if salary is not None and not SALARY_PATTERN.fullmatch(salary):
+            return None
+        details = match["location"] + (f" · {salary}" if salary else "")
+        job = build_job(match["title"], match["company"], details, url)
+        return job if job["location"] == clean_text(match["location"]) else None
+    if (match := NUMBERED_DOTTED_ITEM.fullmatch(line)) and " — " not in line:
+        parts = [clean_text(part) for part in match["card"].split(" · ")]
+        if len(parts) != 3 or not all(parts) or any(SALARY_PATTERN.search(part) for part in parts):
+            return None
+        return build_job(parts[0], parts[1], parts[2], url)
+    if match := RECRUITER_PICK_ITEM.fullmatch(line):
+        return parse_digest_card(match["card"], url)
+    return None
+
+
+def list_item_number(line: str) -> int | None:
+    number = line.partition(".")[0]
+    return int(number) if LIST_ITEM_START.match(line) and number.isdigit() else None
+
+
+def parse_list_layout(lines: list[str]) -> list[dict[str, Any]]:
+    """Numbered and recruiter-pick lists, each item followed by its posting URL.
+
+    All items must parse and bind to a public posting URL on the next line,
+    and their number must equal the count stated in the introduction;
+    otherwise nothing is returned.
+    """
+    starts = [index for index, line in enumerate(lines) if LIST_ITEM_START.match(line)]
+    if not starts:
+        return []
+    counts = {int(match[1]) for line in lines[:starts[0]] for match in LIST_COUNT.finditer(line)}
+    jobs: dict[str, dict[str, Any]] = {}
+    kinds = set()
+    for position, index in enumerate(starts):
+        line = lines[index]
+        url = public_posting_url(lines[index + 1]) if index + 1 < len(lines) else None
+        job = parse_list_item(line, url) if url else None
+        if not job:
+            return []
+        number = list_item_number(line)
+        kinds.add(number is None)
+        if number is not None and number != position + 1:
+            return []
+        prior = jobs.setdefault(job["source_job_id"], job)
+        if prior != job:
+            return []
+    if len(kinds) != 1 or counts != {len(starts)}:
+        return []
+    return list(jobs.values())
+
+
 def parse_bebee_email(
     text: str = "",
     html: str | None = None,
     links: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     lines = normalize_lines(text=text, html=html)
-    if text and (recommendations := parse_recommendations(lines)) is not None:
+    if text and (recommendations := parse_recommendations(strip_sponsored_blocks(lines))) is not None:
         return recommendations
 
     jobs: list[dict[str, Any]] = []
@@ -248,4 +361,6 @@ def parse_bebee_email(
 
         jobs.append(build_job(match["title"], match["company"], clean_text(match["details"]), apply_url))
 
+    if not jobs and text:
+        return parse_list_layout(lines)
     return jobs

@@ -52,7 +52,8 @@ def parse_indeed_message(
     message: dict[str, Any],
 ) -> list[dict[str, Any]]:
     return parse_indeed_email(
-        message["text"]
+        message["text"],
+        subject=message.get("subject"),
     )
 
 
@@ -152,6 +153,7 @@ def parse_glassdoor_message(
     return parse_glassdoor_email(
         text=message["text"],
         links=message["links"],
+        html=message.get("html"),
     )
 
 

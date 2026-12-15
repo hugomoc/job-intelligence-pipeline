@@ -1,4 +1,15 @@
-"""Parser for Indeed job-alert emails."""
+"""Parser for Indeed job-alert emails.
+
+Two templates are supported:
+
+* the "<title> at <company> in <location> and N more new jobs" digest, where
+  each card's own job URL follows its text;
+* the single-job match email from match.indeed.com, subject
+  "<title> @ <company>". Its only job link is an opaque cts.indeed.com click
+  tracker. The "View job" tracker is kept as the record's link and is never
+  retrieved (see src/enrichment/retrieval_policy.py); a separate "Apply now"
+  link is never emitted.
+"""
 
 import re
 from typing import Any
@@ -110,6 +121,11 @@ LOCATION_PATTERN = re.compile(
     """,
     re.IGNORECASE | re.VERBOSE,
 )
+
+
+MATCH_VIEW_PREFIX = "View job: "
+MATCH_TRACKER_PATTERN = re.compile(r"https://cts\.indeed\.com/v3/[A-Za-z0-9._~%=+-]+(?:/[A-Za-z0-9._~%=+-]+)*")
+MATCH_DETAIL_LABELS = ("Job type", "Schedule", "Work setting")
 
 
 IGNORED_LINES = {
@@ -272,7 +288,51 @@ def parse_job_block(block_lines: list[str], job_url: str) -> dict[str, Any] | No
     }
 
 
-def parse_indeed_email(text: str) -> list[dict[str, Any]]:
+def parse_match_email(lines: list[str], subject: str | None) -> list[dict[str, Any]]:
+    """The single-job match email, or nothing.
+
+    The card must repeat the subject exactly ("<title> @ <company>" as its
+    title and company lines, followed by a location), and the email must have
+    exactly one "View job" line with a cts.indeed.com tracker.
+    """
+    subject = " ".join((subject or "").split())
+    views = [index for index, line in enumerate(lines) if line.startswith(MATCH_VIEW_PREFIX)]
+    if " @ " not in subject or len(views) != 1:
+        return []
+    view = views[0]
+    url = lines[view][len(MATCH_VIEW_PREFIX):].strip()
+    if not MATCH_TRACKER_PATTERN.fullmatch(url):
+        return []
+    cards = [
+        index for index in range(view - 2)
+        if f"{lines[index]} @ {lines[index + 1]}" == subject
+        and LOCATION_PATTERN.fullmatch(lines[index + 2])
+    ]
+    if len(cards) != 1:
+        return []
+    start = cards[0]
+    title, company, location = lines[start:start + 3]
+    salary = None
+    details = []
+    for line in lines[start + 3:view]:
+        label, _, value = line.partition(": ")
+        if label == "Salary" and "$" in value and salary is None:
+            salary = value.strip()
+        elif label in MATCH_DETAIL_LABELS and value.strip():
+            details.append(f"{label}: {value.strip()}")
+    return [{
+        "source": "indeed",
+        "source_job_id": None,
+        "title": title,
+        "company_name": company,
+        "location": location,
+        "salary_text": salary,
+        "description": "; ".join(details) or None,
+        "apply_url": url,
+    }]
+
+
+def parse_indeed_email(text: str, subject: str | None = None) -> list[dict[str, Any]]:
     lines = normalize_lines(text)
 
     jobs: list[dict[str, Any]] = []
@@ -301,5 +361,8 @@ def parse_indeed_email(text: str) -> list[dict[str, Any]]:
             seen_urls.add(job_url)
 
         block_start = index + 1
+
+    if not jobs:
+        return parse_match_email(lines, subject)
 
     return jobs
