@@ -196,15 +196,55 @@ def classify_job_fit_bucket(
     return REVIEW_BUCKET_RECOMMENDED
 
 
+def has_accepted_full_description(job: dict[str, Any]) -> bool:
+    """Description integrity, independent of fit and of the application link.
+
+    Reuses the existing rules unchanged: the current stored description is a
+    FULL_JD (completeness and quality signals), no identity-rejected enrichment
+    applies, and the posting's identity is not contested.
+    """
+    from src.description_attachment import enrichment_rejection_applies
+    from src.repositories.recommendation_repository import description_state
+    if (enrichment_rejection_applies(job) or job.get("has_incomplete_description")
+            or job.get("description_complete") is False or job.get("conflicting_posting_identity")):
+        return False
+    return (job.get("description_state") or description_state(job)) == "FULL_JD"
+
+
+def is_link_independent_recommendation(job: dict[str, Any], actionability_config=None) -> bool:
+    """An APPLY fit with an accepted full description, whatever the link status.
+
+    Official-link verification (and the activity check it enables) is not a
+    precondition. Recorded closure or geography evidence still excludes, and a
+    disputed application status for the same posting waits for the user.
+    """
+    from src.actionability import recorded_exclusion
+    from src.residency_eligibility import effective_recommendation
+    return (effective_recommendation(job) == "apply"
+            and not job.get("application_status_conflict")
+            and has_accepted_full_description(job)
+            and not recorded_exclusion(job, config=actionability_config))
+
+
 def classify_job_review_bucket(job, actionability_config=None, now=None):
-    """Apply current actionability only to otherwise recommended NEW jobs."""
+    """Apply current actionability only to otherwise recommended NEW jobs.
+
+    A fresh ACTIVE check keeps its meaning. Without one (UNKNOWN: no verified
+    official link, no fresh check, or an inconclusive check), an APPLY job with
+    an accepted full description stays Recommended; everything else waits in
+    Needs review. INACTIVE and LOCATION_MISMATCH always exclude.
+    """
     if _normalized(job.get("application_status") or "new") == "new" and job.get("residency_status") == INELIGIBLE:
         return REVIEW_BUCKET_NEEDS_REVIEW
     fit = classify_job_fit_bucket(job)
     if str(job.get("application_status") or "new").lower() != "new" or fit != REVIEW_BUCKET_RECOMMENDED:
         return fit
     from src.actionability import effective_status
-    return REVIEW_BUCKET_RECOMMENDED if effective_status(job, config=actionability_config, now=now) == "ACTIVE" else REVIEW_BUCKET_NEEDS_REVIEW
+    status = effective_status(job, config=actionability_config, now=now)
+    if status == "ACTIVE" or (status == "UNKNOWN"
+                              and is_link_independent_recommendation(job, actionability_config)):
+        return REVIEW_BUCKET_RECOMMENDED
+    return REVIEW_BUCKET_NEEDS_REVIEW
 
 
 def count_job_review_buckets(

@@ -5,7 +5,7 @@ expectations below are the pre-change values captured from the unmodified code.
 import unittest
 from unittest.mock import patch
 
-from src.ui.job_links import public_job_navigation_url, select_job_open_target
+from src.ui.job_links import MANUAL_LOOKUP_NOTE, public_job_navigation_url, select_job_open_target
 
 OFFICIAL = "https://boards.greenhouse.io/acme/jobs/123"
 RESOLVED = "https://careers.acme.example/jobs/456"
@@ -86,7 +86,7 @@ CASES = [
      "Open original source listing — unverified", GLASSDOOR, AGGREGATOR_NOTE),
     ("aggregator_unusable_source_url", None,
      [job(source="glassdoor", apply_url=""), job(source="glassdoor", apply_url="javascript:void(0)")],
-     "Open original source listing — unverified", None, AGGREGATOR_NOTE),
+     "Open original source listing — unverified", None, AGGREGATOR_NOTE + " " + MANUAL_LOOKUP_NOTE),
     # The corrected state: identity-matched candidate page, official status not FOUND_VERIFIED.
     ("matched_candidate_not_found_verified", None,
      [matched(official_url_status="OFFICIAL_NOT_FOUND"),
@@ -106,13 +106,13 @@ CASES = [
      "Open source page", LINKEDIN, "Official job link status: OFFICIAL_NOT_FOUND."),
     ("official_status_without_source_url", None,
      [job(apply_url="", official_url_status="SEARCH_DEFERRED")],
-     "Open source page", None, "Official job link status: SEARCH_DEFERRED."),
+     "Open source page", None, "Official job link status: SEARCH_DEFERRED. " + MANUAL_LOOKUP_NOTE),
     ("default_source_url", None,
      [job(), matched(identity_confidence=0.1), job(official_url_status="FOUND_VERIFIED")],
      "Open job", LINKEDIN, DEFAULT_NOTE),
     ("default_without_source_url", None,
      [job(apply_url=""), job(apply_url="", official_url_status="FOUND_VERIFIED")],
-     "Open job", None, DEFAULT_NOTE),
+     "Open job", None, DEFAULT_NOTE + " " + MANUAL_LOOKUP_NOTE),
 ]
 
 

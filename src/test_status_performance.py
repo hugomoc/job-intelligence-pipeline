@@ -120,7 +120,9 @@ class SessionTests(unittest.TestCase):
         rows=[sample(str(i),has_current_complete_ai_assessment=True,ai_score=90,recommendation='apply') for i in range(100)]
         with patch('src.actionability.settings',return_value=Settings()) as settings:
             counts=count_job_review_buckets(rows)
-            self.assertEqual(counts['needs_review'],100);self.assertEqual(settings.call_count,1)
+            # P5: unchecked APPLY rows with an accepted FULL_JD are Recommended;
+            # the link-independent path must not re-read the policy either.
+            self.assertEqual(counts['recommended'],100);self.assertEqual(settings.call_count,1)
     def test_baseline_control_flow_count_budget(self):
         # Saved-jobs view before this patch: interrupted click run does not reach
         # Operations. Initial = Jobs + Operations; click = Jobs + second full run.
