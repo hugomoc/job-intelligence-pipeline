@@ -5,7 +5,7 @@ Only exact, trusted posting evidence is checked. No discovery or AI calls.
 from __future__ import annotations
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit, urljoin
 import httpx
@@ -81,6 +81,58 @@ def effective_status(job, config=None, now=None):
              and job.get('official_job_url') == job.get('actionability_official_url')
              and cached_context in contexts)
     return job.get('actionability_status','UNKNOWN') if valid and job.get('actionability_status') in STATUSES else 'UNKNOWN'
+
+EXCLUDING_STATUSES = ('INACTIVE', 'LOCATION_MISMATCH')
+# Evidence key under which an inconclusive check keeps an earlier exclusion.
+PRESERVED_EXCLUSION = 'preserved_exclusion'
+
+
+def _exclusion_record(job, config=None):
+    """The applicable INACTIVE / LOCATION_MISMATCH evidence for this job, or None.
+
+    Either the stored check itself, or an exclusion an inconclusive (UNKNOWN)
+    check preserved in its evidence. It applies only to the current official
+    URL and, for geography, to the current candidate context.
+    """
+    status = job.get('actionability_status')
+    if status in EXCLUDING_STATUSES:
+        record = {'status': status, 'checked_at': job.get('actionability_checked_at'),
+                  'reason': job.get('actionability_reason'),
+                  'posting_key': job.get('actionability_posting_key'),
+                  'official_url': job.get('actionability_official_url'),
+                  'candidate_context': job.get('actionability_candidate_context')}
+    elif status == 'UNKNOWN':
+        try:
+            evidence = json.loads(job.get('actionability_evidence') or '{}')
+        except (TypeError, ValueError):
+            return None
+        record = evidence.get(PRESERVED_EXCLUSION) if isinstance(evidence, dict) else None
+        if not isinstance(record, dict) or record.get('status') not in EXCLUDING_STATUSES:
+            return None
+    else:
+        return None
+    if not job.get('official_job_url') or record.get('official_url') != job.get('official_job_url'):
+        return None
+    if record['status'] == 'LOCATION_MISMATCH':
+        config = config or settings()
+        contexts = {config.context, json.dumps({'country': config.country}, sort_keys=True)}
+        if record.get('candidate_context') not in contexts:
+            return None
+    return record
+
+
+def recorded_exclusion(job, config=None):
+    """A recorded INACTIVE or LOCATION_MISMATCH result for the current official URL.
+
+    Unlike effective_status, this ignores the TTL: closure or geography evidence
+    for the same exact URL keeps excluding a job until a conclusive new check
+    (ACTIVE, INACTIVE or LOCATION_MISMATCH) replaces it. An inconclusive check
+    keeps it (see refresh). A geography result applies only to the same
+    candidate context.
+    """
+    record = _exclusion_record(job, config)
+    return record['status'] if record else ''
+
 
 def _same_activity_posting(original_url, scope, url):
     from src.posting_association import scoped_posting_key
@@ -313,7 +365,7 @@ def activity_check_due(job, config=None, now=None):
 
 def refresh(jobs,connection,client,config=None,now=None):
     config=config or settings();now=now or now_utc()
-    metrics={s:0 for s in STATUSES};metrics.update(candidates=0,checks=0,cache_hits=0,blocked=0,network=0,moved_to_needs_review=0,removed_from_recommended=0,deferred=0,missing_key=0)
+    metrics={s:0 for s in STATUSES};metrics.update(candidates=0,checks=0,cache_hits=0,blocked=0,network=0,moved_to_needs_review=0,removed_from_recommended=0,exclusion_preserved=0,deferred=0,missing_key=0)
     targets=[j for j in jobs if is_fit_recommended(j)]
     def priority(job):
         try: score=float(job.get('ai_score') or 0)
@@ -339,14 +391,25 @@ def refresh(jobs,connection,client,config=None,now=None):
             continue
         if metrics['checks']>=config.batch_size: metrics['deferred']+=1;continue
         value=check_job(job,client,config,now);metrics['checks']+=1;metrics[value.status]+=1
+        # An inconclusive check (network, 429, bot page, unconfirmed identity)
+        # is not evidence that a closed or geographically excluded posting has
+        # changed: keep the applicable exclusion with the new check's evidence.
+        prior = _exclusion_record(job, config) if value.status == 'UNKNOWN' else None
+        if prior:
+            value = replace(value, reason=f"{value.reason}; earlier {prior['status']} result still applies",
+                            evidence=dict(value.evidence, **{PRESERVED_EXCLUSION: prior}))
+            metrics['exclusion_preserved'] += 1
         checked_keys.add(scope)
         metrics['blocked']+=value.evidence.get('error_category')=='blocked';metrics['network']+=value.evidence.get('error_category')=='network'
-        metrics['moved_to_needs_review']+=value.status=='UNKNOWN';metrics['removed_from_recommended']+=value.status in ('INACTIVE','LOCATION_MISMATCH')
+        metrics['removed_from_recommended']+=value.status in ('INACTIVE','LOCATION_MISMATCH')
         fields=(job['record_key'],value.status,value.checked_at,value.reason,value.posting_key,value.official_url,value.candidate_context,json.dumps(value.evidence))
         connection.execute(SCHEMA)
         connection.execute('INSERT OR REPLACE INTO job_actionability VALUES (?, ?, ?, ?, ?, ?, ?, ?)',fields)
         names=('record_key','actionability_status','actionability_checked_at','actionability_reason','actionability_posting_key','actionability_official_url','actionability_candidate_context','actionability_evidence')
         job.update(dict(zip(names,fields)))
+        # An inconclusive check no longer demotes an APPLY job with an accepted description.
+        from src.ui.job_visibility import is_link_independent_recommendation
+        metrics['moved_to_needs_review']+=value.status=='UNKNOWN' and not is_link_independent_recommendation(job,config)
     return metrics
 
 def refresh_daily(jobs):

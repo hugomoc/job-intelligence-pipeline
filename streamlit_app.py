@@ -47,7 +47,7 @@ from src.ui.job_recommendation_service import (
     prepare_resume_upload,
     process_resume_upload,
 )
-from src.ui.job_links import select_job_open_target
+from src.ui.job_links import MANUAL_LOOKUP_REQUIRED, select_job_open_target
 from src.ui.job_pipeline_state import derive_job_pipeline_state, with_scoring_queue_membership
 from src.ui.job_visibility import (
     REVIEW_BUCKET_LOW_FIT,
@@ -484,6 +484,8 @@ def render_job_listing(job: dict, similar_role=None) -> None:
             with open_action:
                 if open_target.url:
                     st.link_button(open_target.label, open_target.url, width="stretch")
+                else:
+                    st.caption(MANUAL_LOOKUP_REQUIRED)
             if application_status == "new":
                 with apply_action:
                     st.button(
@@ -553,8 +555,8 @@ def render_job_listing(job: dict, similar_role=None) -> None:
         if open_target.note:
             notes.append(open_target.note)
         if card_state == JOB_STATE_UNVERIFIED_SCORED:
-            notes.append("Unverified posting: this assessment is not a confirmed-active "
-                         "application recommendation")
+            notes.append("Unverified posting: the fit assessment stands, but the employer "
+                         "link and current activity are not confirmed")
         if job.get("has_incomplete_description"):
             word_count = job.get("description_word_count")
             notes.append(
@@ -1283,7 +1285,7 @@ with jobs_tab:
                         f"{key}: {value}" for key, value in actionability_metrics.items()))
                 except Exception:
                     invalidate_data(st.session_state, "actionability error; possible partial writes")
-                    st.warning("Current posting checks could not complete. Unchecked jobs remain in Needs review.")
+                    st.warning("Current posting checks could not complete. Unchecked jobs keep their current review bucket.")
 
     with preserve_workflow_on_error("jobs_display"):
         from src.actionability import now_utc, settings
@@ -1420,10 +1422,11 @@ with jobs_tab:
             index=0,
             help=(
                 "All relevant (default) shows every relevant discovered job from every "
-                "source, verified or not. Recommended shows scored, verified, currently "
-                "active jobs worth applying to. Needs review shows jobs awaiting a "
-                "description, score or verification. Low fit keeps AI rejections and weak "
-                "title matches. All also includes Low fit."
+                "source, verified or not. Recommended shows scored jobs worth applying to: "
+                "APPLY jobs with a complete, accepted description (official link verified "
+                "or not) and other good fits whose verified posting is currently active. "
+                "Needs review shows jobs awaiting a description, score or verification. "
+                "Low fit keeps AI rejections and weak title matches. All also includes Low fit."
             ),
         )
 

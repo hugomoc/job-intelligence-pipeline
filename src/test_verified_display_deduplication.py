@@ -346,7 +346,9 @@ class VerifiedDisplayTests(unittest.TestCase):
         self.assertEqual(metrics['reviewable_jobs'], 30)
         self.assertEqual(metrics['full_jd'], 30)
         self.assertEqual(metrics['ai_scored'], 30)
-        self.assertEqual(count_job_review_buckets(displayed)['needs_review'], 30)
+        # P5: unchecked APPLY openings with an accepted FULL_JD are Recommended.
+        self.assertEqual(count_job_review_buckets(displayed),
+                         {'recommended': 30, 'needs_review': 0, 'low_fit': 0})
         page = paginate_items(displayed, 2, 25)
         self.assertEqual((page.total_items,page.total_pages,len(page.items)), (30,2,5))
 
@@ -369,6 +371,8 @@ class VerifiedDisplayTests(unittest.TestCase):
                 elif kind == 'skip':
                     row.update(ai_score=49, recommendation='skip',
                                fit_priority_label='Low')
+                else:  # An unchecked REVIEW fit still waits in Needs review.
+                    row.update(ai_score=72, recommendation='review', confidence='medium')
                 rows.append(row)
         displayed = prepare_job_display(rows)
         self.assertEqual(len(displayed),3)

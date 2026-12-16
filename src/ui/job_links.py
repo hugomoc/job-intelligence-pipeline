@@ -85,12 +85,20 @@ def public_job_navigation_url(url: str | None) -> str | None:
     return f"https://{public_host}/{board}/jobs/{job_id}"
 
 
+MANUAL_LOOKUP_REQUIRED = "Manual application lookup required"
+MANUAL_LOOKUP_NOTE = ("No usable application link is stored for this job; "
+                      "look up the employer's posting manually.")
+
+
 def select_job_open_target(job: dict[str, Any]) -> JobOpenTarget:
     target = _select_job_open_target(job)
     if protected_ziprecruiter_url(target.url):
-        return JobOpenTarget("Employer link pending", None,
+        target = JobOpenTarget("Employer link pending", None,
             "The ZipRecruiter alert link is reserved for identifying the email card.")
-    if target.url and residency_restriction(job):
+    if not target.url:
+        # The fit recommendation stands; only the destination is missing.
+        return replace(target, note=" ".join(filter(None, (target.note, MANUAL_LOOKUP_NOTE))))
+    if residency_restriction(job):
         target = replace(target, label="Inspect posting")
     return replace(target, url=public_job_navigation_url(target.url))
 

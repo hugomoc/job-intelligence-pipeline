@@ -689,9 +689,14 @@ def test_daily_plan_applies_and_reports_the_policy_skip_cooldown(path, label):
         assert selected[0]["needs_official_resolution"] is (path != "description")
 
 
-def test_zero_attempt_count_with_persisted_policy_skip_is_a_prior_attempt():
+def test_zero_attempt_count_with_persisted_policy_skip_is_a_prior_attempt(monkeypatch):
     from src.targeted_enrichment import first_attempt, select_targeted_retries
 
+    # select_targeted_retries has no clock argument, so its cooldown cutoff
+    # defaults to the wall clock. Evaluate the real cutoff at this test's
+    # reference time instead (the cooldown arithmetic is unchanged).
+    cutoff = enrich_jobs.official_retry_cutoff
+    monkeypatch.setattr(enrich_jobs, "official_retry_cutoff", lambda now=None: cutoff(now or NOW))
     record = _policy_skipped("combined", NOW)
     assert not first_attempt(record)
     assert enrich_jobs.summarize_enrichment_queue([record])["previously_attempted"] == 1

@@ -1,9 +1,21 @@
 # Current actionability
 
-Fit and current application eligibility are separate. A current complete AI
-assessment first passes the existing fit rules. Only fresh ACTIVE results allow
-new jobs into Recommended. INACTIVE, LOCATION_MISMATCH and UNKNOWN are visible in
-Needs review with their fit scores preserved. Applied/Removed history is unchanged.
+Fit, description integrity and application-link verification are separate. A
+current complete AI assessment first passes the existing fit rules. A fresh ACTIVE
+result admits a new job to Recommended. Without one (UNKNOWN: no verified official
+link, no fresh check, or an inconclusive check), a new APPLY job is still
+Recommended when its current description is an accepted FULL_JD (existing
+completeness rules, no identity-rejected enrichment, no contested posting identity,
+no disputed application status); its link is labelled by what it is (verified
+official, matched posting (not verified), original source, or manual lookup
+required). Other UNKNOWN jobs, including REVIEW, wait in Needs review. INACTIVE and
+LOCATION_MISMATCH always exclude, and a recorded INACTIVE or LOCATION_MISMATCH for
+the same official URL (and candidate context) keeps excluding after its TTL until a
+conclusive new check (ACTIVE, INACTIVE or LOCATION_MISMATCH) replaces it. An
+inconclusive (UNKNOWN) check, such as a network failure, HTTP 429 or an unconfirmed
+page, is stored as usual but keeps the applicable exclusion in its evidence
+(`preserved_exclusion`); the `exclusion_preserved` metric counts these. Residency-ineligible new jobs stay in Needs review. Fit
+scores are preserved. Applied/Removed history is unchanged.
 
 Successful Streamlit Score jobs and Score unscored jobs workflows (including the
 combined Ingest → Enrich → Score daily workflow) automatically check up to 25 serious
