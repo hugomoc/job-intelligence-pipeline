@@ -79,7 +79,12 @@ class FitIndependentOfLinkTests(unittest.TestCase):
     def test_verified_official_active_link_remains_actionable(self):
         job = checked(verified(), "ACTIVE")
         self.assertEqual(bucket(job), REVIEW_BUCKET_RECOMMENDED)
-        target = select_job_open_target(job)
+        from unittest.mock import patch
+
+        with patch("src.actionability.now_utc", return_value=NOW), \
+             patch("src.actionability.settings", return_value=CONFIG):
+            target = select_job_open_target(job)
+
         self.assertEqual((target.label, target.url), ("Open official job", OFFICIAL))
         self.assertEqual(target.note, "Verified official employer/ATS posting.")
 
