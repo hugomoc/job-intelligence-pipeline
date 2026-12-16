@@ -35,6 +35,7 @@ from src.enrichment.job_description import (
 )
 from src.enrichment.job_identity import (
     JobIdentityValidation,
+    geographic_compatibility,
     location_compatibility,
     normalize_company_name,
     validate_job_identity,
@@ -719,6 +720,12 @@ def registry_company_agrees(job, result) -> bool:
     return bool(aliases) and ats_company_agrees(job.get("company_name"), result, aliases)
 
 
+def is_resolved_posting_url(url: str | None) -> bool:
+    """An ATS-hosted or known official posting, not a job board or aggregator page."""
+    from src.verified_posting_identity import is_ats_hosted_posting
+    return bool(url) and (is_ats_hosted_posting(url) or is_known_official_or_ats_url(url))
+
+
 def validate_enrichment_identity(
     job: dict[str, Any],
     result: JobDescriptionResult,
@@ -771,6 +778,9 @@ def validate_enrichment_identity(
         original_location=job.get("location"),
         resolved_location=result.resolved_location,
         resolved_location_source=result.resolved_location_source,
+        # Location statements count only as RESOLVED employer-posting evidence,
+        # never from the alert's own source or aggregator page.
+        resolved_description=(result.description if is_resolved_posting_url(result.final_url) else None),
         **trusted_identity_proof(job, result),
     )
 
@@ -2856,6 +2866,7 @@ def _validate_official_identity_for_save(
 
     # Recompute only from resolved posting metadata, never discovery hints or
     # the original employer/title substituted for missing resolved fields.
+    fetched = resolution.description_result or result
     validation = validate_job_identity(
         company_aliases=registry_alias_keys(job, resolution.resolved_company),
         original_title=job.get("title"),
@@ -2870,6 +2881,7 @@ def _validate_official_identity_for_save(
         ),
         trusted_original_posting_key=scoped_original_identity_key(job, url),
         resolved_posting_key=key,
+        resolved_description=fetched.description if fetched.status == "enriched" else None,
     )
     if not validation.accepted:
         raise ValueError("Verified official identity lacks acceptable independent evidence: "
@@ -2897,6 +2909,16 @@ def _validate_matched_posting_for_save(
         raise ValueError("A matched posting requires a specific ATS-hosted posting URL")
     if not registry_company_agrees(job, fetched):
         raise ValueError("A matched posting requires exact agreement with the ATS-reported company")
+    # Geography alone never establishes a match, but an explicit conflict with the
+    # original, or contradictory evidence in the fetched posting itself, prevents one.
+    geography, geography_reason = geographic_compatibility(
+        job.get("location"), fetched.resolved_location, fetched.resolved_location_source,
+        fetched.description)
+    if geography == "mismatch":
+        raise ValueError("A matched posting cannot conflict with the original posting geography: "
+                         + geography_reason)
+    if geography == "disputed":
+        raise ValueError("A matched posting requires undisputed posting geography: " + geography_reason)
     validations = [v for v in (identity_validation, resolution.identity_validation) if v is not None]
     if not validations or any(not v.accepted for v in validations):
         raise ValueError("Rejected identity cannot persist a matched posting")

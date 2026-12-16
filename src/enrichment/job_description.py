@@ -395,6 +395,30 @@ def organization_name(value: Any) -> str | None:
     return html_fragment_to_text(value) or None
 
 
+# schema.org addressCountry / applicantLocationRequirements carry ISO 3166
+# codes; these collide with US state codes ("CA" is Canada, not California), so
+# a bare code is spelled out. Other values are unchanged.
+ISO_COUNTRY_CODES_COLLIDING_WITH_US_STATES = {
+    "AL": "Albania", "AR": "Argentina", "AZ": "Azerbaijan", "CA": "Canada", "CO": "Colombia",
+    "DE": "Germany", "GA": "Gabon", "ID": "Indonesia", "IL": "Israel", "IN": "India",
+    "KY": "Cayman Islands", "LA": "Laos", "MA": "Morocco", "MD": "Moldova", "ME": "Montenegro",
+    "MN": "Mongolia", "MS": "Montserrat", "MT": "Malta", "NC": "New Caledonia", "NE": "Niger",
+    "PA": "Panama", "SC": "Seychelles", "SD": "Sudan", "TN": "Tunisia", "VA": "Vatican City",
+    "CAN": "Canada", "IND": "India", "DEU": "Germany",
+}
+
+
+def country_text(value: Any) -> str | None:
+    """A schema.org country value (text, Country or Place), ISO codes spelled out."""
+    if isinstance(value, dict):
+        value = value.get("name") or value.get("address")
+        if isinstance(value, dict):
+            return location_text({"address": value})
+    text = html_fragment_to_text(str(value)) if value is not None else ""
+    text = (text or "").strip()
+    return ISO_COUNTRY_CODES_COLLIDING_WITH_US_STATES.get(text.upper(), text) or None
+
+
 def location_text(value: Any) -> str | None:
     if isinstance(value, list):
         pieces = [
@@ -413,7 +437,7 @@ def location_text(value: Any) -> str | None:
         pieces = [
             address.get("addressLocality"),
             address.get("addressRegion"),
-            address.get("addressCountry"),
+            country_text(address.get("addressCountry")),
         ]
 
         return ", ".join(str(piece) for piece in pieces if piece) or None
@@ -490,7 +514,7 @@ def extract_json_ld_job_metadata(
             requirements = [requirements]
         if not isinstance(requirements, list):
             requirements = []
-        countries = [location_text(item) for item in requirements]
+        countries = [country_text(item) for item in requirements]
         countries = [country for country in countries if country]
         remote = str(node.get("jobLocationType") or "").upper() == "TELECOMMUTE"
         extra_location = ("Remote" if remote else "")

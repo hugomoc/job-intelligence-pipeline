@@ -1008,6 +1008,7 @@ def validate_candidate_result(
         resolved_company=result.resolved_company,
         resolved_location=result.resolved_location,
         resolved_location_source=result.resolved_location_source,
+        resolved_description=result.description,
         company_aliases=snapshot_aliases(job),
         **identity_proof,
     )
@@ -1148,10 +1149,7 @@ def choose_verified_candidate(
                 official_url_source=best.candidate.source,
                 official_url_resolved_at=now_utc(),
                 official_url_confidence=best.validation.confidence,
-                official_url_validation_reason=(
-                    "multiple verified official candidates were too close "
-                    "to choose safely"
-                ),
+                official_url_validation_reason=_ambiguity_reason([best, *close]),
                 resolved_title=best.result.resolved_title,
                 resolved_company=best.result.resolved_company,
                 resolved_location=best.result.resolved_location,
@@ -1195,6 +1193,19 @@ def choose_verified_candidate(
                                "registry" if (best.candidate.employer_provenance or {}).get("basis")
                                == REGISTRY_BASIS else "chain"),
     )
+
+
+def _ambiguity_reason(contenders):
+    """Describe tied candidates by what they established: a matched posting
+    without attested employer ownership is not a verified official candidate."""
+    eligible = sum(1 for item in contenders if item.official_eligible)
+    if eligible == len(contenders):
+        return "multiple verified official candidates were too close to choose safely"
+    if not eligible:
+        return ("multiple matched postings were too close to choose safely; "
+                "employer ownership not independently established for any of them")
+    return ("multiple identity-matched candidates were too close to choose safely; "
+            "not all are verified official postings")
 
 
 def _record_ranking(job, route, ranked, gap, outcome, comparison):
@@ -1444,6 +1455,7 @@ def _resolve_from_candidates(
                     resolved_company=result.resolved_company,
                     resolved_location=result.resolved_location,
                     resolved_location_source=result.resolved_location_source,
+                    resolved_description=result.description,
                     **trusted_identity_proof(job, result),
                 )
                 last_rejection_reason = validation.reason
