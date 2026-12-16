@@ -41,7 +41,7 @@ from src.enrichment.job_description import (
     policy_skipped_result,
 )
 from src.enrichment.retrieval_policy import (
-    POLICY_SKIPPED, blocked_destination, protect_http_client, protected_alert_url,
+    POLICY_SKIPPED, blocked_destination, classify_blocked_destination, protect_http_client, protected_alert_url,
     protected_ziprecruiter_url, redact_protected_url,
     skipped_destination_may_be_posting,
 )
@@ -679,8 +679,8 @@ def search_candidates(
 async def fetch_dynamic_job_description_async(
     url: str,
 ) -> JobDescriptionResult:
-    if destination := blocked_destination(url):
-        return policy_skipped_result(url, destination)
+    if blocked := classify_blocked_destination(url):
+        return policy_skipped_result(url, *blocked)
     async with PlaywrightClient(timeout_ms=20_000) as browser:
         page = await browser.new_page()
         try:
@@ -691,7 +691,8 @@ async def fetch_dynamic_job_description_async(
             )
         except Exception:
             if browser.blocked_document_url:
-                return policy_skipped_result(url, browser.blocked_document_url)
+                return policy_skipped_result(url, browser.blocked_document_url,
+                                             getattr(browser, "blocked_document_kind", None))
             raise
 
         try:

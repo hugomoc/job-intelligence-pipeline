@@ -126,14 +126,20 @@ class JobDescriptionResult:
     company_evidence_conflict: bool = False
 
 
-def policy_skipped_result(url: str, destination: str) -> JobDescriptionResult:
+def policy_skipped_result(url: str, destination: str, kind: str | None = None) -> JobDescriptionResult:
+    """``kind`` is the protection kind decided from the original URL by the
+    retrieval guard (never re-derived from the redacted ``destination``)."""
     from src.enrichment.retrieval_policy import POLICY_SKIPPED, redact_protected_url
 
+    # An application form or sign-in page is recorded as such (no request was
+    # sent; nothing is concluded about the posting), not as an HTTP error.
     return JobDescriptionResult(
         requested_url=redact_protected_url(url), final_url=destination,
         status=POLICY_SKIPPED, http_status=None, extraction_method=None,
-        description="", word_count=0, error_message=f"Retrieval skipped by policy: {destination}",
-        access_signal=POLICY_SKIPPED,
+        description="", word_count=0,
+        error_message=(f"Automated retrieval not permitted ({kind.replace('_', ' ')}): {destination}"
+                       if kind else f"Retrieval skipped by policy: {destination}"),
+        access_signal=f"{POLICY_SKIPPED}:{kind}" if kind else POLICY_SKIPPED,
     )
 
 
@@ -1046,7 +1052,7 @@ def fetch_job_description(
         return deferred_result(url, skip)
 
     except RetrievalPolicySkip as skip:
-        return policy_skipped_result(url, skip.destination)
+        return policy_skipped_result(url, skip.destination, skip.kind)
 
     except httpx.TimeoutException:
         return JobDescriptionResult(
