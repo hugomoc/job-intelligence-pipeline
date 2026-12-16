@@ -256,6 +256,51 @@ def location_compatibility(original, resolved, source):
     return "mismatch", "authoritative geography conflicts with every location alternative"
 
 
+# Country names (not two-letter codes, which collide with US state codes; ISO
+# codes from structured fields are spelled out at extraction). England,
+# Scotland and Wales exclude the US/Australian regions that contain them.
+_COUNTRY_PATTERNS = {
+    "US": r"\b(united states(?: of america)?|usa|us|u s a?)\b",
+    "GB": (r"\b(united kingdom|great britain|gb|uk|u k|scotland|northern ireland)\b"
+           r"|(?<!new )\bengland\b|(?<!south )\bwales\b"),
+    "CA": r"\bcanada\b", "AU": r"\baustralia\b",
+    "HK": r"\bhong kong\b",
+    "MX": r"(?<!new )\bmexico\b",
+    "IE": r"(?<!northern )\bireland\b", "DE": r"\bgermany\b", "FR": r"\bfrance\b",
+    "NL": r"\bnetherlands\b", "ES": r"\bspain\b", "PT": r"\bportugal\b", "PL": r"\bpoland\b",
+    "IN": r"\bindia\b", "BR": r"\bbrazil\b", "AR": r"\bargentina\b", "CO": r"\bcolombia\b",
+    "PH": r"\bphilippines\b", "SG": r"\bsingapore\b", "NZ": r"\bnew zealand\b", "IL": r"\bisrael\b",
+}
+
+
+def _geography(text, city_state=None):
+    raw = str(text)
+    folded = unicodedata.normalize("NFKD", raw.casefold())
+    plain = "".join(char for char in folded if not unicodedata.combining(char))
+    normalized = re.sub(r"[^a-z0-9]+", " ", plain).strip()
+    countries = {code for code, pattern in _COUNTRY_PATTERNS.items() if re.search(pattern, normalized)}
+    if re.search(r"(?:^|[,;/()]|\s-\s)\s*MX\s*(?=$|[,;/()])", raw):
+        countries.add("MX")
+    regions = {city_state[1]} if city_state else {
+        code for code, name in US_REGIONS.items()
+        # Two-letter regions must be comma-delimited, avoiding ordinary words.
+        if re.search(r"(?:^|,)\s*" + code + r"(?:\s*(?:[,;/()]|$))", raw)
+        or re.search(r"\b" + name + r"\b", normalized)
+    }
+    if regions:
+        countries.add("US")
+    remote = bool(re.search(r"\bremote\b", normalized))
+    return countries, regions, remote
+
+
+def _countries(text) -> set[str]:
+    """Countries named or implied (US states) by any location alternative."""
+    countries: set[str] = set()
+    for option in _LOCATION_SEPARATOR.split(str(text or "")):
+        countries |= _geography(option, _city_state(option))[0]
+    return countries
+
+
 def _compare_location_options(original, resolved):
     original_city, resolved_city = _city_state(original), _city_state(resolved)
     # Unsupported alternative formats do not reliably bind each city to its
@@ -264,36 +309,8 @@ def _compare_location_options(original, resolved):
            for text, pair in ((original, original_city), (resolved, resolved_city))):
         return "unknown", "location alternatives cannot be safely separated"
 
-    def geography(text, city_state):
-        raw = str(text)
-        folded = unicodedata.normalize("NFKD", raw.casefold())
-        plain = "".join(char for char in folded if not unicodedata.combining(char))
-        normalized = re.sub(r"[^a-z0-9]+", " ", plain).strip()
-        countries = set()
-        for code, pattern in {
-            "US": r"\b(united states(?: of america)?|usa|us|u s a?)\b",
-            "GB": r"\b(united kingdom|great britain|gb|uk|u k)\b",
-            "CA": r"\bcanada\b", "AU": r"\baustralia\b",
-            "HK": r"\bhong kong\b",
-            "MX": r"(?<!new )\bmexico\b",
-        }.items():
-            if re.search(pattern, normalized):
-                countries.add(code)
-        if re.search(r"(?:^|[,;/()]|\s-\s)\s*MX\s*(?=$|[,;/()])", raw):
-            countries.add("MX")
-        regions = {city_state[1]} if city_state else {
-            code for code, name in US_REGIONS.items()
-            # Two-letter regions must be comma-delimited, avoiding ordinary words.
-            if re.search(r"(?:^|,)\s*" + code + r"(?:\s*(?:[,;/()]|$))", raw)
-            or re.search(r"\b" + name + r"\b", normalized)
-        }
-        if regions:
-            countries.add("US")
-        remote = bool(re.search(r"\bremote\b", normalized))
-        return countries, regions, remote
-
-    oc, os, remote_original = geography(original, original_city)
-    rc, rs, remote_resolved = geography(resolved, resolved_city)
+    oc, os, remote_original = _geography(original, original_city)
+    rc, rs, remote_resolved = _geography(resolved, resolved_city)
     if oc and rc and not oc.intersection(rc):
         return "mismatch", "authoritative country conflicts with original posting geography"
     if remote_original and not oc:
@@ -317,6 +334,124 @@ def _compare_location_options(original, resolved):
     return "unknown", "insufficient geographic scope to establish compatibility"
 
 
+# Explicit location/eligibility statements in the resolved posting's own text.
+# Each requires a job-scoped subject or a labelled field; employer offices,
+# headquarters, benefits and other incidental country mentions do not match.
+_PLACE = r"(?P<place>.{2,120})"
+_LOCATION_STATEMENTS = tuple(re.compile(pattern, re.I) for pattern in (
+    # "open to candidates residing in Canada", "available to applicants in the US or Canada"
+    r"\b(?:open|available|limited|restricted)\s+(?:only\s+)?to\s+(?:candidates|applicants|"
+    r"individuals|people|residents|those|anyone|talent)\s+(?:who\s+(?:reside|live|are\s+(?:based|"
+    r"located|living|residing))\s+|(?:residing|located|based|living)\s+)?(?:in|within)\s+" + _PLACE,
+    # "candidates must reside in the UK", "you must be based in Canada"
+    r"\b(?:candidates|applicants|you)\s+must\s+(?:currently\s+)?(?:reside|live|be\s+(?:located|"
+    r"based|residing|living))\s+(?:in|within)\s+" + _PLACE,
+    # "This role is based in the UK", "The position is remote within Canada"
+    r"\b(?:this|the)\s+(?:role|position|job|opportunity)\s+is\s+(?:an?\s+)?(?:fully\s+|100%\s+)?"
+    r"(?:(?:remote|hybrid)\s+)?(?:(?:role|position)\s+)?(?:based|located|remote|open)\s+"
+    r"(?:in|within|across)\s+" + _PLACE,
+    # "a UK-based role", "Canada-based Senior Data Engineer" (not "UK-based company")
+    r"\b(?P<place>united\s+states|united\s+kingdom|new\s+zealand|[a-z]+)[ -]based\s+(?:(?:remote|"
+    r"hybrid|full[- ]time|senior|lead|staff|principal)\s+)*(?:role|position|job|opportunity|"
+    r"candidates?|applicants?|hire|contractor|(?:\w+\s+){0,2}(?:engineer|developer|analyst|"
+    r"scientist|architect))\b",
+    # A labelled posting field line: "Location: Remote (UK)" (not "Office location: ...")
+    r"^\s*(?:job\s+)?locations?\s*[:–-]\s*" + _PLACE,
+))
+# A place ends where a new clause starts ("... in Canada and must travel to New York",
+# "... in the UK supporting customers in the US").
+_PLACE_END = re.compile(r"\b(?:who|with|for|while|where|to|and\s+(?:must|will|be|are|is|able|willing|"
+                        r"have|has|travel|commute|work)|support\w*|serv\w*|work\w*|join\w*|help\w*|"
+                        r"partner\w*|collaborat\w*|travel\w*|commut\w*|report\w*)\b", re.I)
+# Alternatives inside a place: "the US, Canada or Mexico", "Remote - US", "Austin, TX".
+_PLACE_ALTERNATIVE = re.compile(r"\s*(?:,\s*(?:and|or)\b|,|;|/|&|\s[-–—]\s|[–—]|"
+                                r"\band\b|\bor\b)\s*", re.I)
+_US_REGION_NAME = re.compile(r"(?:" + "|".join(US_REGIONS.values()) + r")\b")
+_STATEMENT_NEGATION = re.compile(r"\b(?:not|cannot|can't|unable|excluding|except|outside)\b", re.I)
+
+
+def _names_place_first(text):
+    """True when ``text`` starts with a country or a US state name or code."""
+    if re.match(r"[A-Z]{2}\b", text) and text[:2] in US_REGIONS:
+        return True
+    folded = unicodedata.normalize("NFKD", text.casefold())
+    plain = re.sub(r"[^a-z0-9]+", " ", "".join(c for c in folded if not unicodedata.combining(c))).strip()
+    return bool(_US_REGION_NAME.match(plain)) or any(
+        re.match("(?:" + pattern + ")", plain) for pattern in _COUNTRY_PATTERNS.values())
+
+
+def _statement_countries(place):
+    """Countries a statement's place names, excluding trailing incidental text.
+
+    The lowercase pronoun "us" is not the country ("join us today"). After the
+    first alternative, each further alternative must itself start with a
+    country or US state ("the US or the UK"); otherwise the place has ended
+    ("the UK and supports customers in California").
+    """
+    place = re.sub(r"\bus\b", " ", _PLACE_END.split(place, 1)[0])
+    countries: set[str] = set()
+    for index, part in enumerate(_PLACE_ALTERNATIVE.split(place)):
+        part = re.sub(r"^(?:the|either)\s+", "", part.strip(), flags=re.I)
+        if not part:
+            continue
+        if index and not _names_place_first(part):
+            break
+        countries |= _countries(part)
+    return countries
+
+
+def posting_location_statement(description: str | None) -> set[str]:
+    """Countries an explicit statement in the posting restricts the job to.
+
+    Empty when the posting makes no such statement (unknown, not a match).
+    Negated statements ("not open to candidates in Canada") are ignored.
+    """
+    text = re.sub(r"\bU\.\s?S\.(?:\s?A\.)?", "US", str(description or ""))
+    text = re.sub(r"\bU\.\s?K\.", "UK", text)
+    countries: set[str] = set()
+    for segment in re.split(r"[.!?;\n]+", text):
+        if _STATEMENT_NEGATION.search(segment):
+            continue
+        for pattern in _LOCATION_STATEMENTS:
+            for match in pattern.finditer(segment):
+                countries |= _statement_countries(match["place"])
+    return countries
+
+
+def geographic_compatibility(original, resolved, source, description=None):
+    """``location_compatibility`` plus explicit location statements in the posting.
+
+    The original alert's geography is compared with the RESOLVED posting's own
+    evidence: structured authoritative fields, then explicit statements in its
+    text. A statement can veto a conflicting country, or establish country
+    compatibility when structured fields give no country. A bare Remote alert
+    has no country, so it is never compared.
+
+    ``disputed``: the posting's structured country and its explicit statement
+    contradict each other. Neither source is preferred and nothing is concluded
+    about the job itself; the candidate simply cannot be associated
+    automatically. Missing evidence is ``unknown``, never ``disputed``.
+    """
+    status, reason = location_compatibility(original, resolved, source)
+    statement = posting_location_statement(description)
+    if status == "mismatch" or not statement:
+        return status, reason
+    structured = _countries(resolved) if source in AUTHORITATIVE_LOCATION_SOURCES and resolved else set()
+    listed = ", ".join(sorted(statement))
+    if structured and not structured & statement:
+        return "disputed", (f"structured location ({', '.join(sorted(structured))}) contradicts posting "
+                            f"location statement ({listed}); geographic identity disputed")
+    original_countries = _countries(original)
+    if not original_countries:
+        return status, reason
+    if not original_countries & statement:
+        return "mismatch", (f"posting location statement limits the role to {listed}, "
+                            "conflicting with original posting geography")
+    if not structured:
+        return "compatible", f"posting location statement ({listed}) includes original posting country"
+    return status, reason
+
+
 def validate_job_identity(
     original_title: str | None,
     original_company: str | None,
@@ -328,13 +463,17 @@ def validate_job_identity(
     trusted_original_posting_key: str | None = None,
     resolved_posting_key: str | None = None,
     company_aliases=(),
+    resolved_description: str | None = None,
 ) -> JobIdentityValidation:
     """``company_aliases``: normalized aliases INDEPENDENTLY established for the
     original employer (P1c-2 registry). An exact alias satisfies the company
     component only; title, location and other checks and the general company
-    similarity threshold are unchanged. Never fuzzy."""
-    location_status, location_reason = location_compatibility(
-        original_location, resolved_location, resolved_location_source
+    similarity threshold are unchanged. Never fuzzy.
+
+    ``resolved_description``: the resolved posting's own text, read only for
+    explicit location statements (``geographic_compatibility``)."""
+    location_status, location_reason = geographic_compatibility(
+        original_location, resolved_location, resolved_location_source, resolved_description
     )
 
     normalized_original_title = normalize_job_title(original_title)
@@ -427,6 +566,10 @@ def validate_job_identity(
     if location_status == "mismatch":
         accepted = False
         reasons.append("location mismatch: " + location_reason)
+    elif location_status == "disputed":
+        # Not a conclusion about the job: only automatic association is withheld.
+        accepted = False
+        reasons.append("location disputed: " + location_reason)
 
     if accepted:
         reason = ("identity accepted" if company_available else

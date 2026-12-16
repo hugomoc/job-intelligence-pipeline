@@ -159,7 +159,8 @@ def match_details(validation):
         "confidence": validation.confidence, "title_similarity": title, "company_similarity": company,
         "title_check": "unavailable" if title is None else "failed" if "title mismatch" in reason else "passed",
         "company_check": "unavailable" if company is None else "failed" if "company mismatch" in reason else "passed",
-        "location_check": {"compatible": "passed", "mismatch": "failed"}.get(location, "unavailable"),
+        "location_check": {"compatible": "passed", "mismatch": "failed",
+                           "disputed": "disputed"}.get(location, "unavailable"),
         "occupation_check": ("unavailable" if validation.occupation_match is None else "passed"
                              if validation.occupation_match else "failed"),
     }

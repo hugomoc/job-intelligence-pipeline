@@ -178,7 +178,10 @@ def test_candidates_record_actual_validations_and_ranking_without_changing_selec
     expected = evaluate_candidates(monkeypatch, None, pages)
     assert evaluate_candidates(monkeypatch, recording, pages) == expected
     assert expected[0] == resolver.OFFICIAL_AMBIGUOUS
-    assert "multiple verified official candidates" in expected[2]
+    # P7: neither tied candidate is official-eligible (asserted below), so the
+    # reason must not call them verified official candidates.
+    assert expected[2].startswith("multiple matched postings were too close to choose safely")
+    assert "verified official" not in expected[2]
     details = [event["detail"] for event in recording.diagnostics]
     candidate = next(row for row in details if row["kind"] == "Candidate")
     assert candidate["exact_id"] == "not evaluated"
