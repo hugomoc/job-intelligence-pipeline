@@ -99,28 +99,93 @@ def redact_protected_urls_in_text(text):
     )
 
 
-def blocked_destination(value):
+# Application forms and sign-in pages are for a person, never for automated
+# retrieval (checked on every redirect hop by the request hook). Narrow on
+# purpose: a bare "apply" or "application" segment followed by more path is a
+# public job page on some ATSs (JazzHR /apply/<id>/<title>, its /apply
+# listing), so only explicit form routes are matched. The application-form
+# rule is the one reviewed after the CareerPlug /jobs/<id>/apps/new redirect.
+_APPLICATION_FORM_PATH = re.compile(
+    r"(?:^|/)(?:apps?|applications?|applicants?|candidates?|job[-_]?applications?)/(?:new|create|start|form)(?:/|$)"
+    r"|(?:^|/)(?:easy-?apply|quick-?apply|apply[-_]?now|applynow|job[-_]?apply|jobapply|"
+    r"application[-_]?form|applicationform|apply[-_]?manually|applymanually|autofill-?with-?resume|"
+    r"autofillwithresume|use-?my-?last-?application|usemylastapplication)(?:/|$)")
+# Supported ATSs whose application form is a fixed route under the posting
+# (host-scoped: a trailing "apply" elsewhere is not assumed to be a form).
+_ATS_FORM_ROUTES = (
+    ("lever.co", re.compile(r"^/[^/]+/[0-9a-f-]{36}/apply$")),
+    ("ashbyhq.com", re.compile(r"^/[^/]+/[0-9a-f-]{36}/application$")),
+)
+_AUTHENTICATION_PATH = re.compile(
+    r"(?:^|/)(?:login|log-in|logon|signin|sign-in|sign_in|signon|sign-on|authenticate|authorize|"
+    r"oauth2?|sso|saml)(?:/|$)")
+_AUTHENTICATION_HOST_LABELS = frozenset({"login", "auth", "sso", "signin", "idp"})
+_APPLICATION_QUERY_KEYS = frozenset({"mode", "step"})
+APPLICATION_FORM = "application_form"
+AUTHENTICATION = "authentication"
+
+
+def protected_application_destination(value):
+    """(kind, destination) for an application form or sign-in page, else None.
+
+    The destination is host and normalized path only (no query or tokens).
+    A user may still open such a link manually; only automated retrieval is
+    refused. Percent-encoding is decoded before matching.
+    """
+    host, path, query = _url_parts(value)
+    if not host:
+        return None
+    path = posixpath.normpath("/" + unquote(path).lstrip("/")).casefold()
+    destination = f"https://{host}{path}"
+    if host.split(".")[0] in _AUTHENTICATION_HOST_LABELS or _AUTHENTICATION_PATH.search(path):
+        return AUTHENTICATION, destination
+    ats_form = any((host == domain or host.endswith("." + domain)) and route.match(path)
+                   for domain, route in _ATS_FORM_ROUTES)
+    if ats_form or _APPLICATION_FORM_PATH.search(path) or any(
+            key.casefold() in _APPLICATION_QUERY_KEYS and "apply" in item.casefold() for key, item in query):
+        return APPLICATION_FORM, destination
+    return None
+
+
+def classify_blocked_destination(value):
+    """(redacted destination, protection kind) for a URL that automated
+    retrieval must not request, else None.
+
+    The kind is decided from the ORIGINAL URL, including query evidence such
+    as ``mode=apply``, and travels separately: the redacted destination
+    deliberately drops the query, so it must never be re-classified.
+    ``kind`` is APPLICATION_FORM, AUTHENTICATION or None (other policy skips).
+    """
     protected = protected_alert_url(value)
     if protected:
-        return protected
+        return protected, None
+    application = protected_application_destination(value)
+    if application:
+        return application[1], application[0]
     if os.getenv("ENRICHMENT_SKIP_LEVELS_DIRECT", "1").strip().casefold() in {"0", "false", "no", "off"}:
         return None
     host, path, query = _url_parts(value)
     if (host in {"levels.fyi", "www.levels.fyi"} and path == "/jobs"
             and any(k.casefold() == "jobid" and v for k, v in query)):
-        return f"https://{host}/jobs"
+        return f"https://{host}/jobs", None
     return None
 
 
+def blocked_destination(value):
+    found = classify_blocked_destination(value)
+    return found[0] if found else None
+
+
 class RetrievalPolicySkip(httpx.RequestError):
-    def __init__(self, destination):
+    def __init__(self, destination, kind=None):
         self.destination = destination
+        self.kind = kind   # APPLICATION_FORM / AUTHENTICATION / None, from the original URL
         super().__init__(f"Retrieval skipped by policy: {destination}")
 
 
 def check_retrieval_url(url):
-    if destination := blocked_destination(url):
-        raise RetrievalPolicySkip(destination)
+    if found := classify_blocked_destination(url):
+        raise RetrievalPolicySkip(*found)
 
 
 def _check_request(request):

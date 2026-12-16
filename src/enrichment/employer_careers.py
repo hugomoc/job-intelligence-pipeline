@@ -47,6 +47,11 @@ def public_https_url(url):
         return False
 
 
+def _policy_reason(kind):
+    """Trace reason from the guard's protection kind (decided on the original URL)."""
+    return f'protected_{kind}_not_requested' if kind else 'policy_skipped'
+
+
 class PublicPages:
     """Explicit GET/redirect budget; cached responses cost no new requests."""
     def __init__(self, client, trace, *, limit=12, deadline=None, excluded_url=None):
@@ -59,14 +64,14 @@ class PublicPages:
         client._employer_failed_probes = self.failures
 
     def get(self, url, *, timeout=8, follow_redirects=True, allowed_url=None):
-        from src.enrichment.retrieval_policy import blocked_destination
+        from src.enrichment.retrieval_policy import classify_blocked_destination
 
         for _ in range(3):
             if allowed_url is not None and not allowed_url(url):
                 self.trace.append(dict(url=url, reason='careers_redirect_scope_changed'))
                 return None
-            if destination := blocked_destination(url):
-                self.trace.append(dict(url=destination, reason='policy_skipped'))
+            if blocked := classify_blocked_destination(url):
+                self.trace.append(dict(url=blocked[0], reason=_policy_reason(blocked[1])))
                 return None
             if not public_https_url(url):
                 self.trace.append(dict(url=url, reason='unsafe_public_url'))
@@ -100,8 +105,8 @@ class PublicPages:
                         self.failures[url] = time.monotonic() + 15
                     return None
                 if response.status_code in (301, 302, 303, 307, 308):
-                    if destination := blocked_destination(urljoin(url, response.headers.get('location', ''))):
-                        self.trace.append(dict(url=destination, reason='policy_skipped'))
+                    if blocked := classify_blocked_destination(urljoin(url, response.headers.get('location', ''))):
+                        self.trace.append(dict(url=blocked[0], reason=_policy_reason(blocked[1])))
                         return None
                 if len(self.cache) >= 128:
                     self.cache.pop(next(iter(self.cache)))

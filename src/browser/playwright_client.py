@@ -49,6 +49,7 @@ class PlaywrightClient:
         self._browser: Browser | None = None
         self._context: BrowserContext | None = None
         self.blocked_document_url: str | None = None
+        self.blocked_document_kind: str | None = None   # protection kind of the original URL
 
     async def __aenter__(self) -> PlaywrightClient:
         await self.start()
@@ -72,7 +73,7 @@ class PlaywrightClient:
             raise
 
     async def _start(self) -> None:
-        from src.enrichment.retrieval_policy import blocked_destination
+        from src.enrichment.retrieval_policy import blocked_destination, classify_blocked_destination
 
         self._playwright = await async_playwright().start()
         self._browser = await self._playwright.chromium.launch(
@@ -97,7 +98,8 @@ class PlaywrightClient:
         # Context routing also catches the first request in frames and popups.
         async def block(route, request):
             if request.resource_type == "document":
-                self.blocked_document_url = blocked_destination(request.url)
+                found = classify_blocked_destination(request.url)
+                self.blocked_document_url, self.blocked_document_kind = found or (None, None)
             await route.abort()
 
         await self._context.route(lambda url: blocked_destination(url) is not None, block)
@@ -112,7 +114,7 @@ class PlaywrightClient:
         return page
 
     async def _protect_redirects(self) -> None:
-        from src.enrichment.retrieval_policy import blocked_destination
+        from src.enrichment.retrieval_policy import classify_blocked_destination
 
         # Playwright route handlers alone cover only the first hop of an HTTP
         # redirect. Pause at Chromium's request stage before each destination.
@@ -122,10 +124,10 @@ class PlaywrightClient:
 
         async def before_request(event):
             params = {"requestId": event["requestId"]}
-            destination = blocked_destination(event["request"]["url"])
-            if destination:
+            found = classify_blocked_destination(event["request"]["url"])
+            if found:
                 if event.get("resourceType") == "Document":
-                    self.blocked_document_url = destination
+                    self.blocked_document_url, self.blocked_document_kind = found
                 await session.send("Fetch.failRequest", dict(params, errorReason="BlockedByClient"))
             else:
                 await session.send("Fetch.continueRequest", params)

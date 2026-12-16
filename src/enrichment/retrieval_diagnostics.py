@@ -23,6 +23,8 @@ NETWORK_ERROR = "network_error"            # timeout / connection error
 INVALID_URL = "invalid_url"
 EXTRACTION_FAILED = "description_extraction_failed"  # accessible, no usable JD
 IDENTITY_REJECTED = "identity_rejected"
+PROTECTED_APPLICATION = "protected_application_form"   # not sent: application form (manual use only)
+PROTECTED_AUTHENTICATION = "protected_authentication_page"  # not sent: sign-in page
 
 
 # Generic posting-id parameters (e.g. /view_job?id=39611) are identity, not
@@ -58,6 +60,11 @@ def access_classification(result) -> str:
     signal = str(getattr(result, "access_signal", "") or "")
     http = getattr(result, "http_status", None)
     if status == "policy_skipped":
+        # Application forms and sign-in pages are distinct from other policy skips.
+        if signal == "policy_skipped:application_form":
+            return PROTECTED_APPLICATION
+        if signal == "policy_skipped:authentication":
+            return PROTECTED_AUTHENTICATION
         return "policy_skipped"
     if status == "rate_limit_deferred" or signal == "cooldown:linkedin":
         return RATE_LIMIT_COOLDOWN
@@ -107,7 +114,7 @@ def posting_detail_endpoint_status(url: Any, result=None) -> str:
 
 def failure_category(result, identity: str | None) -> str | None:
     access = access_classification(result)
-    if access in {"policy_skipped", RATE_LIMIT_COOLDOWN}:
+    if access in {"policy_skipped", RATE_LIMIT_COOLDOWN, PROTECTED_APPLICATION, PROTECTED_AUTHENTICATION}:
         return None   # no request was made; nothing is known about the posting
     if access != "accessible":
         return access
@@ -121,6 +128,9 @@ def failure_category(result, identity: str | None) -> str | None:
 def uncertainty(result, access: str) -> str | None:
     if access == ACCESS_DENIED:
         return "refusal cause (WAF, IP reputation, client policy) is not identifiable from the status code"
+    if access in {PROTECTED_APPLICATION, PROTECTED_AUTHENTICATION}:
+        return ("request not sent: protected application or sign-in destination (manual use only); "
+                "not an HTTP error and posting state unknown")
     if access == RATE_LIMIT_COOLDOWN:
         return "request not sent: LinkedIn cooldown after an earlier HTTP 429 in this run; posting state unknown"
     if access == RATE_LIMITED and not getattr(result, "retry_after", None):

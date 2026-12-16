@@ -3790,6 +3790,10 @@ def process_enrichment_job(
     # LinkedIn was not contacted (run-local rate-limit cooldown). The employer
     # stage above already ran; paid public search waits for a later run.
     source_deferred = source_result.status == RATE_LIMIT_DEFERRED
+    # The source (or a redirect hop) is an application form or sign-in page:
+    # not fetched. Employer/ATS discovery still runs; no paid search replaces it.
+    source_protected = (source_result.status == POLICY_SKIPPED
+                        and str(source_result.access_signal or "").startswith(POLICY_SKIPPED + ":"))
     result = source_result
     stored_status = result.status
     stored_error = result.error_message
@@ -3886,6 +3890,13 @@ def process_enrichment_job(
     if source_deferred and not search_skipped and official_resolution is None:
         search_skipped = True
         job["search_skipped_reason"] = "linkedin_rate_limit_cooldown"
+    later_stages = (SEARCH_STAGE,) if employer_stage_ran else (DIRECT_STAGE, SEARCH_STAGE)
+    if source_protected and SEARCH_STAGE in later_stages:
+        later_stages = tuple(stage for stage in later_stages if stage != SEARCH_STAGE)
+        if not search_skipped and official_resolution is None:
+            # Recorded whenever search is dropped; employer/ATS discovery may still run.
+            job["search_skipped_reason"] = "protected_application_destination"
+            search_skipped = not later_stages
     if (
         official_resolution is None
         and not search_skipped
@@ -3897,9 +3908,7 @@ def process_enrichment_job(
         )
     ):
         official_resolution = _official_resolution_stage(
-            job, client, search_circuit,
-            (SEARCH_STAGE,) if employer_stage_ran else (DIRECT_STAGE, SEARCH_STAGE),
-            official_deadline)
+            job, client, search_circuit, later_stages, official_deadline)
 
         if (
             official_resolution.status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}

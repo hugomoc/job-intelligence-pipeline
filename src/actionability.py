@@ -151,7 +151,14 @@ def check_job(job, client, config=None, now=None):
     def result(status,reason,**evidence):
         return Result(status,reason,now.isoformat(),key,url,config.context,evidence)
     if not key: return result('UNKNOWN','Trusted exact official posting key unavailable')
+    from src.enrichment.retrieval_policy import RetrievalPolicySkip
     try: response=client.get(url)
+    except RetrievalPolicySkip as skip:
+        # Not a network failure and not closure: the exact URL (or a redirect hop)
+        # is a protected application/sign-in destination that is never fetched.
+        kind = skip.kind
+        return result('UNKNOWN','Automated retrieval not permitted: '+(kind or 'policy').replace('_',' ')+' destination',
+                      error_category='protected_application' if kind else 'policy')
     except httpx.RequestError: return result('UNKNOWN','Temporary network/timeout failure',error_category='network')
     final=str(response.url);code=response.status_code
     if code in (401,403,429) or code>=500:
