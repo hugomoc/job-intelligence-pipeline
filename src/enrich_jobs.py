@@ -33,6 +33,7 @@ from src.enrichment.job_description import (
     fetch_job_description,
     is_unsafe_linkedin_posting_redirect,
 )
+from src.enrichment.rate_limit_cooldown import RATE_LIMIT_DEFERRED
 from src.enrichment.job_identity import (
     JobIdentityValidation,
     geographic_compatibility,
@@ -2596,6 +2597,10 @@ def process_enrichment_batch(
         ):
             time.sleep(delay_seconds)
 
+    cooldown = getattr(client, "linkedin_cooldown", None)
+    if cooldown is not None and (cooldown.rate_limited or cooldown.skipped):
+        log(cooldown.summary() + f"; jobs deferred without a saved attempt: "
+            f"{totals.get(RATE_LIMIT_DEFERRED, 0)}")
     for source, counts in sorted(source_outcomes.items()):
         log(f"Source recovery outcomes for {source} "
             f"| processed {counts['jobs_processed']} "
@@ -2952,6 +2957,15 @@ def save_enrichment_attempt(
     if final_status == POLICY_SKIPPED and official_resolution is None:
         # No source request completed and no employer work ran.
         return None
+    if final_status == RATE_LIMIT_DEFERRED:
+        if official_resolution is None or official_resolution.status not in {
+                OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}:
+            # LinkedIn was not contacted: write nothing, so the job keeps its
+            # prior state, attempt count and eligibility for a later run.
+            return None
+        # A resolved employer posting is still saved, exactly as when the
+        # source fetch is actually rate-limited.
+        final_status = "blocked"
     identity_validation = _validate_official_identity_for_save(
         job, result, identity_validation, official_resolution,
     )
@@ -3773,6 +3787,9 @@ def process_enrichment_job(
         1000 * (time.monotonic() - source_started), 1
     )
 
+    # LinkedIn was not contacted (run-local rate-limit cooldown). The employer
+    # stage above already ran; paid public search waits for a later run.
+    source_deferred = source_result.status == RATE_LIMIT_DEFERRED
     result = source_result
     stored_status = result.status
     stored_error = result.error_message
@@ -3820,7 +3837,8 @@ def process_enrichment_job(
         retrieval_diagnostics.record(
             job, stage="source", url=job.get("apply_url"), result=source_result,
             method=("stored_description" if not needs_description else
-                    "policy" if source_result.status == POLICY_SKIPPED else "http_get"),
+                    "policy" if source_result.status == POLICY_SKIPPED else
+                    "cooldown_skip" if source_deferred else "http_get"),
             identity=(None if identity_validation is None else
                       ("accepted: " if identity_validation.accepted else "rejected: ")
                       + str(identity_validation.reason)),
@@ -3865,6 +3883,9 @@ def process_enrichment_job(
     if search_skipped and official_resolution is None:
         job["search_skipped_reason"] = (
             "staffing_agency_manual_review" if agency and not updated else "description_recovered_from_email")
+    if source_deferred and not search_skipped and official_resolution is None:
+        search_skipped = True
+        job["search_skipped_reason"] = "linkedin_rate_limit_cooldown"
     if (
         official_resolution is None
         and not search_skipped

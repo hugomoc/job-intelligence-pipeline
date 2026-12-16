@@ -14,6 +14,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 # Failure categories (distinct by design).
 ACCESS_DENIED = "access_denied"            # HTTP 401/403
 RATE_LIMITED = "rate_limited"              # HTTP 429
+RATE_LIMIT_COOLDOWN = "rate_limit_cooldown_skipped"  # not sent: run-local cooldown after a 429
 BOT_CHECK = "bot_check"                    # 200 page with a human/bot check
 JAVASCRIPT_REQUIRED = "javascript_required"  # 200 interstitial needing JS/cookies
 POSTING_NOT_FOUND = "posting_not_found"    # 404/410
@@ -58,6 +59,8 @@ def access_classification(result) -> str:
     http = getattr(result, "http_status", None)
     if status == "policy_skipped":
         return "policy_skipped"
+    if status == "rate_limit_deferred" or signal == "cooldown:linkedin":
+        return RATE_LIMIT_COOLDOWN
     if status == "invalid_url":
         return INVALID_URL
     if signal in {"http_401", "http_403"} or (status == "blocked" and http in (401, 403) and not signal):
@@ -104,8 +107,8 @@ def posting_detail_endpoint_status(url: Any, result=None) -> str:
 
 def failure_category(result, identity: str | None) -> str | None:
     access = access_classification(result)
-    if access == "policy_skipped":
-        return None
+    if access in {"policy_skipped", RATE_LIMIT_COOLDOWN}:
+        return None   # no request was made; nothing is known about the posting
     if access != "accessible":
         return access
     if getattr(result, "status", None) == "no_description" or not getattr(result, "word_count", 0):
@@ -118,6 +121,8 @@ def failure_category(result, identity: str | None) -> str | None:
 def uncertainty(result, access: str) -> str | None:
     if access == ACCESS_DENIED:
         return "refusal cause (WAF, IP reputation, client policy) is not identifiable from the status code"
+    if access == RATE_LIMIT_COOLDOWN:
+        return "request not sent: LinkedIn cooldown after an earlier HTTP 429 in this run; posting state unknown"
     if access == RATE_LIMITED and not getattr(result, "retry_after", None):
         return "no Retry-After header; safe retry time unknown"
     if access == BOT_CHECK:

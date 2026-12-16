@@ -128,8 +128,15 @@ def _check_request(request):
 
 
 def protect_http_client(client):
-    """HTTPX invokes this request hook before every hop, including redirects."""
+    """HTTPX invokes this request hook before every hop, including redirects.
+
+    The same client also carries the run's LinkedIn rate-limit cooldown
+    (``rate_limit_cooldown``): its request hook refuses LinkedIn hops while a
+    cooldown set by an actual HTTP 429 is active.
+    """
     hooks = getattr(client, "event_hooks", None)
     if isinstance(hooks, dict) and _check_request not in hooks.setdefault("request", []):
         hooks["request"].insert(0, _check_request)
+    from src.enrichment import rate_limit_cooldown
+    rate_limit_cooldown.install(client)
     return client
