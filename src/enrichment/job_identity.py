@@ -126,6 +126,25 @@ def normalize_company_name(value: str | None) -> str:
     return " ".join(tokens)
 
 
+def employer_name_comparison_key(value: str | None) -> str:
+    """``normalize_company_name`` for comparing two employer names, also ignoring diacritics.
+
+    NFKD splits an accented letter into its base letter and a combining mark, and
+    ``normalize_company_name`` then turns the mark into a token break ("ŌURA" ->
+    "o ura"). Dropping combining marks first makes "ŌURA" and "Oura" both "oura".
+    Comparison only: stored keys, registry and alias keys, discovery tokens and
+    slugs keep ``normalize_company_name``. Equal names are not ownership evidence.
+    """
+    decomposed = unicodedata.normalize("NFKD", value or "")
+    return normalize_company_name("".join(char for char in decomposed if not unicodedata.combining(char)))
+
+
+def employer_names_equivalent(left: str | None, right: str | None) -> bool:
+    """Exact employer-name agreement, insensitive to case, legal suffixes and diacritics."""
+    key = employer_name_comparison_key(left)
+    return bool(key) and key == employer_name_comparison_key(right)
+
+
 def similarity(left: str | None, right: str | None) -> float | None:
     left_text = (left or "").strip()
     right_text = (right or "").strip()
@@ -331,6 +350,15 @@ def validate_job_identity(
         normalized_original_company,
         normalized_resolved_company,
     )
+    # Diacritics must not lower the score ("ŌURA" vs "Oura"), consistent with the
+    # exact ATS company rule (ats_company_agrees). Identical without combining marks.
+    folded_company_similarity = similarity(
+        employer_name_comparison_key(original_company),
+        employer_name_comparison_key(resolved_company),
+    )
+    if folded_company_similarity is not None and (
+            company_similarity is None or folded_company_similarity > company_similarity):
+        company_similarity = folded_company_similarity
     if normalized_resolved_company and normalized_resolved_company in set(company_aliases or ()):
         company_similarity = 1.0   # exact, independently established alias
 

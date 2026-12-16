@@ -632,10 +632,14 @@ def ats_company_agrees(alert_company, result, aliases=()):
     employer (registry, P1c-2): names asserted by the same controlling
     organization on its confirmed corporate host. Never fuzzy similarity.
     """
-    from src.enrichment.job_identity import normalize_company_name
+    from src.enrichment.job_identity import employer_names_equivalent, normalize_company_name
     expected = normalize_company_name(alert_company)
-    reported = normalize_company_name(getattr(result, 'resolved_company', None))
-    return bool(expected and reported and (expected == reported or reported in set(aliases or ()))
+    reported_company = getattr(result, 'resolved_company', None)
+    reported = normalize_company_name(reported_company)
+    # Exact after case, legal-suffix and diacritic normalization ("ŌURA" == "Oura").
+    return bool(expected and reported
+                and (expected == reported or employer_names_equivalent(alert_company, reported_company)
+                     or reported in set(aliases or ()))
                 and not getattr(result, 'company_evidence_conflict', False)
                 and getattr(result, 'resolved_company_source', None) in ATS_COMPANY_EVIDENCE_SOURCES)
 
