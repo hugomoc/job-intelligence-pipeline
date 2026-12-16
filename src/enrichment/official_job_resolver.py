@@ -1682,10 +1682,14 @@ def _resolve_search_stage(job, client, search_circuit, deadline, timing):
     # Search may supply a corporate-site lead. It must pass fetched branding
     # and careers-link verification just like a domain probe; the search label
     # itself never grants employer provenance.
-    corporate_leads = [hit.get('url', '') for hit in search_trace.get('organic_results', [])
-                       if not looks_like_individual_posting_url(hit.get('url', ''))
-                       and not ats_type_for_url(hit.get('url', ''))
-                       and not excluded_corporate_lead(hit.get('url', ''))][:2]
+    possible_leads = [hit.get('url', '') for hit in search_trace.get('organic_results', [])
+                      if not looks_like_individual_posting_url(hit.get('url', ''))
+                      and not ats_type_for_url(hit.get('url', ''))]
+    # Known aggregators never enter corporate ownership probing (no request is
+    # made); their results remain ordinary search candidates above.
+    from src.enrichment.employer_careers import record_skipped_ownership_leads
+    record_skipped_ownership_leads(job, [url for url in possible_leads if excluded_corporate_lead(url)])
+    corporate_leads = [url for url in possible_leads if not excluded_corporate_lead(url)][:2]
     from src.verified_posting_identity import employer_posting_path_id
     search_postings = [candidate for candidate in candidates
                        if not ats_type_for_url(candidate.url) and employer_posting_path_id(candidate.url)]

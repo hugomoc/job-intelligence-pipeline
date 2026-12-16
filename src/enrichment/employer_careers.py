@@ -138,10 +138,37 @@ def corporate_roots(company):
 
 # These are search-result intermediaries, not an employer's corporate home.
 # Check hostname label boundaries; similarly named corporate sites remain eligible.
+# The shared job-board registry (job_domains.THIRD_PARTY_DOMAINS, via
+# is_aggregator_domain) is checked too. Hosts here are excluded ONLY as
+# corporate-ownership leads: their postings stay discovery leads and source URLs,
+# and their descriptions follow the existing retrieval policy. The second group
+# are job boards and company directories that were fetched as corporate roots
+# in saved run evidence (e.g. talents.vaia.com company/job pages) and can never
+# carry an employer's own branding or careers link.
 NON_EMPLOYER_LEAD_DOMAINS = frozenset({
     'analyticsengineeringjobs.com', 'indeed.com', 'jobgether.com',
     'linkedin.com', 'talent.com', 'tavily.com',
+    'builtinla.com', 'clearancejobs.com', 'leadiq.com', 'realanalystjobs.com', 'remoterocketship.com',
+    'startup.jobs', 'theorg.com', 'vaia.com', 'welcometothejungle.com', 'workinbiotech.com', 'zippia.com',
+    'ziprecruiter.com',
 })
+OWNERSHIP_PROBE_SKIPPED = 'ownership_probe_skipped_known_aggregator'
+
+
+def record_skipped_ownership_leads(job, urls):
+    """One concise diagnostic per known-aggregator host withheld from ownership probing.
+
+    Not a statement about the job or posting: the URL remains a discovery lead
+    and no request was made to it for corporate ownership.
+    """
+    trace = job.setdefault('employer_discovery_trace', [])
+    seen = {(event.get('host')) for event in trace if event.get('reason') == OWNERSHIP_PROBE_SKIPPED}
+    for url in urls:
+        host = (urlsplit(str(url)).hostname or '').casefold()
+        if host and host not in seen:
+            seen.add(host)
+            trace.append(dict(url=url, host=host, reason=OWNERSHIP_PROBE_SKIPPED,
+                              detail='known job aggregator or directory; not a corporate employer domain'))
 
 
 def excluded_corporate_lead(url):
@@ -577,6 +604,8 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
             # ATS discovery, public search and candidate fetches are bounded
             # by their own separate controls, not by this budget.
             # Discard known job aggregators *before* they occupy lead slots.
+            record_skipped_ownership_leads(job, [lead for lead in corporate_leads
+                                                 if public_https_url(lead) and excluded_corporate_lead(lead)])
             leads = [lead for lead in corporate_leads
                      if public_https_url(lead) and not excluded_corporate_lead(lead)][:2]
             domain_hint = _company_domain_root(company)
