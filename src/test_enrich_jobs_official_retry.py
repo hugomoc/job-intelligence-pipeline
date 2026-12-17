@@ -36,7 +36,6 @@ from src.enrichment.official_job_resolver import (
 )
 from src.enrichment.job_identity import JobIdentityValidation
 from src.ui.job_links import select_job_open_target
-from src.ui.daily_workflow_service import automatic_enrichment_limit
 from src.verified_posting_identity import (
     VERIFIED_KEY_SOURCE_EMPLOYER_OWNERSHIP,
     VERIFIED_KEY_SOURCE_OFFICIAL_FOUND_VERIFIED,
@@ -538,7 +537,7 @@ def test_rank_21_linkedin_job_is_in_default_ui_enrichment_batch() -> None:
             force=False,
         )
         default_jobs = load_jobs_to_enrich(
-            limit=automatic_enrichment_limit(20),
+            limit=DEFAULT_ENRICHMENT_LIMIT,
             minimum_words=40,
             source=None,
             retry_failed=False,
@@ -554,7 +553,6 @@ def test_rank_21_linkedin_job_is_in_default_ui_enrichment_batch() -> None:
             job["record_key"]
             for job in too_narrow_jobs
         ]
-        assert automatic_enrichment_limit(20) == DEFAULT_ENRICHMENT_LIMIT
         assert robots_job["enrichment_queue_rank"] == 21
         assert robots_job["description_state"] == "NEEDS_ENRICHMENT"
         assert robots_job["previous_status"] == "blocked"

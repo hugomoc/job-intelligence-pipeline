@@ -864,7 +864,9 @@ def test_cli_projection_requires_a_resume_and_does_not_guess_dates(root, isolate
     ("Ingest, enrich and score", False, ["ingestion", "enrichment", "enrichment_batch", "backlog", "scoring"]),
     ("Ingest emails", False, ["ingestion"]),
     ("Enrich descriptions", False, ["enrichment", "enrichment_batch"]),
-    ("Score unscored jobs", True, ["backlog", "enrichment", "enrichment_batch", "scoring"]),
+    # P16: scoring alone never runs an enrichment stage; recent recovery only
+    # plans its scope (read-only), inside the backlog stage.
+    ("Score unscored jobs", True, ["backlog", "scoring"]),
 ])
 def test_actual_ui_workflow_roots_correlate_stage_and_ledger(
     root, isolated_db, monkeypatch, label, recent, expected_stages,
@@ -909,7 +911,8 @@ def test_actual_ui_workflow_roots_correlate_stage_and_ledger(
               and e["stage"] not in {"jobs_display", "actionability"}]
     assert actual == expected_stages
     assert events[0]["recent_hidden"] is recent
-    assert plans == ([5 if recent else None] if "enrichment" in expected_stages else [])
+    planned_scope = "enrichment" in expected_stages or (recent and label == "Score unscored jobs")
+    assert plans == ([5 if recent else None] if planned_scope else [])
     if "scoring" in expected_stages:
         ledger, = (e["ledger_id"] for e in events if e["event"] == "stage_id")
         with database.get_connection() as conn:

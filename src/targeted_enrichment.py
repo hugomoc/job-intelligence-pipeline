@@ -3,6 +3,7 @@ from datetime import datetime, time, timezone
 from zoneinfo import ZoneInfo
 
 from src.enrichment.capacity import select_with_lensa_cap
+from src.enrichment.official_job_resolver import paid_search_due, paid_search_pending
 from src.job_title_filter import classify_job_title
 from src.posting_association import association_scope
 from src.repositories.recommendation_repository import description_state, job_age_days
@@ -35,7 +36,7 @@ def targeted_retry(job, *, include_employer=False, now=None):
     from src.enrich_jobs import needs_official_resolution, OFFICIAL_RETRY_STATUSES
     transient = job.get('official_url_status') in {'SEARCH_DEFERRED', 'INSUFFICIENT_IDENTITY'} or (
         job.get('official_url_status') in {'ERROR', 'BLOCKED'}
-        and job.get('official_url_source') == 'search')
+        and job.get('official_url_source') == 'search') or paid_search_pending(job)
     # Daily employer-only work can have a complete JD or saved assessment.
     # Negative and ambiguous results are revisited only after the SAME cooldown.
     relevant = relevant_missing_jd(job) or include_employer
@@ -157,7 +158,7 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
     stats = dict(inventory=len(groups), fresh_description=0, eligible_deferred_retries=0,
                  employer_verification_pending=0, full_jd_employer_pending=0,
                  fit_recommended_employer_pending=0, cooldown=0, excluded=0, expired=0,
-                 retry_disabled=0, runnable=0, selected=0)
+                 retry_disabled=0, paid_search_deferred=0, runnable=0, selected=0)
     pending_sources = Counter({str(j.get('source') or 'unknown'): 0 for j in jobs})
     all_new_pending_sources = pending_sources.copy()
     candidates = []
@@ -168,6 +169,13 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
             stats['excluded'] += 1
             continue
         job = dict(_representative(unhandled))
+        if not trusted_key(job) and not paid_search_pending(job):
+            # P16: resume the record that actually owes the paid search; its own
+            # stored stages are the only ones reused (no cross-record reuse).
+            owing = [m for m in unhandled if paid_search_pending(m)]
+            if owing:
+                job = dict(max(owing, key=lambda m: (
+                    as_utc_datetime(m.get('pending_paid_search_last_deferred_at')) or oldest, str(m['record_key']))))
         latest = max(members, key=lambda j: (
             as_utc_datetime(j.get('previous_attempted_at')) or oldest,
             as_utc_datetime(j.get('official_url_resolved_at')) or oldest))
@@ -179,7 +187,7 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
         if any(confirmed_expired(member) for member in members):
             stats['expired'] += 1
             continue
-        schedule = dict(job)
+        schedule = {k: v for k, v in job.items() if not k.startswith('pending_')}
         if not trusted_key(job):
             for field in ('official_url_status', 'official_url_source',
                           'official_url_resolved_at', 'previous_attempted_at'):
@@ -201,7 +209,14 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
             stats['full_jd_employer_pending'] += full
             stats['fit_recommended_employer_pending'] += recommended
         schedule['requires_trusted_posting_key'] = pending
-        official_due = pending and needs_official_resolution(schedule, now=now)
+        # P16: the selected record's own pending search (or a legacy marker on
+        # the group's latest lookup) is unfinished work: due without a cooldown
+        # of its own, but never inside a newer outcome's active cooldown.
+        from src.enrich_jobs import OFFICIAL_RETRY_COOLDOWN_DAYS
+        budget_deferred = pending and (
+            paid_search_due(job, now=now, cooldown_days=OFFICIAL_RETRY_COOLDOWN_DAYS)
+            or paid_search_due(schedule, now=now, cooldown_days=OFFICIAL_RETRY_COOLDOWN_DAYS))
+        official_due = pending and (budget_deferred or needs_official_resolution(schedule, now=now))
         cooling = pending and not official_due
         stats['cooldown'] += cooling
         attempted = any(int(j.get('attempt_count') or 0) > 0 or j.get('previous_status') for j in members)
@@ -210,7 +225,13 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
         # source JD has previously been fetched. Otherwise only permitted retry
         # statuses qualify; unknown historical statuses are not broad retries.
         employer_first = official_due and (not status or status == 'FOUND_VERIFIED')
-        historical = official_due and targeted_retry(schedule, include_employer=pending, now=now)
+        # P16: a lookup stopped only by the paid-search budget is unfinished
+        # work, not a failed attempt: it continues like a first lookup, whether
+        # or not deferred retries are included.
+        stats['paid_search_deferred'] += budget_deferred
+        employer_first = employer_first or budget_deferred
+        historical = (official_due and not budget_deferred
+                      and targeted_retry(schedule, include_employer=pending, now=now))
         # The planner applies the policy-skip cooldown once, so it is also reported.
         description_wanted = (relevant_missing_jd(job) and needs_description_enrichment(
             job, minimum_words, True, now=now, apply_policy_cooldown=False))
@@ -239,12 +260,16 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
             runnable = allowed_official and recommended
         if not runnable:
             continue
+        # A resumed paid search refreshes its own stale source stage under the
+        # existing description rules, without the ordinary retry toggle (fresh
+        # completed stages are reused instead; see reusable_paid_search_stages).
         job.update(needs_description_enrichment=bool(description_due and not full and not actionability_only
-                                                    and (not attempted or retry_failed)),
+                                                    and (not attempted or retry_failed or budget_deferred)),
                    needs_official_resolution=bool(allowed_official),
                    requires_trusted_posting_key=pending,
                    daily_queue_kind=('fresh_description' if fresh_description else
-                                     'deferred_retry' if historical else 'employer_first'),
+                                     'deferred_retry' if historical else
+                                     'paid_search_deferred' if budget_deferred else 'employer_first'),
                    daily_queue_last_attempt=latest.get('previous_attempted_at'),
                    daily_queue_attempted=attempted,
                    daily_queue_first_discovered_at=first_discovered,

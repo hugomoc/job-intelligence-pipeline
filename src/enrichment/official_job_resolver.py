@@ -74,6 +74,66 @@ class SearchDeferredError(RuntimeError):
     pass
 
 
+# P16: the paid-search budget ran out before this job's search ran. This is an
+# incomplete workflow, not a retrieval outcome: no cooldown, no failed attempt.
+# The existing persisted reason text is the marker; stage notes may follow it.
+PAID_SEARCH_BUDGET_DEFERRAL = "public search deferred: request budget exhausted"
+
+
+def paid_search_budget_deferral(status, reason) -> bool:
+    return (str(status or "").strip() == OFFICIAL_SEARCH_DEFERRED
+            and str(reason or "").startswith(PAID_SEARCH_BUDGET_DEFERRAL))
+
+
+def _utc(value):
+    from datetime import datetime, timezone
+    if value is None:
+        return None
+    if not isinstance(value, datetime):
+        try:
+            value = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def paid_search_pending(job) -> bool:
+    """Paid search is OWED to this record because the budget ran out (P16).
+
+    Outstanding work only, not whether it may run now (``paid_search_due``).
+    The ``pending_paid_search`` row (loaded as ``pending_paid_search_*``) owns
+    the state and is cleared only by completion; the official columns are
+    never written by a deferral. Rows written before this table existed carry
+    the legacy official marker instead; a genuine resolution replaces it.
+    """
+    if job.get("pending_paid_search_since") is not None:
+        return True
+    return paid_search_budget_deferral(job.get("official_url_status"), job.get("official_url_validation_reason"))
+
+
+def paid_search_due(job, now=None, cooldown_days=7) -> bool:
+    """Owed paid search that may run now.
+
+    A non-completing official outcome recorded AFTER the last deferral (a
+    circuit-open or deadline deferral, an ambiguous employer result, ...)
+    keeps its existing cooldown, so a pending row never bypasses it or loops.
+    Once that cooldown has expired the owed search resumes on its own, without
+    the ordinary retry toggle. ``cooldown_days`` is the caller's existing
+    official retry cooldown.
+    """
+    if not paid_search_pending(job):
+        return False
+    if job.get("pending_paid_search_since") is None:
+        return True   # legacy marker: the marker itself is the latest official outcome
+    resolved = _utc(job.get("official_url_resolved_at"))
+    deferred = _utc(job.get("pending_paid_search_last_deferred_at") or job.get("pending_paid_search_since"))
+    if resolved is None or deferred is None or resolved <= deferred:
+        return True
+    from datetime import datetime, timedelta, timezone
+    reference = _utc(now) or datetime.now(timezone.utc)
+    return resolved <= reference - timedelta(days=cooldown_days)
+
+
 class PublicSearchCircuit:
     """Try Tavily, then Serper; independently disable unhealthy providers."""
     def __init__(self, threshold: int = 5):
@@ -112,7 +172,7 @@ class PublicSearchCircuit:
             except SearchBudgetExhausted:
                 self.deferred += 1
                 self.budget_deferred += 1
-                raise SearchDeferredError("public search deferred: request budget exhausted") from None
+                raise SearchDeferredError(PAID_SEARCH_BUDGET_DEFERRAL) from None
             except Exception as error:
                 self.errors += 1
                 state["errors"] += 1
@@ -1668,13 +1728,20 @@ def _resolve_search_stage(job, client, search_circuit, deadline, timing):
     try:
         candidates = (search_circuit.search(job, client) if search_circuit
                       else search_candidates(job, client))
-    except SearchDeferredError as error:
+        # The provider answered (or the run's cache did): the paid search for
+        # this job is complete, whatever the candidates later show.
+        job["paid_search_completed"] = True
+    except (SearchDeferredError, SearchBudgetExhausted) as error:
+        # Without a circuit, an exhausted budget reaches here directly; it is
+        # the same deferral, never an ERROR outcome.
+        reason = (PAID_SEARCH_BUDGET_DEFERRAL if isinstance(error, SearchBudgetExhausted)
+                  else str(error))
         return OfficialJobResolutionResult(
             status=OFFICIAL_SEARCH_DEFERRED, official_job_url=None,
             official_url_source="search", official_url_resolved_at=now_utc(),
-            official_url_confidence=None, official_url_validation_reason=str(error),
+            official_url_confidence=None, official_url_validation_reason=reason,
             resolved_title=None, resolved_company=None, resolved_location=None,
-            error_message=str(error),
+            error_message=reason,
         )
     except PermissionError as error:
         return OfficialJobResolutionResult(

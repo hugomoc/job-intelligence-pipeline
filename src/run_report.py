@@ -61,9 +61,10 @@ def fresh_coverage(cohort, processed_record_keys, scored_record_keys) -> FreshCo
 
 
 def build_run_report(enrichment_summary, newly_scored: int, scored_record_keys=()) -> RunReport:
+    # None: a scoring-only run, which attempts no enrichment (P16).
     return RunReport(
-        attempts=int(enrichment_summary.jobs_processed),
-        descriptions_recovered=int(enrichment_summary.descriptions_updated),
+        attempts=int(getattr(enrichment_summary, "jobs_processed", 0)),
+        descriptions_recovered=int(getattr(enrichment_summary, "descriptions_updated", 0)),
         newly_scored=int(newly_scored),
         policy_skipped=int(getattr(enrichment_summary, "policy_skipped", 0)),
         fresh=fresh_coverage(getattr(enrichment_summary, "fresh_cohort", None),

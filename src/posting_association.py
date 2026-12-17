@@ -135,3 +135,56 @@ def historical_verified_scope(key, url):
         host = (urlsplit(url or "").hostname or "").casefold()
         return key + "|tenant:" + host if host else ""
     return key
+
+
+# P16: measurement only. Raw records and posting identities are counted
+# separately; nothing here merges records, reuses assessments or attests
+# employer ownership. Company, title and location are never compared.
+IDENTITY_VERIFIED = "verified_posting"
+IDENTITY_MATCHED = "matched_posting"
+IDENTITY_SOURCE = "source_posting"
+IDENTITY_UNRESOLVED = "unresolved"
+
+
+def measured_posting_identity(job):
+    """(kind, key) for one record from the existing identity mechanisms.
+
+    Verified and matched postings share the scoped posting-key namespace, so
+    one ATS posting reached from several sources is one established identity.
+    A source posting ID identifies a posting only within its own source.
+    """
+    scope = association_scope(job)
+    if scope:
+        return IDENTITY_VERIFIED, scope
+    if job.get("official_url_status") == "MATCHED_UNVERIFIED":
+        url = str(job.get("resolved_candidate_url") or "").strip()
+        scope = scoped_posting_key(verified_posting_key_from_url(url), url) if url else ""
+        if scope:
+            return IDENTITY_MATCHED, scope
+    exact = str(job.get("exact_posting_key") or "")
+    source, separator, locator = exact.partition("|")
+    if separator and locator and not locator.startswith("record:") and "://" not in locator:
+        return IDENTITY_SOURCE, exact
+    return IDENTITY_UNRESOLVED, "record:" + str(job.get("record_key") or "")
+
+
+def posting_identity_metrics(jobs):
+    """Raw record counts next to distinct posting identities, by kind."""
+    keys = {kind: set() for kind in (IDENTITY_VERIFIED, IDENTITY_MATCHED, IDENTITY_SOURCE,
+                                     IDENTITY_UNRESOLVED)}
+    records = dict.fromkeys(keys, 0)
+    for job in jobs:
+        kind, key = measured_posting_identity(job)
+        keys[kind].add(key)
+        records[kind] += 1
+    established = keys[IDENTITY_VERIFIED] | keys[IDENTITY_MATCHED]
+    return dict(
+        raw_records=sum(records.values()),
+        established_posting_identities=len(established),
+        established_records=records[IDENTITY_VERIFIED] + records[IDENTITY_MATCHED],
+        verified_posting_identities=len(keys[IDENTITY_VERIFIED]),
+        matched_only_posting_identities=len(keys[IDENTITY_MATCHED] - keys[IDENTITY_VERIFIED]),
+        source_posting_identities=len(keys[IDENTITY_SOURCE]),
+        source_identity_records=records[IDENTITY_SOURCE],
+        unresolved_records=records[IDENTITY_UNRESOLVED],
+    )

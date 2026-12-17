@@ -375,6 +375,34 @@ drain report also saves `public_search_requests`,
 The numbers include health-probe requests when a run performs probes.
 Do not assume that the number of jobs equals credits consumed.
 
+#### Independent processing budgets
+
+Each operation has its own budget and triggers no other operation:
+
+- **Enrich descriptions** uses the enrichment batch and the separate
+  search-provider request budget. It does not run AI scoring.
+- **Score unscored jobs** uses only the scoring batch (and the screening
+  budget, `SCREENING_MAX_PER_RUN`, default 0 = disabled). It never enriches
+  descriptions, fetches pages or spends search requests.
+- **Ingest, enrich and score** runs the stages in order, each with its own
+  budget; an exhausted search budget does not reduce the scoring budget.
+
+When the search budget runs out, remaining jobs still use every free route
+(source page, employer site, ATS). A job that still needs search is recorded
+in the `pending_paid_search` table: no attempt is counted, no retry cooldown
+applies, and no official outcome is written (any earlier outcome, its reason
+and time are kept unchanged). The next run with budget resumes at the search
+stage, without the deferred-retry toggle, reusing each free stage the job
+completed in the last seven days; the pending record is cleared only when the
+search produces a genuine outcome or a free stage makes it unnecessary. The
+dashboard shows "Paid search pending — request budget exhausted". Rows written
+before this table existed (official status `SEARCH_DEFERRED`, reason
+`public search deferred: request budget exhausted`) are still recognised. The
+run log reports paid requests, cache hits, budget and rate-limit deferrals and
+genuine failures separately. `python -m src.enrich_jobs` accepts an optional
+`--search-request-limit`; without it the CLI keeps its previous unlimited
+behaviour.
+
 Run a small staged live validation **after** configuring the Tavily key:
 
 ```sh
