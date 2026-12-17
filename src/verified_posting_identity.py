@@ -702,12 +702,38 @@ def employer_posting_host_in_scope(url, proof):
                and urlsplit(link).hostname == host for link in (careers, inventory))
 
 
+# Structured identifier sources the posting page or ATS API reports for itself.
+_FETCHED_POSTING_ID_SOURCES = frozenset({'jobposting_json_ld', 'greenhouse_job_board_api'})
+
+
+def fetched_posting_identifier_conflict(url, result):
+    """P10: the fetched Greenhouse posting's own identifier names ANOTHER posting.
+
+    Greenhouse posting URLs carry the numeric job-post ID. When the page's
+    structured JobPosting identifier (or the Job Board API ``id``) is a
+    different numeric post ID, the URL and the fetched posting disagree about
+    which posting this is, so neither can identify it. Non-numeric internal
+    requisition codes are a different namespace and are not compared.
+    """
+    from src.enrichment.ats.greenhouse import greenhouse_posting_scope
+    try:
+        scope = greenhouse_posting_scope(url)
+    except ValueError:
+        return False
+    fetched = str(getattr(result, 'resolved_job_id', None) or '').strip()
+    return bool(scope and fetched.isdigit()
+                and getattr(result, 'resolved_job_id_source', None) in _FETCHED_POSTING_ID_SOURCES
+                and fetched != scope[2])
+
+
 def fetched_posting_scope_valid(url, result, employer_provenance=None):
     """Additional fetched evidence required by the newly supported URL forms.
 
     URL-derived identifiers and discovery hints cannot license new trust.
     Existing long-form Workday keys retain their historical representation.
     """
+    if fetched_posting_identifier_conflict(url, result):
+        return False
     proof = employer_provenance or {}
     if is_shared_recruiting_platform(url):
         return False   # no tenant boundary can be validated on a shared host
@@ -966,6 +992,20 @@ def description_hash(value: str | None) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
+def route_fragment(value: str | None) -> str:
+    """Client-side route carried in a URL fragment (``#/jobs/1``, ``#!/job/1``), else ''.
+
+    The server never receives the fragment, so on hash-routed portals it is
+    the only part of the URL that names the posting. Plain anchors
+    (``#apply``) are not routes.
+    """
+    try:
+        fragment = urlsplit(str(value or '')).fragment
+    except ValueError:
+        return ''
+    return fragment if fragment.startswith(('/', '!/')) else ''
+
+
 def posting_urls_equivalent(left: str, right: str, requisition: str | None = None) -> bool:
     """Reconcile explicit URL identity/locale aliases without changing old keys.
 
@@ -975,6 +1015,10 @@ def posting_urls_equivalent(left: str, right: str, requisition: str | None = Non
     """
     a, b = urlsplit(normalize_official_url(left)), urlsplit(normalize_official_url(right))
     if not a.hostname or a.hostname != b.hostname:
+        return False
+    if route_fragment(left) != route_fragment(right):
+        # P10: hash-routed portals (JobDiva ``#/jobs/<id>``) identify the
+        # posting only in the fragment, which normalization drops.
         return False
     def parts(p):
         values = p.path.strip('/').split('/')

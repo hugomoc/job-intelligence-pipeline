@@ -967,6 +967,18 @@ def validate_candidate_result(
         if diagnostic is not None:
             diagnostic.update(stage="fetch_candidate_description", reason="retrieval did not return usable posting evidence")
         return None
+    from src.enrichment.employer_careers import untrusted_lead_region_conflict
+    if untrusted_lead_region_conflict(job, candidate.url, result.final_url):
+        if diagnostic is not None:
+            diagnostic.update(stage="untrusted_lead_region", posting_integrity="failed",
+                              reason="fetched posting left the published Greenhouse region")
+        return None
+    from src.verified_posting_identity import fetched_posting_identifier_conflict
+    if fetched_posting_identifier_conflict(result.final_url or candidate.url, result):
+        if diagnostic is not None:
+            diagnostic.update(stage="fetched_posting_identifier", posting_integrity="failed",
+                              reason="conflicting fetched posting identity: URL and structured posting ID disagree")
+        return None
     posting_key = candidate_specific_posting_key(job, candidate, result)
     if not posting_key:
         if diagnostic is not None:
@@ -1442,6 +1454,16 @@ def _resolve_from_candidates(
                 last_rejection_reason = 'conflicting fetched canonical posting identity'
                 job['candidate_validation_trace'][-1]['reason'] = last_rejection_reason
                 continue
+            from src.enrichment.employer_careers import untrusted_lead_region_conflict
+            if untrusted_lead_region_conflict(job, candidate.url, result.final_url):
+                last_rejection_reason = 'fetched posting left the published Greenhouse region'
+                job['candidate_validation_trace'][-1]['reason'] = last_rejection_reason
+                continue
+            from src.verified_posting_identity import fetched_posting_identifier_conflict
+            if fetched_posting_identifier_conflict(result.final_url or candidate.url, result):
+                last_rejection_reason = 'conflicting fetched posting identity: URL and structured posting ID disagree'
+                job['candidate_validation_trace'][-1]['reason'] = last_rejection_reason
+                continue
             if result.status == "enriched" and not candidate_specific_posting_key(job, candidate, result):
                 last_rejection_reason = "fetched URL lacks supported specific posting identity/provenance"
                 job["candidate_validation_trace"][-1]["reason"] = last_rejection_reason
@@ -1593,6 +1615,11 @@ def _resolve_direct_stage(job, client, deadline, timing):
                                       OFFICIAL_AMBIGUOUS, OFFICIAL_SEARCH_DEFERRED}:
             return employer_result
     ats_started = time.monotonic()
+    # P10: an ATS tenant published on an employer page without organization
+    # metadata is an untrusted lead (no employer provenance): ordinary ATS
+    # candidates, checked by the unchanged identity and company rules.
+    from src.enrichment.employer_careers import untrusted_ats_candidates
+    published = untrusted_ats_candidates(job, client, deadline=deadline)
     try:
         ats_candidates = discover_ats_candidates(
             job=job,
@@ -1604,6 +1631,8 @@ def _resolve_direct_stage(job, client, deadline, timing):
         timing["ats_discovery_ms"] = round(
             1000 * (time.monotonic() - ats_started), 1
         )
+    seen = {candidate.url for candidate in published}
+    ats_candidates = published + [candidate for candidate in ats_candidates if candidate.url not in seen]
 
     if ats_candidates:
         ats_result = resolve_from_candidates(
@@ -1711,6 +1740,12 @@ def _resolve_search_stage(job, client, search_circuit, deadline, timing):
                           if existing.url == lead.url and not existing.employer_provenance), None)
             if proven and index is not None:
                 candidates[index] = lead
+        # P10: untrusted ATS leads published on a search-lead page; no search request.
+        from src.enrichment.employer_careers import untrusted_ats_candidates
+        for lead in untrusted_ats_candidates(job, client, deadline=deadline):
+            if lead.url not in seen_urls:
+                candidates.append(lead)
+                seen_urls.add(lead.url)
     workday_homepages = [
         hit["url"] for hit in search_trace.get("organic_results", [])
         if ats_type_for_url(hit.get("url", "")) == "workday"

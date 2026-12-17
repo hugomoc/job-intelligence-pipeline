@@ -59,8 +59,21 @@ def greenhouse_posting_scope(url: str | None) -> tuple[str, str, str] | None:
     return (api_host, match.group(1), match.group(2)) if match else None
 
 
-def greenhouse_posting_url(board_slug: str, job_id: str) -> str:
-    return f"https://job-boards.greenhouse.io/{board_slug}/jobs/{job_id}"
+# Public posting and Job Board API hosts per supported region.
+_REGION_HOSTS = {
+    "standard": ("job-boards.greenhouse.io", "boards-api.greenhouse.io"),
+    "eu": ("job-boards.eu.greenhouse.io", "boards-api.eu.greenhouse.io"),
+}
+
+
+def greenhouse_board_api_url(board_slug: str, region: str = "standard") -> str | None:
+    """Job Board API inventory URL in the board's own region (None: unsupported)."""
+    hosts = _REGION_HOSTS.get(region)
+    return f"https://{hosts[1]}/v1/boards/{board_slug}/jobs?content=true" if hosts else None
+
+
+def greenhouse_posting_url(board_slug: str, job_id: str, region: str = "standard") -> str:
+    return f"https://{_REGION_HOSTS[region][0]}/{board_slug}/jobs/{job_id}"
 
 
 def fetch_job_board_api_posting(url: str, client: httpx.Client, *, timeout_seconds: float = 8.0):
@@ -120,6 +133,7 @@ def job_from_greenhouse_payload(
     item: dict,
     board_slug: str,
     company_name: str | None,
+    region: str = "standard",
 ) -> OfficialJobCandidate | None:
     job_id = item.get("id") or item.get("internal_job_id")
     url = item.get("absolute_url") or item.get("url")
@@ -127,7 +141,7 @@ def job_from_greenhouse_payload(
     # absolute_url (e.g. block.xyz/careers/jobs/1?gh_jid=1). A non-ATS mirror
     # cannot carry the Greenhouse posting key, so use the board's own posting.
     if item.get("id") and (not url or greenhouse_posting_scope(url) is None):
-        url = greenhouse_posting_url(board_slug, str(item["id"]))
+        url = greenhouse_posting_url(board_slug, str(item["id"]), region)
 
     return make_candidate(
         url=url,
@@ -143,6 +157,7 @@ def parse_greenhouse_jobs(
     payload: object,
     board_slug: str,
     company_name: str | None,
+    region: str = "standard",
 ) -> list[OfficialJobCandidate]:
     if not isinstance(payload, dict):
         return []
@@ -161,6 +176,7 @@ def parse_greenhouse_jobs(
                 item=item,
                 board_slug=board_slug,
                 company_name=company_name,
+                region=region,
             )
         ]
         if candidate

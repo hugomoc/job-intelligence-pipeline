@@ -85,6 +85,23 @@ def public_job_navigation_url(url: str | None) -> str | None:
     return f"https://{public_host}/{board}/jobs/{job_id}"
 
 
+# P10: third-party job boards where applying requires an account sign-in on
+# that board (user-confirmed for ClearanceJobs). Presentation only: such a link
+# is never employer/ATS evidence, verification or a reason to automate sign-in.
+LOGIN_REQUIRED_THIRD_PARTY_DOMAINS = ("clearancejobs.com",)
+LOGIN_REQUIRED_LABEL = "Open third-party listing (sign-in required)"
+LOGIN_REQUIRED_NOTE = ("Third-party listing; applying requires signing in to that site. "
+                       "Not a verified employer posting. Current actionability is unknown.")
+
+
+def login_required_third_party(url: str | None) -> bool:
+    try:
+        host = (urlsplit(str(url or "")).hostname or "").casefold().rstrip(".")
+    except ValueError:
+        return False
+    return any(host == domain or host.endswith("." + domain) for domain in LOGIN_REQUIRED_THIRD_PARTY_DOMAINS)
+
+
 MANUAL_LOOKUP_REQUIRED = "Manual application lookup required"
 MANUAL_LOOKUP_NOTE = ("No usable application link is stored for this job; "
                       "look up the employer's posting manually.")
@@ -98,6 +115,8 @@ def select_job_open_target(job: dict[str, Any]) -> JobOpenTarget:
     if not target.url:
         # The fit recommendation stands; only the destination is missing.
         return replace(target, note=" ".join(filter(None, (target.note, MANUAL_LOOKUP_NOTE))))
+    if login_required_third_party(target.url):
+        target = JobOpenTarget(LOGIN_REQUIRED_LABEL, target.url, LOGIN_REQUIRED_NOTE)
     if residency_restriction(job):
         target = replace(target, label="Inspect posting")
     return replace(target, url=public_job_navigation_url(target.url))
