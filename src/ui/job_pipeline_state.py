@@ -17,6 +17,9 @@ OFFICIAL_RETRY_STATUSES = {
 }
 
 
+PAID_SEARCH_PENDING_LABEL = "Paid search pending — request budget exhausted"
+
+
 @dataclass(frozen=True)
 class JobPipelineState:
     code: str
@@ -102,6 +105,7 @@ def derive_job_pipeline_state(
             job.get("official_url_status") or ""
         ).strip()
 
+        from src.enrichment.official_job_resolver import paid_search_due
         if description_state == "FULL_JD":
             if job.get("scoring_eligible") is True:
                 code = "SCORING_PENDING"
@@ -109,6 +113,11 @@ def derive_job_pipeline_state(
             else:
                 code = "SCORING_EXCLUDED"
                 label = "Not eligible for AI scoring"
+        elif official_status != "FOUND_VERIFIED" and paid_search_due(
+                job, now=now, cooldown_days=OFFICIAL_RETRY_COOLDOWN_DAYS):
+            # P16: owed paid search, not a failure, cooldown or official result.
+            code = "PAID_SEARCH_PENDING"
+            label = PAID_SEARCH_PENDING_LABEL
         elif is_official_retry_in_cooldown(job, now=now):
             code = "ENRICHMENT_COOLDOWN"
             label = "Official lookup retry after cooldown"
@@ -183,6 +192,8 @@ def build_enrichment_details(
         "Official job URL",
         job.get("official_job_url"),
     )
+    if job.get("pending_paid_search_since") is not None:
+        add_detail(details, "Paid search", "pending since " + str(job.get("pending_paid_search_since")))
     add_detail(
         details,
         "Official-resolution source",

@@ -126,6 +126,8 @@ def serper_search(query, client):
         raise PublicSearchError("serper", "auth_configuration")
     prior = cached_response(client, "serper", query)
     if prior is not None:
+        # Served from this run's cache: no provider request, no budget charge.
+        metric(client, "serper", "cache_hits")
         return prior
     reserve_search_request(client, "serper")
     metric(client, "serper", "search_requests")
@@ -174,6 +176,8 @@ def tavily_search(query, client):
         raise PublicSearchError("tavily", "auth_configuration")
     prior = cached_response(client, "tavily", query)
     if prior is not None:
+        # Served from this run's cache: no provider request, no budget charge.
+        metric(client, "tavily", "cache_hits")
         return prior
     reserve_search_request(client, "tavily")
     metric(client, "tavily", "search_requests")

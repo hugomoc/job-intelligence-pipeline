@@ -1092,6 +1092,12 @@ if enrich_descriptions_clicked or (run_daily_clicked and ingestion_succeeded):
             st.write(f"Fresh descriptions: {enrichment_result.never_attempted}")
             st.write(f"Eligible deferred retries: {enrichment_result.previously_attempted}")
             st.write(f"Search requests: {enrichment_result.search_requests}/{enrichment_result.search_request_limit}")
+            st.write(f"Search cache hits (no request made): {enrichment_result.search_cache_hits}")
+            st.write(f"Deferred by search budget (pending, not failed): {enrichment_result.paid_search_deferred}")
+            st.write(f"Deferred by rate limit: {enrichment_result.rate_limit_deferred}")
+            st.write(f"Genuine retrieval failures: {enrichment_result.genuine_failures}")
+            st.write(f"External requests: {enrichment_result.external_requests}")
+            st.write(f"Eligible jobs not processed this run: {enrichment_result.unprocessed_eligible}")
             st.write(f"Search circuit: {enrichment_result.search_circuit}")
             if enrichment_result.queue_statistics:
                 st.write(enrichment_result.queue_statistics)
@@ -1163,9 +1169,9 @@ if resume_preparation_succeeded and (
                 minimum_rule_score=int(daily_minimum_rule_score),
                 recent_hidden_days=5 if recent_hidden_recovery else None,
                 enrichment_summary=enrichment_result,
+                # Scoring never enriches (P16); these only scope recent recovery.
                 enrichment_limit=int(enrichment_limit),
                 retry_failed=retry_deferred_lookups,
-                search_request_limit=int(enrichment_search_budget),
                 workflow=(
                     "ingest_enrich_score"
                     if run_daily_clicked

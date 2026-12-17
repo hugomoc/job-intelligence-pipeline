@@ -23,7 +23,6 @@ from src.database import (
     get_raw_jobs,
 )
 from src.enrich_jobs import (
-    DEFAULT_ENRICHMENT_LIMIT,
     create_http_client,
     load_jobs_to_enrich,
     process_enrichment_batch,
@@ -120,6 +119,14 @@ class EnrichmentSummary:
     # Fresh coverage: today's cohort (fixed at plan load) and this run's attempts.
     fresh_cohort: dict[str, tuple[str, ...]] | None = None
     processed_record_keys: tuple[str, ...] = ()
+    # P16 accounting. search_requests counts actual provider requests charged
+    # to the budget (failed ones included); cache hits are not requests.
+    search_cache_hits: int = 0
+    external_requests: int = 0
+    paid_search_deferred: int = 0
+    rate_limit_deferred: int = 0
+    genuine_failures: int = 0
+    unprocessed_eligible: int = 0
 
 
 @dataclass(frozen=True)
@@ -351,9 +358,13 @@ def run_description_enrichment(
         budget = SearchRequestBudget(search_request_limit)
         circuit = PublicSearchCircuit()
         guard = RateLimitGuard()
+        sent = []
         with create_http_client() as client:
             client.search_request_budget = budget
             client.event_hooks.setdefault("response", []).append(guard.observe)
+            # Appended after the protective request hooks, so a request they
+            # refuse (cooldown, protected destination) is never counted.
+            client.event_hooks.setdefault("request", []).append(lambda request: sent.append(1))
             batch_summary = process_enrichment_batch(
                 jobs=jobs,
                 client=client,
@@ -368,6 +379,8 @@ def run_description_enrichment(
         counts = provider_metrics(client)
         tavily_calls = int(counts.get("tavily", {}).get("search_requests", 0))
         serper_calls = int(counts.get("serper", {}).get("search_requests", 0))
+        cache_hits = sum(int(provider.get("cache_hits", 0)) for provider in counts.values())
+        accounting = dict(getattr(batch_summary, "accounting", {}) or {})
         stage_counts("enrichment", search_tavily=tavily_calls, search_serper=serper_calls,
                      search_duckduckgo=int(counts.get("duckduckgo", {}).get("search_requests", 0)))
         from src.workflow_observability import observe
@@ -389,6 +402,17 @@ def run_description_enrichment(
             f"Public search API calls: Tavily={tavily_calls}; "
             f"Serper={serper_calls}; total={budget.attempted}/{budget.maximum}; "
             f"enrichment jobs processed={batch_summary.jobs_processed}"
+        )
+        unprocessed = max(int(queue_summary["runnable"]) - int(batch_summary.jobs_processed), 0)
+        log_lines.append(
+            "Budget accounting: "
+            f"selected={len(jobs)}; attempted={batch_summary.jobs_processed}; "
+            f"external requests={len(sent)}; paid search requests={budget.attempted}/{budget.maximum}; "
+            f"search cache hits={cache_hits}; descriptions updated={batch_summary.descriptions_updated}; "
+            f"deferred by search budget={accounting.get('paid_search_deferred', 0)}; "
+            f"deferred by rate limit={accounting.get('rate_limit_deferred', 0)}; "
+            f"genuine failures={accounting.get('genuine_failures', 0)}; "
+            f"eligible not processed this run={unprocessed}"
         )
 
         rule_matches_refreshed = 0
@@ -430,6 +454,12 @@ def run_description_enrichment(
             search_circuit=circuit_statistics,
             recovery_record_keys=queue_summary.get("recovery_record_keys"),
             source_outcomes=batch_summary.source_outcomes,
+            search_cache_hits=cache_hits,
+            external_requests=len(sent),
+            paid_search_deferred=accounting.get("paid_search_deferred", 0),
+            rate_limit_deferred=accounting.get("rate_limit_deferred", 0),
+            genuine_failures=accounting.get("genuine_failures", 0),
+            unprocessed_eligible=unprocessed,
         )
 
     except Exception as error:
@@ -440,16 +470,6 @@ def run_description_enrichment(
         raise DailyWorkflowError(
             "Job descriptions could not be enriched. Please try again later."
         ) from error
-
-
-def automatic_enrichment_limit(
-    scoring_limit: int,
-) -> int:
-    """Run enrichment broadly enough before the narrower AI scoring queue."""
-    return max(
-        max(scoring_limit, 1),
-        DEFAULT_ENRICHMENT_LIMIT,
-    )
 
 
 def _scoring_limit_lines(mode, requested, effective, eligible, cap):
@@ -468,13 +488,20 @@ def run_unscored_job_backlog(
     enrichment_summary: EnrichmentSummary | None = None,
     enrichment_limit: int | None = None,
     retry_failed: bool = True,
-    search_request_limit: int = 25,
     recent_hidden_days: int | None = None,
     all_unscored_cap: int | None = None,
 ) -> UiBacklogSummary:
     """Score a batch. ``limit=None`` means "All unscored (max N)": the eligible
-    backlog is counted after ingestion/enrichment, capped at N attempts, and a
-    zero queue makes no screening or scoring provider requests."""
+    backlog is counted when scoring starts (after ingestion/enrichment in the
+    daily run), capped at N attempts, and a zero queue makes no screening or
+    scoring provider requests.
+
+    P16: scoring never starts description enrichment, public search or page
+    retrieval. The daily run passes its own enrichment summary; scoring alone
+    assesses jobs whose descriptions are already available. ``enrichment_limit``
+    and ``retry_failed`` only reproduce the recent-recovery scope when scoring
+    runs alone (planning reads only; nothing is fetched or written).
+    """
     limit_mode = "all_unscored" if limit is None else "explicit"
     cap = (all_unscored_cap or all_unscored_max_attempts()) if limit is None else None
     selected_option = all_unscored_choice_label(cap) if limit is None else str(limit)
@@ -504,16 +531,19 @@ def run_unscored_job_backlog(
     if observer is not None and run_id:
         observer.event("stage_id", stage="scoring", ledger_id=run_id)
     try:
-        if enrichment_summary is None:
-            enrichment_summary = run_description_enrichment(
-                limit=enrichment_limit or automatic_enrichment_limit(limit if limit is not None else cap),
-                minimum_words=80, resume_hash=resume_hash,
-                retry_failed=retry_failed, search_request_limit=search_request_limit,
-                recent_hidden_days=recent_hidden_days,
-            )
-        if recent_hidden_days is not None and enrichment_summary.recovery_record_keys is None:
+        if enrichment_summary is not None:
+            scope = enrichment_summary.recovery_record_keys
+        elif recent_hidden_days is not None:
+            # The same planner the enrichment stage uses, for its scope only.
+            from src.enrich_jobs import DEFAULT_ENRICHMENT_LIMIT
+            _, plan_stats = load_daily_enrichment_plan(
+                limit=enrichment_limit or DEFAULT_ENRICHMENT_LIMIT, minimum_words=80, retry_failed=retry_failed,
+                resume_hash=resume_hash, recent_hidden_days=recent_hidden_days)
+            scope = plan_stats.get("recovery_record_keys")
+        else:
+            scope = None
+        if recent_hidden_days is not None and scope is None:
             raise ValueError("Recent recovery requires an explicit record scope")
-        scope = enrichment_summary.recovery_record_keys
         eligible_before = None
         if limit is None:
             # Count with the scoring loader itself, after ingestion/enrichment,
@@ -564,6 +594,7 @@ def run_unscored_job_backlog(
                               "jobs remain for a later run. The backlog is not fully drained.",)
         log_lines = limit_lines + tuple(log_lines) + outcome_lines
         from src.run_report import build_run_report
+        # Scoring alone attempted no enrichment; the report says so (zero attempts).
         run_report = build_run_report(enrichment_summary, newly_scored=summary.scores_saved,
                                       scored_record_keys=getattr(summary, "saved_record_keys", ()))
         def report_scored_cohort():
@@ -577,9 +608,9 @@ def run_unscored_job_backlog(
         if observer is not None and observer.health == "available":
             from src.workflow_observability import observe
             observe(report_scored_cohort)
-        combined_log_lines = (
+        enrichment_log_lines = () if enrichment_summary is None else (
             (
-                "Automatic description enrichment",
+                "Description enrichment",
                 f"Jobs selected: {enrichment_summary.jobs_selected}",
                 f"Jobs processed: {enrichment_summary.jobs_processed}",
                 (
@@ -600,7 +631,11 @@ def run_unscored_job_backlog(
                 "",
             )
             + enrichment_summary.log_lines
-            + ("", "AI scoring")
+            + ("",)
+        )
+        combined_log_lines = (
+            enrichment_log_lines
+            + ("AI scoring",)
             + log_lines
             + ("",)
             + run_report.lines()
@@ -618,10 +653,11 @@ def run_unscored_job_backlog(
             quota_exhausted=summary.quota_exhausted,
             dbt_was_run=summary.dbt_was_run,
             log_lines=combined_log_lines,
-            enrichment_jobs_processed=enrichment_summary.jobs_processed,
+            enrichment_jobs_processed=(enrichment_summary.jobs_processed
+                                       if enrichment_summary is not None else 0),
             jobs_skipped=getattr(summary, "jobs_skipped", 0),
             screening_failures=getattr(summary, "screening_failures", 0),
-            recovery_record_keys=enrichment_summary.recovery_record_keys,
+            recovery_record_keys=scope,
             limit_mode=limit_mode,
             effective_limit=effective_limit,
             eligible_before_scoring=eligible_before,

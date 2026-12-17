@@ -1692,6 +1692,19 @@ def save_job_eligibility_decision(
         )
 
 
+def _pending_paid_search_by_posting(connection) -> dict:
+    """Read-only; an absent table (older database or snapshot) means none pending."""
+    exists = connection.execute(
+        "SELECT count(*) FROM information_schema.tables WHERE table_name = 'pending_paid_search'").fetchone()[0]
+    if not exists:
+        return {}
+    rows = connection.execute(
+        """SELECT p.local_key, min(pending.pending_since), max(pending.last_deferred_at)
+           FROM pending_paid_search pending JOIN posting_associations p USING(record_key)
+           GROUP BY p.local_key""").fetchall()
+    return {row[0]: (row[1], row[2]) for row in rows}
+
+
 def load_all_jobs(
     resume_hash: str | None = None,
     for_session_snapshot: bool = False,
@@ -2106,8 +2119,14 @@ def load_all_jobs(
 
         columns = [description[0] for description in cursor.description]
         rows = cursor.fetchall()
+        pending_by_posting = _pending_paid_search_by_posting(connection)
 
     jobs = [dict(zip(columns, row)) for row in rows]
+    for job in jobs:
+        # P16: owed paid search for the displayed posting (read-only; any member).
+        pending = pending_by_posting.get(job.get("exact_posting_key"))
+        if pending is not None:
+            job["pending_paid_search_since"], job["pending_paid_search_last_deferred_at"] = pending
     from src.candidate_assessments import overlay_saved_scores
     with (nullcontext(snapshot) if snapshot is not None else get_connection()) as connection:
         overlay_saved_scores(connection, selected_resume_hash, jobs)

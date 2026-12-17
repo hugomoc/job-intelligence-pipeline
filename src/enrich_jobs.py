@@ -55,6 +55,9 @@ from src.enrichment.official_job_resolver import (
     OFFICIAL_SEARCH_DEFERRED,
     OFFICIAL_INSUFFICIENT_IDENTITY,
     OfficialJobResolutionResult,
+    paid_search_budget_deferral,
+    paid_search_due,
+    paid_search_pending,
     fetch_candidate_description,
     ats_type_for_url,
     looks_like_individual_posting_url,
@@ -238,6 +241,8 @@ class EnrichmentBatchSummary:
     persistence_error: int = 0
     source_outcomes: dict[str, dict[str, int]] = field(default_factory=dict)
     processed_record_keys: tuple[str, ...] = ()
+    # P16: deferrals are not failures; each job lands in exactly one bucket.
+    accounting: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -407,6 +412,49 @@ def initialize_enrichment_tables() -> None:
         # P1c-2: persistent employer ownership registry (additive, idempotent).
         from src.employer_ownership_registry import ensure_tables as ensure_registry_tables
         ensure_registry_tables(connection)
+        ensure_pending_paid_search_table(connection)
+
+
+# P16 (approved schema addition): paid-search work deferred by an exhausted
+# budget. Scheduling state only; official, identity and ownership evidence stay
+# in job_enrichment_attempts and are never written by a deferral.
+PENDING_PAID_SEARCH_DDL = """
+CREATE TABLE IF NOT EXISTS pending_paid_search (
+    record_key VARCHAR PRIMARY KEY,
+    pending_since TIMESTAMPTZ NOT NULL,
+    last_deferred_at TIMESTAMPTZ NOT NULL,
+    deferral_count INTEGER NOT NULL DEFAULT 1,
+    employer_ats_completed_at TIMESTAMPTZ,
+    source_completed_at TIMESTAMPTZ
+)
+"""
+PENDING_PAID_SEARCH_FIELDS = (
+    "pending_paid_search_since", "pending_paid_search_last_deferred_at", "pending_paid_search_deferral_count",
+    "pending_employer_ats_completed_at", "pending_source_completed_at",
+)
+
+
+def ensure_pending_paid_search_table(connection) -> None:
+    connection.execute(PENDING_PAID_SEARCH_DDL)
+
+
+def pending_paid_search_table_exists(connection) -> bool:
+    return bool(connection.execute(
+        "SELECT count(*) FROM information_schema.tables WHERE table_name = 'pending_paid_search'"
+    ).fetchone()[0])
+
+
+def _annotate_pending_paid_search(connection, jobs) -> None:
+    """Read-only: a missing table (older database, read-only replay) means none pending."""
+    if not jobs or not pending_paid_search_table_exists(connection):
+        return
+    pending = {row[0]: row[1:] for row in connection.execute(
+        "SELECT record_key, pending_since, last_deferred_at, deferral_count, employer_ats_completed_at,"
+        " source_completed_at FROM pending_paid_search").fetchall()}
+    for job in jobs:
+        values = pending.get(job.get("record_key"))
+        if values is not None:
+            job.update(zip(PENDING_PAID_SEARCH_FIELDS, values))
 
 
 def requires_identity_validation(
@@ -856,6 +904,12 @@ def needs_official_resolution(
     if not status:
         return True
 
+    if paid_search_due(job, now=now, cooldown_days=OFFICIAL_RETRY_COOLDOWN_DAYS):
+        # P16: the lookup never reached paid search (budget exhausted); it is
+        # pending work, not an attempt, so no retry cooldown of its own applies.
+        # A newer non-completing outcome's cooldown still does (then it resumes).
+        return True
+
     if status not in OFFICIAL_RETRY_STATUSES and not (
             status == OFFICIAL_FOUND_VERIFIED and job.get("requires_trusted_posting_key")):
         return True
@@ -869,6 +923,87 @@ def needs_official_resolution(
         return True
 
     return last_official_attempt <= official_retry_cutoff(now)
+
+
+# P16: free stages a budget deferral completed, timestamped per stage in
+# pending_paid_search. Each stage has its own freshness.
+STAGE_EMPLOYER_ATS = "employer_ats"
+STAGE_SOURCE = "source"
+_STAGE_FIELDS = ((STAGE_EMPLOYER_ATS, "pending_employer_ats_completed_at"),
+                 (STAGE_SOURCE, "pending_source_completed_at"))
+
+
+def paid_search_budget_deferred(job: dict[str, Any]) -> bool:
+    """The legacy official marker only (rows written before pending_paid_search)."""
+    return paid_search_budget_deferral(job.get("official_url_status"),
+                                       job.get("official_url_validation_reason"))
+
+
+def reusable_paid_search_stages(job: dict[str, Any], now: datetime | None = None) -> frozenset[str]:
+    """Free stages this record completed before its pending search, still fresh.
+
+    Within the existing official retry window (7 days) per stage. Legacy
+    markers have no stage times and reuse nothing.
+    """
+    if not paid_search_pending(job):
+        return frozenset()
+    reference = now or datetime.now(timezone.utc)
+    cutoff = official_retry_cutoff(reference)
+    fresh = set()
+    for stage, field_name in _STAGE_FIELDS:
+        completed = as_utc_datetime(job.get(field_name))
+        if completed is not None and cutoff < completed <= reference:
+            fresh.add(stage)
+    return frozenset(fresh)
+
+
+def _write_pending_paid_search_state(connection, record_key, *, deferred_at=None, stages=frozenset(),
+                                     clear=False) -> None:
+    """Inside the caller's transaction: record a deferral, or clear the pending work."""
+    if clear:
+        connection.execute("DELETE FROM pending_paid_search WHERE record_key = ?", [record_key])
+        return
+    stamps = [deferred_at if stage in stages else None for stage, _ in _STAGE_FIELDS]
+    connection.execute(
+        """
+        INSERT INTO pending_paid_search (record_key, pending_since, last_deferred_at, deferral_count,
+                                         employer_ats_completed_at, source_completed_at)
+        VALUES (?, ?, ?, 1, ?, ?)
+        ON CONFLICT (record_key) DO UPDATE SET
+            last_deferred_at = excluded.last_deferred_at,
+            deferral_count = pending_paid_search.deferral_count + 1,
+            employer_ats_completed_at = COALESCE(excluded.employer_ats_completed_at,
+                                                 pending_paid_search.employer_ats_completed_at),
+            source_completed_at = COALESCE(excluded.source_completed_at, pending_paid_search.source_completed_at)
+        """,
+        [record_key, deferred_at, deferred_at, *stamps])
+
+
+def _pending_paid_search_resolved(job, official_resolution, persisted_official_status,
+                                  complete_description_saved) -> bool:
+    """Only completed paid search or valid evidence making it unnecessary clears it.
+
+    Never: a failed/blocked source fetch, a policy skip, a LinkedIn cooldown,
+    a circuit-open or deadline deferral, or an incomplete free result.
+    """
+    status = getattr(official_resolution, "status", None)
+    if job.get("paid_search_completed") and status in GENUINE_SEARCH_OUTCOMES:
+        return True   # the paid search ran and produced a genuine outcome
+    if persisted_official_status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED} and status in {
+            OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}:
+        return True   # a free stage established the posting: search is no longer needed
+    # Existing rule: search runs only while the description is missing. A
+    # complete description saved by a free stage, with search skipped for that
+    # reason, makes the owed search unnecessary.
+    return (complete_description_saved
+            and job.get("search_skipped_reason") == "description_recovered_from_email")
+
+
+# Search-stage outcomes that complete the owed paid search (a genuine miss included).
+GENUINE_SEARCH_OUTCOMES = {
+    OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED, OFFICIAL_NOT_FOUND, OFFICIAL_AMBIGUOUS,
+    OFFICIAL_BLOCKED, OFFICIAL_INSUFFICIENT_IDENTITY,
+}
 
 
 def policy_skip_cooling(
@@ -1778,10 +1913,17 @@ def skip_automatic_enrichment_dispatch(job, skips):
     return status is not None
 
 
+def _with_pending_filter(connection, sql):
+    """P16: the targeted prefilter keeps records that owe a paid search."""
+    pending = ("OR raw_jobs.record_key IN (SELECT record_key FROM pending_paid_search)"
+               if pending_paid_search_table_exists(connection) else "")
+    return sql.replace("/*P16_PENDING*/", pending)
+
+
 def _load_enrichment_rows(resume_hash, targeted_retry_only):
     with get_connection() as connection:
         _register_enrichment_posting_status(connection)
-        cursor = connection.execute(
+        cursor = connection.execute(_with_pending_filter(connection,
     """
     WITH all_jobs AS (
         -- Score joins stay local to the same scoped source identity.
@@ -1808,7 +1950,7 @@ def _load_enrichment_rows(resume_hash, targeted_retry_only):
                       AND transient_attempt.official_url_source = 'search'
                   )
               )
-        ))
+        ) /*P16_PENDING*/)
     ),
 
     best_rule_match AS (
@@ -1955,7 +2097,7 @@ def _load_enrichment_rows(resume_hash, targeted_retry_only):
         jobs.discovered_at DESC,
         jobs.title,
         jobs.company_name
-    """,
+    """),
             [targeted_retry_only, resume_hash, resume_hash, MATCHER_PROMPT_VERSION, EXCLUDED_TITLE_SQL_REGEX],
     )
 
@@ -1970,6 +2112,7 @@ def _classify_enrichment_rows(jobs):
     with get_connection() as connection:
         annotate_description_attachments(connection, jobs)
         _annotate_actionability_status(connection, jobs)
+        _annotate_pending_paid_search(connection, jobs)
 
     for job in jobs:
         current_word_count = count_words(
@@ -2199,6 +2342,7 @@ def load_jobs_to_enrich(
             official_status_value(job) in {OFFICIAL_SEARCH_DEFERRED, OFFICIAL_INSUFFICIENT_IDENTITY}
             or (official_status_value(job) in {OFFICIAL_ERROR, OFFICIAL_BLOCKED}
                 and job.get("official_url_source") == "search")
+            or paid_search_pending(job)   # P16: owed paid search is not filtered out here
         )
         if retry_official_search and not transient_search:
             continue
@@ -2424,6 +2568,8 @@ def process_enrichment_batch(
     processed_count = 0
     processed_record_keys: list[str] = []
     source_outcomes: dict[str, dict[str, int]] = {}
+    accounting = dict(paid_search_deferred=0, rate_limit_deferred=0, genuine_failures=0,
+                      persistence_errors=0, other_outcomes=0)
     stopped_for_time_budget = False
     started_at = time.monotonic()
     log_lines: list[str] = []
@@ -2550,6 +2696,7 @@ def process_enrichment_batch(
             # The identity guard and atomic save retain the prior attempt.
             # Do not retry the rejected result under a fetch-error disguise.
             totals["persistence_error"] += 1
+            accounting["persistence_errors"] += 1
             if stored_status == "fetch_error":
                 totals["fetch_error"] += 1
             outcome = "rejected" if isinstance(error, ValueError) else "failed"
@@ -2579,6 +2726,17 @@ def process_enrichment_batch(
                 outcomes["newly_matched"] += saved.newly_matched
             updated_count += updated
             totals[stored_status] = totals.get(stored_status, 0) + 1
+            official = processed.official_resolution
+            deferred_by_budget = bool(official) and paid_search_budget_deferral(
+                getattr(official, "status", None), getattr(official, "official_url_validation_reason", None))
+            bucket = ("paid_search_deferred" if deferred_by_budget else
+                      "rate_limit_deferred" if stored_status == RATE_LIMIT_DEFERRED and saved is None else
+                      "genuine_failures" if stored_status in FAILED_STATUSES else "other_outcomes")
+            accounting[bucket] += 1
+            if deferred_by_budget:
+                log("Paid search deferred: search budget exhausted; pending, not failed "
+                    + ("(repeated deferral with nothing new retrieved: nothing written)" if saved is None else
+                       f"({'description updated, ' if updated else ''}no attempt counted, no cooldown)"))
             log(
                 f"Status: {stored_status}; "
                 f"words: {result.word_count}; "
@@ -2622,6 +2780,7 @@ def process_enrichment_batch(
         persistence_error=totals["persistence_error"],
         source_outcomes=source_outcomes,
         processed_record_keys=tuple(processed_record_keys),
+        accounting=accounting,
     )
 
 
@@ -2966,6 +3125,17 @@ def save_enrichment_attempt(
         # A resolved employer posting is still saved, exactly as when the
         # source fetch is actually rate-limited.
         final_status = "blocked"
+    # P16: the paid-search budget, not retrieval, stopped this job. The free
+    # stages' genuine results are saved; the attempt counter, any earlier
+    # official outcome and its retry time are not changed.
+    budget_deferred = bool(official_resolution) and paid_search_budget_deferral(
+        getattr(official_resolution, "status", None),
+        getattr(official_resolution, "official_url_validation_reason", None))
+    if budget_deferred and job.get("paid_search_redeferred") and description_update is None:
+        # A resumed job found search still unaffordable and retrieved nothing
+        # new: write nothing. The attempt row, pending_since, last_deferred_at,
+        # deferral_count and both stage times stand (reported in the run log).
+        return None
     identity_validation = _validate_official_identity_for_save(
         job, result, identity_validation, official_resolution,
     )
@@ -3079,10 +3249,11 @@ def save_enrichment_attempt(
         identity_validation.company_similarity if identity_validation else None,
         identity_validation.reason if identity_validation else None,
     ]
-    description_updated = newly_recovered_complete = False
+    description_updated = newly_recovered_complete = saved_complete = False
     with get_connection() as connection:
         if description_update is not None:
             ensure_attachment_table(connection)
+        ensure_pending_paid_search_table(connection)
         connection.execute("BEGIN TRANSACTION")
         try:
             _ensure_ownership_link_column(connection)
@@ -3103,14 +3274,33 @@ def save_enrichment_attempt(
             ).fetchone()
             previous_official_status = previous_official[0] if previous_official else None
             attempt_count = previous_attempt_count + 1
-            if final_status == POLICY_SKIPPED:
-                # A policy skip keeps the persisted counter (read in this transaction).
+            if final_status == POLICY_SKIPPED or budget_deferred:
+                # A policy skip or a paid-search budget deferral keeps the
+                # persisted counter (read in this transaction).
                 prior_count = connection.execute(
                     "SELECT attempt_count FROM job_enrichment_attempts WHERE record_key = ?",
                     [job["record_key"]],
                 ).fetchone()
                 attempt_count = int(prior_count[0] or 0) if prior_count else 0
-            if (official_resolution is not None
+            if budget_deferred:
+                # P16: a budget deferral is not an official outcome. The earlier
+                # outcome (none, NOT_FOUND, BLOCKED, MATCHED, FOUND_VERIFIED, ...),
+                # its reason, time, identity and ownership evidence are kept as
+                # persisted; pending_paid_search records the owed search. Genuine
+                # evidence that invalidates a matched posting still applies.
+                prior_status = official_status_value({"official_url_status": previous_official_status})
+                invalidated = (prior_status == OFFICIAL_MATCHED_UNVERIFIED
+                               and matched_posting_invalidated(result, final_status, previous_official[14]))
+                if prior_status and not invalidated:
+                    official_values = [previous_official[1], previous_official[0], *previous_official[2:9]]
+                    key_values = list(previous_official[9:14])
+                    ownership_link = previous_official[23]
+                    if prior_status == OFFICIAL_MATCHED_UNVERIFIED:
+                        attempt_evidence = list(previous_official[14:22])
+                        description_source = previous_official[22]
+                else:
+                    official_values = [None] * 9
+            elif (official_resolution is not None
                     and official_resolution.status == OFFICIAL_MATCHED_UNVERIFIED
                     and official_status_value({"official_url_status": previous_official_status})
                     == OFFICIAL_FOUND_VERIFIED):
@@ -3260,10 +3450,11 @@ def save_enrichment_attempt(
                 ).fetchone()
                 if saved_description is not None:
                     description_updated = previous_description[0] != saved_description[0]
+                    saved_complete = assess_description_quality(saved_description[0]).full_jd
                     newly_recovered_complete = (
                         description_updated
                         and not assess_description_quality(previous_description[0]).full_jd
-                        and assess_description_quality(saved_description[0]).full_jd
+                        and saved_complete
                     )
                     if description_update_trusted:
                         supersede_attachment(connection, job["record_key"])
@@ -3277,6 +3468,14 @@ def save_enrichment_attempt(
                         """UPDATE job_enrichment_attempts SET status = 'not_improved',
                                error_message = ? WHERE record_key = ?""",
                         [USER_PASTED_RETAINED, job["record_key"]])
+            # P16: pending paid search, in the SAME transaction as the evidence.
+            if budget_deferred:
+                _write_pending_paid_search_state(
+                    connection, job["record_key"], deferred_at=datetime.now(timezone.utc),
+                    stages=job.get("paid_search_stages_completed") or frozenset())
+            elif _pending_paid_search_resolved(job, official_resolution, persisted_official_status,
+                                               description_updated and saved_complete):
+                _write_pending_paid_search_state(connection, job["record_key"], clear=True)
             connection.execute("COMMIT")
         except Exception:
             connection.execute("ROLLBACK")
@@ -3697,6 +3896,13 @@ def process_enrichment_job(
     job["retrieval_diagnostics"] = []
     job["employer_discovery_trace"] = []
     job["untrusted_ats_leads"] = []
+    job["paid_search_redeferred"] = False
+    job["paid_search_completed"] = False
+    job["paid_search_stages_completed"] = frozenset()
+    # P16: a fresh paid-search budget deferral already completed these free
+    # stages; only the search stage is still owed.
+    reused_stages = (reusable_paid_search_stages(job) if job.get("needs_official_resolution")
+                     else frozenset())
     needs_description = bool(
         job.get(
             "needs_description_enrichment",
@@ -3758,7 +3964,8 @@ def process_enrichment_job(
     # An email URL that is itself a specific ATS posting already is the company's ATS.
     source_is_company_ats = bool(ats_type_for_url(apply_url)) and looks_like_individual_posting_url(apply_url)
     employer_stage_ran = (needs_description and not source_is_company_ats
-                          and job.get("needs_official_resolution") is not False)
+                          and job.get("needs_official_resolution") is not False
+                          and STAGE_EMPLOYER_ATS not in reused_stages)
     recovered_from_employer = False
     if employer_stage_ran:
         official_resolution = _official_resolution_stage(
@@ -3777,13 +3984,18 @@ def process_enrichment_job(
                 resolution=official_resolution, validation=official_resolution.identity_validation)
 
     source_started = time.monotonic()
-    if needs_description and not recovered_from_employer:
+    source_reused = needs_description and not recovered_from_employer and STAGE_SOURCE in reused_stages
+    if needs_description and not recovered_from_employer and not source_reused:
         source_result = fetch_job_description(
             url=job["apply_url"],
             client=client,
         )
     else:
         source_result = existing_description_result(job)
+        if STAGE_SOURCE in reused_stages:
+            # The stored outcome of the source fetch completed before the deferral.
+            from dataclasses import replace
+            source_result = replace(source_result, http_status=job.get("previous_http_status"))
     job["enrichment_timing"]["source_fetch_ms"] = round(
         1000 * (time.monotonic() - source_started), 1
     )
@@ -3805,7 +4017,8 @@ def process_enrichment_job(
         stored_error = result.error_message
         updated = True
 
-    if needs_description and not recovered_from_employer and result.status == "enriched":
+    if (needs_description and not recovered_from_employer and not source_reused
+            and result.status == "enriched"):
         identity_validation = validate_enrichment_identity(
             job=job,
             result=result,
@@ -3842,13 +4055,14 @@ def process_enrichment_job(
         retrieval_diagnostics.record(
             job, stage="source", url=job.get("apply_url"), result=source_result,
             method=("stored_description" if not needs_description else
+                    "reused_before_paid_search" if source_reused else
                     "policy" if source_result.status == POLICY_SKIPPED else
                     "cooldown_skip" if source_deferred else "http_get"),
             identity=(None if identity_validation is None else
                       ("accepted: " if identity_validation.accepted else "rejected: ")
                       + str(identity_validation.reason)),
         )
-        if needs_description:
+        if needs_description and not source_reused:
             from src.workflow_diagnostics import emit_retrieval_evaluation
             from src.workflow_observability import observe
             observe(emit_retrieval_evaluation, job, source_result, route="source",
@@ -3884,14 +4098,15 @@ def process_enrichment_job(
 
     # Public search is the last stage. After the employer stages it runs only
     # while the description is still missing, and never for staffing agencies.
-    search_skipped = employer_stage_ran and (updated or agency)
+    direct_completed = employer_stage_ran or STAGE_EMPLOYER_ATS in reused_stages
+    search_skipped = direct_completed and (updated or agency)
     if search_skipped and official_resolution is None:
         job["search_skipped_reason"] = (
             "staffing_agency_manual_review" if agency and not updated else "description_recovered_from_email")
     if source_deferred and not search_skipped and official_resolution is None:
         search_skipped = True
         job["search_skipped_reason"] = "linkedin_rate_limit_cooldown"
-    later_stages = (SEARCH_STAGE,) if employer_stage_ran else (DIRECT_STAGE, SEARCH_STAGE)
+    later_stages = (SEARCH_STAGE,) if direct_completed else (DIRECT_STAGE, SEARCH_STAGE)
     if source_protected and SEARCH_STAGE in later_stages:
         later_stages = tuple(stage for stage in later_stages if stage != SEARCH_STAGE)
         if not search_skipped and official_resolution is None:
@@ -3935,6 +4150,27 @@ def process_enrichment_job(
                     USER_PASTED_RETAINED if job.get("manual_description_active") else
                     "The matched posting description was not an improvement on the existing description."
                 )
+
+    if official_resolution is not None and paid_search_budget_deferral(
+            getattr(official_resolution, "status", None),
+            getattr(official_resolution, "official_url_validation_reason", None)):
+        # Search was reached. Record only the free stages that genuinely
+        # COMPLETED in this execution; reused stages keep their original times.
+        source_fetched = needs_description and not recovered_from_employer and not source_reused
+        direct_ran = employer_stage_ran or DIRECT_STAGE in later_stages
+        # Employer discovery that ran out of its page allowance or deadline
+        # stopped early; a source request refused (cooldown, policy) or never
+        # answered (transport error) did not complete.
+        direct_complete = direct_ran and not any(
+            event.get("reason") == "public_request_budget_exhausted"
+            for event in job.get("employer_discovery_trace", []))
+        source_complete = (source_fetched and source_result.http_status is not None
+                           and source_result.status not in {POLICY_SKIPPED, RATE_LIMIT_DEFERRED})
+        job["paid_search_stages_completed"] = frozenset(
+            stage for stage, done in ((STAGE_EMPLOYER_ATS, direct_complete), (STAGE_SOURCE, source_complete))
+            if done)
+        # Nothing was retrieved this time: the earlier deferral stands as written.
+        job["paid_search_redeferred"] = bool(reused_stages) and not (source_fetched or direct_ran)
 
     return EnrichmentProcessingResult(
         result=result,
@@ -4083,6 +4319,17 @@ def main() -> None:
         ),
     )
 
+    parser.add_argument(
+        "--search-request-limit",
+        type=int,
+        default=None,
+        help=(
+            "Optional maximum paid search-provider requests for this run "
+            "(failed requests included; cache hits excluded). Jobs that still "
+            "need search afterwards are deferred, not failed. Default: no limit."
+        ),
+    )
+
     arguments = parser.parse_args()
 
     if arguments.limit < 1:
@@ -4102,6 +4349,10 @@ def main() -> None:
         and arguments.max_seconds <= 0
     ):
         print("--max-seconds must be greater than 0.")
+        raise SystemExit(1)
+
+    if arguments.search_request_limit is not None and arguments.search_request_limit < 0:
+        print("--search-request-limit cannot be negative.")
         raise SystemExit(1)
 
     handled_skips = {}
@@ -4149,6 +4400,9 @@ def main() -> None:
     )
 
     with create_http_client() as client:
+        if arguments.search_request_limit is not None:
+            from src.enrichment.public_search import SearchRequestBudget
+            client.search_request_budget = SearchRequestBudget(arguments.search_request_limit)
         batch_summary = process_enrichment_batch(
             jobs,
             client=client,
@@ -4181,6 +4435,9 @@ def main() -> None:
             print(
                 f"{status}: {count}"
             )
+    for bucket, count in (getattr(batch_summary, "accounting", None) or {}).items():
+        if count:
+            print(f"{bucket}: {count}")
 
     if batch_summary.descriptions_updated:
         print(

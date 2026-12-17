@@ -27,7 +27,6 @@ from src.ui.daily_workflow_service import (
     EnrichmentSummary,
     DailyWorkflowError,
     ScoringBacklogStatus,
-    automatic_enrichment_limit,
     run_unscored_job_backlog,
 )
 
@@ -61,16 +60,13 @@ def test_resume_profile_cache_survives_scoring_model_change() -> None:
             assert loaded.professional_summary == profile.professional_summary
 
 
-def test_automatic_enrichment_limit_uses_shared_default() -> None:
+def test_enrichment_limit_default_is_unchanged() -> None:
     assert DEFAULT_ENRICHMENT_LIMIT == 25
-    assert automatic_enrichment_limit(20) == DEFAULT_ENRICHMENT_LIMIT
 
 
-def test_automatic_enrichment_limit_expands_with_larger_ai_limit() -> None:
-    assert automatic_enrichment_limit(50) == 50
-
-
-def test_run_unscored_job_backlog_uses_broader_enrichment_limit() -> None:
+def test_run_unscored_job_backlog_never_starts_enrichment() -> None:
+    # P16: scoring alone used to run an enrichment batch sized from the scoring
+    # limit (max(limit, 25)) with the paid-search budget. It now enriches nothing.
     observed_limits: list[int] = []
     original_enrichment = daily_workflow_service.run_description_enrichment
     original_capture = daily_workflow_service.capture_stdout_lines
@@ -140,10 +136,7 @@ def test_run_unscored_job_backlog_uses_broader_enrichment_limit() -> None:
         daily_workflow_service.start_scoring_run = original_start_run
         daily_workflow_service.finish_scoring_run = original_finish_run
 
-    assert observed_limits == [
-        DEFAULT_ENRICHMENT_LIMIT,
-        50,
-    ]
+    assert observed_limits == []
 
 
 def test_scoring_run_history_persists_latest_log() -> None:
@@ -537,9 +530,8 @@ def test_streamlit_invalid_screening_setting_blocks_scoring_workflows() -> None:
 
 def main() -> None:
     test_resume_profile_cache_survives_scoring_model_change()
-    test_automatic_enrichment_limit_uses_shared_default()
-    test_automatic_enrichment_limit_expands_with_larger_ai_limit()
-    test_run_unscored_job_backlog_uses_broader_enrichment_limit()
+    test_enrichment_limit_default_is_unchanged()
+    test_run_unscored_job_backlog_never_starts_enrichment()
     test_scoring_run_history_persists_latest_log()
     test_daily_workflow_completes_after_real_guard_rejection()
     test_orchestration_failure_still_has_generic_error()

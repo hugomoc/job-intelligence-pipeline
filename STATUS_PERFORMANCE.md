@@ -23,7 +23,7 @@ Snapshot invalidation/revision rules:
 
 - Successful ingestion with inserted jobs: invalidate jobs, sidebar and Operations.
 - Enrichment with processed attempts: invalidate descriptions/provenance views.
-- Scoring with saved scores or automatic enrichment: invalidate; a changed resume
+- Scoring with saved scores (scoring alone never enriches): invalidate; a changed resume
   hash also invalidates. No-op scoring reuses data.
 - Changed requested resume hash: reload once; cache counts per resume/threshold.
 - Refresh saved jobs: explicitly reload all data. Use this after out-of-band CLI

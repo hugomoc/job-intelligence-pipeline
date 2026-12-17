@@ -390,8 +390,11 @@ def run_service(limit, fakes, *, enrichment=None, **kwargs):
          patch.object(job_screening,'evaluate_job_eligibility',side_effect=fakes.screen), \
          patch.object(job_screening,'evaluate_job_eligibility_openai',side_effect=fakes.screen), \
          patch.object(svc,'start_scoring_run',return_value=None), \
-         patch.object(svc,'run_description_enrichment',side_effect=enrichment or (lambda **kw:no_enrichment())), \
+         patch.object(svc,'run_description_enrichment',side_effect=AssertionError('scoring never enriches')), \
          redirect_stdout(io.StringIO()):
+        if enrichment is not None:
+            # The daily run's own enrichment stage, before scoring (P16).
+            kwargs.setdefault('enrichment_summary', enrichment())
         return svc.run_unscored_job_backlog(resume_hash=NEW,limit=limit,minimum_rule_score=0,**kwargs)
 
 
