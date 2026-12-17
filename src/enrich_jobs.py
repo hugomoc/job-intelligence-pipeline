@@ -3696,6 +3696,7 @@ def process_enrichment_job(
     job["public_search_diagnostics"] = []
     job["retrieval_diagnostics"] = []
     job["employer_discovery_trace"] = []
+    job["untrusted_ats_leads"] = []
     needs_description = bool(
         job.get(
             "needs_description_enrichment",

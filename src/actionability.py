@@ -17,7 +17,7 @@ from src.enrichment.job_description import (extract_job_description_from_html, w
 from src.enrichment.job_identity import AUTHORITATIVE_LOCATION_SOURCES, validate_job_identity
 from src.residency_eligibility import INELIGIBLE, evaluate_residency, parse_residency
 from src.verified_posting_identity import (verified_posting_key_from_url, verified_key_metadata_is_trusted,
-    normalize_official_url, url_requisition_ids)
+    normalize_official_url, route_fragment, url_requisition_ids)
 
 STATUSES = ('ACTIVE', 'INACTIVE', 'LOCATION_MISMATCH', 'UNKNOWN')
 @dataclass(frozen=True)
@@ -141,7 +141,8 @@ def _same_activity_posting(original_url, scope, url):
             return scope == scoped_posting_key(verified_posting_key_from_url(url), url)
         # Historical evidence that cannot be associated may still support a
         # record-local check of the exact specific URL.
-        return normalize_official_url(original_url) == normalize_official_url(url)
+        return (normalize_official_url(original_url) == normalize_official_url(url)
+                and route_fragment(original_url) == route_fragment(url))
     except (TypeError, ValueError):
         return False
 

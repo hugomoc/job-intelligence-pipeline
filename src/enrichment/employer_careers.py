@@ -189,6 +189,169 @@ def excluded_corporate_lead(url):
     ))
 
 
+# P10: ATS links published on an employer page that lacks organization metadata.
+# Missing metadata is not a contradiction, but it is not ownership proof either:
+# such a link is an UNTRUSTED discovery lead. It never creates employer
+# provenance, a careers proof, a cache entry or a registry admission. Postings
+# found through it are ordinary ATS candidates (at most MATCHED_UNVERIFIED after
+# the existing identity and ATS-reported-company checks). Hosted tenants
+# (Pinpoint, Rippling, Breezy) need an attested chain for any posting identity
+# (P1c-1), so their leads are recorded but not pursued.
+UNTRUSTED_ATS_LEAD_FOUND = 'untrusted_ats_link_found'
+UNTRUSTED_ATS_LEADS_CONFLICTING = 'untrusted_ats_links_conflicting'
+UNTRUSTED_ATS_LEAD_NOT_PURSUED = 'untrusted_ats_lead_not_pursued'
+UNTRUSTED_ATS_LEAD_PURSUED = 'untrusted_ats_lead_pursued'
+_CAREERS_LINK_LABEL = re.compile(
+    r"\b(?:careers?|jobs?|join (?:our|the) team|open (?:positions|roles)|we(?:'|’)?re hiring)\b", re.I)
+# Tenant inventories the existing ATS parsers already read (public JSON APIs).
+# Greenhouse is regional: its endpoint comes from the published board's region
+# (see lead_region / greenhouse.greenhouse_board_api_url), never a default.
+_TENANT_API = {
+    'greenhouse': None,
+    'lever': 'https://api.lever.co/v0/postings/{slug}?mode=json',
+    'ashby': 'https://api.ashbyhq.com/posting-api/job-board/{slug}',
+    'smartrecruiters': 'https://api.smartrecruiters.com/v1/companies/{slug}/postings',
+}
+
+
+def lead_region(provider, url):
+    """Recruitment region a lead is bound to: Greenhouse 'standard'/'eu', '' when not
+    applicable, None when a Greenhouse host's region is not a supported one."""
+    if provider != 'greenhouse':
+        return ''
+    from src.enrichment.ats.greenhouse import greenhouse_region
+    return greenhouse_region(url)
+
+
+def untrusted_ats_links(html, base_url):
+    """Careers/jobs-labelled links to one recognised ATS tenant, in document order.
+
+    Returns ``[(url, provider, tenant, region)]``, one entry per distinct
+    tenant; identical slugs in different Greenhouse regions are distinct. Links
+    without a careers/jobs label (news, partner logos, advertisements), job
+    aggregators and protected application/sign-in destinations are ignored.
+    """
+    from src.enrichment.official_job_resolver import KNOWN_ATS_DOMAINS
+    from src.enrichment.retrieval_policy import classify_blocked_destination
+    from src.verified_posting_identity import recruitment_scope
+    # Fast path: relative links stay on the employer's host, so a page that
+    # never names an ATS domain has no ATS link (avoids a second HTML parse).
+    lowered = (html or '').casefold()
+    if not any(domain in lowered for domain in KNOWN_ATS_DOMAINS):
+        return []
+    found = {}
+    for anchor in BeautifulSoup(html or '', 'html.parser').find_all('a', href=True):
+        if not _CAREERS_LINK_LABEL.search(anchor.get_text(' ', strip=True)):
+            continue
+        target = urljoin(base_url, anchor['href'])
+        if (not public_https_url(target) or excluded_corporate_lead(target)
+                or classify_blocked_destination(target)):
+            continue
+        provider, tenant = recruitment_scope(target)
+        if provider in ('', 'host', 'shared_platform') or not tenant:
+            continue
+        found.setdefault((provider, tenant, lead_region(provider, target)), target)
+    return [(url, provider, tenant, region) for (provider, tenant, region), url in found.items()]
+
+
+def record_untrusted_ats_leads(job, pages):
+    """Record ATS links from already-fetched employer pages (no request is made)."""
+    trace = job.setdefault('employer_discovery_trace', [])
+    leads = job.setdefault('untrusted_ats_leads', [])
+    known = {(lead['provider'], lead['tenant'], lead['region']) for lead in leads}
+    for html, url in pages:
+        for link, provider, tenant, region in untrusted_ats_links(html, url):
+            if (provider, tenant, region) in known:
+                continue
+            known.add((provider, tenant, region))
+            leads.append(dict(url=link, provider=provider, tenant=tenant, region=region, published_on=url,
+                              pursued=False))
+            trace.append(dict(url=link, reason=UNTRUSTED_ATS_LEAD_FOUND, provider=provider, region=region,
+                              published_on=url,
+                              detail='organization metadata missing; untrusted discovery lead, not ownership evidence'))
+
+
+def untrusted_ats_candidates(job, client, *, deadline=None):
+    """Bounded pursuit of the recorded untrusted lead: one tenant, one request.
+
+    Only a single unambiguous tenant is pursued. Candidates keep their ATS
+    source and carry no employer provenance, so the resolver's unchanged
+    checks decide whether they can be a matched (never verified) posting.
+    """
+    from src.enrichment.ats import ashby, greenhouse, lever, smartrecruiters
+    leads = [lead for lead in job.get('untrusted_ats_leads') or [] if not lead.get('pursued')]
+    if not leads:
+        return []
+    trace = job.setdefault('employer_discovery_trace', [])
+    for lead in leads:
+        lead['pursued'] = True
+    tenants = {(lead['provider'], lead['tenant'], lead['region']) for lead in job['untrusted_ats_leads']}
+    if len(tenants) > 1:
+        trace.append(dict(reason=UNTRUSTED_ATS_LEADS_CONFLICTING,
+                          tenants=sorted(':'.join(filter(None, key)) for key in tenants),
+                          detail='several ATS tenants published; none pursued'))
+        return []
+    lead = leads[0]
+    provider, slug, region = lead['provider'], lead['tenant'], lead['region']
+    if provider == 'greenhouse' and greenhouse.greenhouse_board_api_url(slug, region or '') is None:
+        trace.append(dict(url=lead['url'], reason=UNTRUSTED_ATS_LEAD_NOT_PURSUED, provider=provider,
+                          detail='Greenhouse region not supported'))
+        return []
+    if provider not in _TENANT_API:
+        trace.append(dict(url=lead['url'], reason=UNTRUSTED_ATS_LEAD_NOT_PURSUED, provider=provider,
+                          detail=('hosted-tenant postings require an attested ownership chain'
+                                  if provider in ('pinpoint', 'rippling', 'breezy')
+                                  else 'no tenant inventory parser for this provider')))
+        return []
+    pages = PublicPages(client, trace, limit=1, deadline=deadline)
+    endpoint = (greenhouse.greenhouse_board_api_url(slug, region) if provider == 'greenhouse'
+                else _TENANT_API[provider].format(slug=slug))
+    api = pages.get(endpoint, follow_redirects=False)
+    found = []
+    if api is not None:
+        try:
+            payload = api.json()
+        except ValueError:
+            payload = None
+        company = str(job.get('company_name') or '')
+        if payload is not None:
+            if provider == 'lever':
+                found = lever.parse_lever_jobs(payload, company)
+            elif provider == 'greenhouse':
+                # Parser-synthesized posting URLs stay in the board's region.
+                found = greenhouse.parse_greenhouse_jobs(payload, slug, company, region)
+            else:
+                parser = {'ashby': ashby.parse_ashby_jobs,
+                          'smartrecruiters': smartrecruiters.parse_smartrecruiters_jobs}[provider]
+                found = parser(payload, slug, company)
+    from src.verified_posting_identity import recruitment_scope
+    # Same tenant AND same region: an identical slug on another regional board
+    # (e.g. an absolute_url pointing at the other region) is a different tenant.
+    found = [candidate for candidate in found
+             if recruitment_scope(candidate.url) == (provider, slug)
+             and lead_region(provider, candidate.url) == region and not candidate.employer_provenance]
+    ranked = filter_and_rank_candidates(job, found, max_results=5)
+    trace.append(dict(url=lead['url'], reason=UNTRUSTED_ATS_LEAD_PURSUED, provider=provider, region=region,
+                      candidates_found=len(ranked)))
+    return ranked
+
+
+def untrusted_lead_region_conflict(job, candidate_url, final_url):
+    """A candidate from a pursued Greenhouse lead whose fetch ended in another region.
+
+    Applies only to candidates of the recorded untrusted lead's tenant and region;
+    other Greenhouse routes are unchanged.
+    """
+    from src.verified_posting_identity import recruitment_scope
+    for lead in job.get('untrusted_ats_leads') or []:
+        if (lead.get('provider') == 'greenhouse' and lead.get('pursued')
+                and recruitment_scope(candidate_url) == ('greenhouse', lead['tenant'])
+                and lead_region('greenhouse', candidate_url) == lead['region']):
+            final_region = lead_region('greenhouse', final_url or candidate_url)
+            return final_region is not None and final_region != lead['region']
+    return False
+
+
 # Generic leading words never identify an employer's domain on their own.
 PARENT_PROBE_STOP_WORDS = frozenset({
     'a', 'an', 'the', 'and', 'of', 'at', 'for', 'in', 'on', 'by', 'to', 'with',
@@ -652,6 +815,7 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
                     continue
                 failure, organization = corporate_brand_evidence(response.text, company, final_root)
                 organization_page = None
+                page = None
                 if failure == 'organization_data_missing':
                     # Approved alternative (C): JSON-LD on ONE same-host About/
                     # Company/legal page linked from the root. One extra GET at
@@ -674,6 +838,13 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
                                 failure = linked_failure
                     elif link:
                         trace.append(dict(url=link, reason='organization_page_unavailable_or_cross_host'))
+                if failure == 'organization_data_missing':
+                    # P10: missing metadata is not a contradiction. ATS links the
+                    # already-fetched pages publish become UNTRUSTED leads only.
+                    same_host_page = page is not None and (page.url.host or '').casefold() == (
+                        urlsplit(final_root).hostname or '').casefold()
+                    record_untrusted_ats_leads(job, [(response.text, final_root)] + (
+                        [(page.text, str(page.url))] if same_host_page else []))
                 if failure:
                     # Capture revalidation at the probe, before a later request
                     # or batch save can reorder this observation.
