@@ -43,25 +43,20 @@ class Route:
     def progress(self, status):
         self.status = status
 
-    def fetched_metadata(self, mailbox, sequence, response):
+    def fetched_metadata(self, mailbox, sequence, response, by_uid=False):
         # Inspect already-received protocol data. No IMAP command or state change.
+        # P15: a UID FETCH response begins with the SEQUENCE number; it is matched
+        # on its UID attribute instead.
         if not isinstance(response, bytes):
             return
         envelope = re.match(rb"([1-9][0-9]*) \(", response)
-        if not envelope or envelope[1] != sequence:
+        if not envelope or (not by_uid and envelope[1] != sequence):
             return
-        attributes = []
-        nesting = 0
-        for token in re.findall(rb'"(?:[^"\\]|\\.)*"|[()]|[^ ()"]+', response[envelope.end():]):
-            if token == b"(":
-                nesting += 1
-            elif token == b")":
-                if not nesting:
-                    break
-                nesting -= 1
-            elif not nesting:
-                attributes.append(token)
+        from src.connectors.yahoo_imap import response_attributes
+        attributes = response_attributes(response)
         uid_values = [value for name, value in zip(attributes, attributes[1:]) if name.upper() == b"UID"]
+        if by_uid and uid_values != [sequence]:
+            return
         validity = getattr(mailbox, "untagged_responses", {}).get("UIDVALIDITY") or []
         uid = None
         if (len(uid_values) == len(validity) == 1
@@ -190,7 +185,10 @@ class Route:
         if status is None:
             status = self.status
             if status == "completed":
-                if counts.get("parser_exceptions") or counts.get("fetch_failures"):
+                # P15: one unreadable message no longer fails its folder; any
+                # retrieval, MIME or parser failure still marks the folder partial.
+                if (counts.get("parser_exceptions") or counts.get("fetch_failures")
+                        or counts.get("mime_failures") or counts.get("incomplete")):
                     status = "partial"
                 elif self.scan.get("matches")==0:
                     status = "empty_search"

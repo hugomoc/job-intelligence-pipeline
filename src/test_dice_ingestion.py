@@ -136,9 +136,17 @@ class Mailbox:
         count = len(self.folders[self.folder])
         return "OK", [" ".join(str(i) for i in range(1, count + 1)).encode()]
 
+    def uid(self, command, *args):
+        # P15: UID SEARCH/FETCH; in this stand-in UIDs equal sequence numbers.
+        return self.search(*args) if command.upper() == "SEARCH" else self.fetch(*args)
+
     def fetch(self, number, parts):
-        assert parts == "(RFC822)"
-        return "OK", [(number + b" (RFC822)", self.folders[self.folder][int(number) - 1]), b")"]
+        # P15: header-only inventory, then non-mutating BODY.PEEK[] downloads.
+        assert parts in {yahoo_imap.HEADER_FETCH_ITEMS, yahoo_imap.BODY_FETCH_ITEMS}, parts
+        self.log.append(("fetch", number, parts))
+        # P15 revision 3: the answer names the UID it belongs to (here equal to the number).
+        return "OK", [(number + b" (UID " + number + b" BODY[] {1})", self.folders[self.folder][int(number) - 1]),
+                      b")"]
 
 
 def ingest(messages: list[bytes], *, spy: list | None = None, log: list | None = None) -> tuple[int, int, int]:

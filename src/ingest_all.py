@@ -6,6 +6,7 @@ records, and refresh rule-match inputs after ingestion.
 """
 
 from collections.abc import Callable
+from datetime import date, datetime, timedelta, timezone
 import os
 from typing import Any
 
@@ -45,7 +46,74 @@ ParserFunction = Callable[
     [dict[str, Any]],
     list[dict[str, Any]],
 ]
-DEFAULT_EMAIL_READ_LIMIT = 50
+# P15: ordinary daily ingestion processes the whole eligible inventory of each
+# enabled folder: every message received within the lookback window. Older mail
+# is historical recovery (P19). There is no overall message cap; a source-level
+# ``email_limit`` remains only as an explicit diagnostic cap and is reported.
+DEFAULT_LOOKBACK_DAYS = 14
+LOOKBACK_DAYS_ENV = "EMAIL_INGESTION_LOOKBACK_DAYS"
+
+# Documented ingestion counters (per folder route, summed per run).
+INGESTION_COUNTERS = {
+    "enabled_folders": "enabled routes with a parser that ingestion attempted",
+    "folders_inspected": "folders whose eligible inventory was searched",
+    "folders_failed": "folders that could not be inspected (credentials, connection, select or search)",
+    "folders_incomplete": "inspected folders not fully covered (lost connection or a diagnostic cap)",
+    "eligible_discovered": "messages in the lookback window found by the folder search",
+    "previously_processed_skipped": "messages with a processed marker; recognised from headers, no body download",
+    "metadata_fetches": "header-only fetches (Message-ID, Date, Subject, From, To, INTERNALDATE)",
+    "bodies_downloaded": "full message bodies downloaded",
+    "emails_parsed": "emails handed to a parser",
+    "positive_extractions": "parsed emails that inserted at least one new raw record",
+    "duplicate_only_extractions": "parsed emails whose records were all already stored (marker written)",
+    "confirmed_non_job": "zero-output emails a parser positively classified as non-job (not marked)",
+    "uncertain_zero_output": "zero-output emails without such a classification (not marked; retried later)",
+    "retrieval_failures": "header or body fetches that failed, or bodies that did not match their headers",
+    "parsing_failures": "parser exceptions (not marked; retried later)",
+    "new_records_inserted": "new raw_jobs rows",
+    "duplicate_records_encountered": "extracted records already stored",
+    "markers_written": "processed-email markers written in this run",
+    "eligible_left_unprocessed": "eligible messages neither previously processed nor marked in this run",
+    # P15 revision 2: coverage and previously discovered unfinished work.
+    "folders_retrieval_incomplete": "inspected folders with any header/body retrieval failure, identity mismatch or lost connection",
+    "folders_processing_complete": "inspected folders with complete retrieval and no outstanding unfinished email",
+    "pending_due": "older unfinished emails (outside the window) located and attempted this run",
+    "pending_waiting": "older unfinished emails not yet due (parser unchanged, safety interval not elapsed); not retrieved",
+    "pending_missing": "older unfinished emails that a clean relocation search did not find (row kept)",
+    "pending_unresolved": "unfinished records whose locator cannot be trusted (other UIDVALIDITY epoch or account)",
+    "relocation_failures": "relocation lookups that failed (no evidence of absence; retried next run)",
+    "outstanding_unfinished": "pending_emails rows remaining for the route after the run",
+    # Revision 3.
+    "duplicate_physical_messages": "discovered physical copies of a canonical email already selected or attempted in this execution (no body, no parse)",
+    "folders_uidvalidity_unavailable": "inspected folders whose UIDVALIDITY was missing, ambiguous, malformed or not positive (locators unscoped)",
+}
+
+
+def utc_now() -> datetime:
+    """The ingestion clock (patched by deterministic tests)."""
+    return datetime.now(timezone.utc)
+
+
+def ingestion_lookback_days(source: dict[str, Any] | None = None) -> int:
+    raw = (source or {}).get("lookback_days", os.getenv(LOOKBACK_DAYS_ENV, ""))
+    try:
+        value = int(str(raw).strip()) if str(raw).strip() else DEFAULT_LOOKBACK_DAYS
+    except ValueError:
+        value = DEFAULT_LOOKBACK_DAYS
+    return value if value >= 1 else DEFAULT_LOOKBACK_DAYS
+
+
+def ingestion_since(source: dict[str, Any] | None = None, *, today: date | None = None) -> date:
+    reference = today or utc_now().date()
+    return reference - timedelta(days=ingestion_lookback_days(source))
+
+
+def new_ingestion_counters() -> dict[str, int]:
+    return dict.fromkeys(INGESTION_COUNTERS, 0)
+
+
+def ingestion_accounting_line(counters: dict[str, int]) -> str:
+    return "Ingestion accounting: " + "; ".join(f"{key}={counters.get(key, 0)}" for key in INGESTION_COUNTERS)
 
 
 def parse_indeed_message(
@@ -240,19 +308,31 @@ PARSERS: dict[str, ParserFunction] = {
 
 def ingest_source(
     source: dict[str, Any],
+    *,
+    counters: dict[str, int] | None = None,
+    attempted_keys: set | None = None,
 ) -> tuple[int, int, int]:
-    """Ingest one configured mailbox folder without deleting source emails."""
+    """Ingest one configured mailbox folder without deleting source emails.
+
+    ``attempted_keys`` is shared by every route of one execution, so a canonical
+    email is downloaded and parsed at most once per execution (Revision 3).
+    """
     route = route_for(source, source["source_id"] in PARSERS)
+    local = new_ingestion_counters()
     try:
-        result = _ingest_source(source, route)
+        result = _ingest_source(source, route, local, set() if attempted_keys is None else attempted_keys)
     except BaseException:
         notify(route, "finish", "failed")
         raise
+    finally:
+        if counters is not None:
+            for key, value in local.items():
+                counters[key] = counters.get(key, 0) + value
     notify(route, "finish")
     return result
 
 
-def _ingest_source(source, route):
+def _ingest_source(source, route, counters, attempted_keys):
     source_id = source["source_id"]
     source_name = source["source_name"]
     folder_name = source["mailbox_folder"]
@@ -267,20 +347,21 @@ def _ingest_source(source, route):
         )
         return 0, 0, 0
 
+    counters["enabled_folders"] += 1
     print(f"\nProcessing {source_name}")
     print(f"Folder: {folder_name}")
     load_dotenv(ENV_PATH)
-    email_limit = int(
-        source.get(
-            "email_limit",
-            os.getenv(
-                "YAHOO_EMAIL_READ_LIMIT",
-                str(DEFAULT_EMAIL_READ_LIMIT),
-            ),
-        )
-    )
+    # Explicit diagnostic cap only (never set by ordinary configuration).
+    email_limit = int(source["email_limit"]) if source.get("email_limit") is not None else None
+    since = ingestion_since(source)
+    print(f"Eligible window: received since {since.isoformat()} ({ingestion_lookback_days(source)} days)")
 
-    notify(route, "metric", limit=email_limit)
+    if email_limit is not None:
+        notify(route, "metric", limit=email_limit)
+    stats: dict[str, Any] = {}
+    from src.pending_emails import PendingStore, parser_fingerprint
+    account_env = source.get("username_env", "YAHOO_EMAIL")
+    pending = PendingStore(source_id, account_env, folder_name, parser_fingerprint(parser), utc_now())
     try:
         messages = read_messages(
             **({"observer": route} if route else {}),
@@ -295,38 +376,96 @@ def _ingest_source(source, route):
                 "password_env",
                 "YAHOO_APP_PASSWORD",
             ),
+            since=since,
+            is_processed=lambda metadata: is_email_processed(source=source_id, email_metadata=metadata),
+            stats=stats,
+            pending=pending,
+            canonical_key=pending.email_key,
+            attempted_keys=attempted_keys,
         )
     except ValueError as error:
+        counters["folders_failed"] += 1
         print(f"Skipping {source_name}: {error}")
         return 0, 0, 0
     except RuntimeError as error:
+        counters["folders_failed"] += 1
         print(f"Skipping {source_name}: {error}")
         return 0, 0, 0
 
-    notify(route, "progress", "completed")
+    counters["folders_inspected"] += 1
+    discovered = int(stats.get("discovered", len(messages)) or 0)
+    counters["eligible_discovered"] += discovered
+    counters["metadata_fetches"] += int(stats.get("header_fetches", 0) or 0)
+    counters["bodies_downloaded"] += int(stats.get("bodies_downloaded", 0) or 0)
+    counters["retrieval_failures"] += int(stats.get("header_failures", 0) or 0)
+    incomplete = bool(stats.get("incomplete")) or bool(stats.get("outside_limit"))
+    counters["folders_incomplete"] += incomplete
+    # Revision 3: relocation failures (F4) and an unusable UIDVALIDITY (F1) are
+    # retrieval gaps too.
+    retrieval_incomplete = (bool(stats.get("incomplete")) or bool(stats.get("uidvalidity_unavailable")) or any(
+        int(stats.get(key, 0) or 0) for key in ("header_failures", "body_failures", "identity_mismatches",
+                                                "relocation_failures")))
+    counters["duplicate_physical_messages"] += int(stats.get("duplicate_physical_messages", 0) or 0)
+    if stats.get("uidvalidity_unavailable"):
+        counters["folders_uidvalidity_unavailable"] += 1
+        print("UIDVALIDITY unavailable or invalid for this folder: discovered emails are kept as "
+              "session-only provisional records; any whose headers fail stay unresolved.")
+    for key in ("pending_due", "pending_waiting", "pending_missing", "pending_unresolved", "relocation_failures"):
+        counters[key] += pending.counts.get(key, 0)
+
+    notify(route, "progress", "completed" if not stats.get("incomplete") else "partial")
     notify(route, "prepare", messages)
+
+    def finish_coverage(extra_retrieval_failures: int) -> None:
+        outstanding = pending.outstanding()
+        counters["outstanding_unfinished"] += outstanding
+        incomplete_retrieval = retrieval_incomplete or extra_retrieval_failures > 0
+        counters["folders_retrieval_incomplete"] += incomplete_retrieval
+        counters["folders_processing_complete"] += (not incomplete_retrieval and not incomplete
+                                                    and outstanding == 0)
+        if outstanding:
+            print(f"Outstanding unfinished emails for this folder: {outstanding}")
+
     if not messages:
         print("No emails found.")
+        counters["eligible_left_unprocessed"] += max(
+            discovered - int(stats.get("duplicate_physical_messages", 0) or 0), 0)
+        finish_coverage(0)
         return 0, 0, 0
 
     source_inserted = 0
     source_duplicates = 0
     source_emails_skipped = 0
-
+    markers_written = 0
+    # Each email is attempted at most once per execution (oldest first).
+    message_retrieval_failures = 0
+    relocated_marked = 0
     for message in messages:
         notify(route, "begin", message)
-        if is_email_processed(
+        if message.get("retrieval_failed"):
+            counters["retrieval_failures"] += 1
+            message_retrieval_failures += 1
+            notify(route, "message", "retrieval_failed")
+            pending.record(message, "retrieval_failed", parsed=False)
+            print(f"\nEmail not retrieved ({message.get('retrieval_reason', 'failed')}); it stays pending.")
+            continue
+        if message.get("already_processed") or is_email_processed(
             source=source_id,
             email_metadata=message,
         ):
+            if not message.get("already_processed"):
+                pending.clear(message)   # an authoritative marker: any leftover work is done
             notify(route, "message", "marker_hit", marker_hits=1)
             source_emails_skipped += 1
             continue
 
         notify(route, "message", "started", dispatched=1)
+        counters["emails_parsed"] += 1
         try:
             jobs = parser(message)
         except Exception as error:
+            counters["parsing_failures"] += 1
+            pending.record(message, "parsing_failed", parsed=True)
             notify(route, "message", "parser_exception", parser_exceptions=1)
             print(
                 "\nUnable to parse email: "
@@ -340,6 +479,10 @@ def _ingest_source(source, route):
 
         notify(route, "diagnose", parser, message, jobs)
         if not jobs:
+            diagnostics = getattr(parser, "observability_diagnostics", None)
+            classification = getattr(diagnostics(message, jobs), "classification", None) if diagnostics else None
+            counters["confirmed_non_job" if classification == "confirmed_non_job" else "uncertain_zero_output"] += 1
+            pending.record(message, "uncertain_zero_output", parsed=True)
             notify(route, "message", "zero_output", zero_output=1)
             print(
                 "\nNo jobs extracted from email: "
@@ -364,6 +507,12 @@ def _ingest_source(source, route):
             notify(route, "message", "failed", marker_failures=1)
             raise
         notify(route, "message", "completed", marker_completed=1)
+        markers_written += 1
+        relocated_marked += bool(message.get("relocated"))
+        counters["markers_written"] += 1
+        counters["positive_extractions" if inserted else "duplicate_only_extractions"] += 1
+        counters["new_records_inserted"] += inserted
+        counters["duplicate_records_encountered"] += duplicates
 
         source_inserted += inserted
         source_duplicates += duplicates
@@ -373,10 +522,19 @@ def _ingest_source(source, route):
         print(f"Inserted: {inserted}")
         print(f"Already stored: {duplicates}")
 
+    counters["previously_processed_skipped"] += source_emails_skipped
+    counters["eligible_left_unprocessed"] += max(
+        discovered - source_emails_skipped - int(stats.get("duplicate_physical_messages", 0) or 0)
+        - (markers_written - relocated_marked), 0)
+    finish_coverage(message_retrieval_failures)
     print(
         "Previously processed emails skipped: "
         f"{source_emails_skipped}"
     )
+    if stats.get("incomplete"):
+        print("Folder not fully covered: the mailbox connection ended early; remaining mail stays eligible.")
+    if stats.get("outside_limit"):
+        print(f"Diagnostic email_limit applied: {stats['outside_limit']} eligible emails not examined.")
 
     return (
         source_inserted,
@@ -395,6 +553,8 @@ def main() -> None:
     total_inserted = 0
     total_duplicates = 0
     total_emails_skipped = 0
+    counters = new_ingestion_counters()
+    attempted_keys: set = set()
 
     print("Starting job ingestion")
 
@@ -403,7 +563,7 @@ def main() -> None:
             inserted,
             duplicates,
             emails_skipped,
-        ) = ingest_source(source)
+        ) = ingest_source(source, counters=counters, attempted_keys=attempted_keys)
 
         total_inserted += inserted
         total_duplicates += duplicates
@@ -427,6 +587,11 @@ def main() -> None:
         f"{processed_email_count}"
     )
     print(f"Total jobs in DuckDB: {len(stored_jobs)}")
+    print(ingestion_accounting_line(counters))
+    if counters["folders_failed"] or counters["folders_incomplete"] or counters["folders_retrieval_incomplete"]:
+        print("Mailbox coverage: INCOMPLETE (a folder failed or an email could not be retrieved).")
+    if counters["outstanding_unfinished"]:
+        print(f"Outstanding unfinished emails: {counters['outstanding_unfinished']} (they stay eligible)")
 
     source_counts: dict[str, int] = {}
 

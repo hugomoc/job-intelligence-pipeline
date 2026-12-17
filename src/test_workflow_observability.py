@@ -63,7 +63,12 @@ class Mailbox:
 
     def fetch(self,number,fields):
         self.calls.append(("fetch",number,fields))
-        return "OK",[(b"RFC822",fixture_mail(int(number)))]
+        # P15 revision 3: an IMAP FETCH answer names the UID it belongs to.
+        return "OK",[(number+b" (UID "+number+b" RFC822 {1}",fixture_mail(int(number)))]
+
+    def uid(self,command,*args):
+        # P15: UID SEARCH/FETCH; in this fixture UIDs equal sequence numbers.
+        return self.search(*args) if command.upper()=="SEARCH" else self.fetch(*args)
 
 
 def posting(n):
@@ -102,7 +107,9 @@ def test_mailbox_calls_persistence_projection_and_redaction(root,isolated_db,mon
     with obs.bind(run):
         assert ingest_all.ingest_source(source)==expected==(3,1,0)
     assert Mailbox.calls == baseline_calls
-    assert len([c for c in baseline_calls if c[0]=="fetch"])==4
+    # P15: headers for every eligible message, bodies only for the newest 4 (diagnostic cap).
+    assert len([c for c in baseline_calls if c[0]=="fetch" and c[2]==yahoo_imap.HEADER_FETCH_ITEMS])==5
+    assert len([c for c in baseline_calls if c[0]=="fetch" and c[2]==yahoo_imap.BODY_FETCH_ITEMS])==4
     run.finish(ui=True,resume=RESUME)
     summary = json.loads((run.directory/"summary.json").read_text())
     assert summary["recording_health"]=="available"
@@ -278,7 +285,8 @@ def test_conflicted_members_do_not_inherit_other_members_status(root,isolated_db
     run.finish()
 
 
-@pytest.mark.parametrize(("limit","available"),[(0,5),(-2,3),(10,5)])
+# P15: email_limit is an explicit diagnostic cap (newest N); a negative value is ignored.
+@pytest.mark.parametrize(("limit","available"),[(0,0),(-2,5),(10,5)])
 def test_limit_semantics_and_empty_search(root,isolated_db,monkeypatch,limit,available):
     class Empty(Mailbox):
         def search(self,*args):
@@ -643,13 +651,14 @@ def test_imap_failure_evidence_preserves_original_calls(root, monkeypatch, failu
     run.finish()
     route, = run.routes.values()
     metrics = route["metrics"]
-    assert route["outcome"] == failure
+    # P15: an unparsable message no longer fails its folder; the folder is partial.
+    assert route["outcome"] == ("partial" if failure == "mime_failed" else failure)
     assert "examined" not in metrics and "committed" not in metrics
     assert route["examined_distinct"] is None and route["traceable"] is None
     assert ("matches" in metrics) == (failure == "mime_failed")
     if failure == "mime_failed":
-        assert metrics["mime_failures"] == metrics["mime_started"] == metrics["fetched"] == 1
-        assert "normalized" not in metrics
+        assert metrics["mime_failures"] == metrics["mime_started"] == metrics["fetched"] == 5
+        assert "normalized" not in metrics and metrics["selected"] == 0
     if failure == "auth_failed":
         assert metrics["connected"] == 1 and "authenticated" not in metrics
 
@@ -660,9 +669,10 @@ def test_returned_imap_metadata_uses_matching_sequence_and_explicit_zone(root, m
 
         def fetch(self, number, fields):
             self.calls.append(("fetch", number, fields))
-            response = (b'5 (FLAGS (UID 99) UID 21 INTERNALDATE " 5-Dec-2026 05:45:00 +0530" RFC822 {42}'
-                        if number == b"5" else
-                        b'3 (UID 98 INTERNALDATE " 5-Dec-2026 05:45:00 +0530" RFC822 {42}')
+            # P15: a UID FETCH answer carries the requested UID (nested FLAGS UID is ignored);
+            # only message 5's own response carries an INTERNALDATE.
+            response = (b'5 (FLAGS (UID 99) UID 5 INTERNALDATE " 5-Dec-2026 23:45:00 +0530" RFC822 {42}'
+                        if number == b"5" else number + b' (UID ' + number + b' RFC822 {42}')
             return "OK", [(response, fixture_mail(int(number)))]
 
     WithMetadata.calls = []
@@ -677,14 +687,21 @@ def test_returned_imap_metadata_uses_matching_sequence_and_explicit_zone(root, m
     events, _ = obs.read_prefix(run.directory / "events.jsonl")
     first, second = (e for e in events if e["event"] == "message_started")
     assert route["outcome"] == "limited_all_processed" and route["metrics"]["outside_limit"] == 3
+    # P15: header-only inventory of every eligible message; processed ones need no body.
+    since = "SINCE " + yahoo_imap.imap_since(ingest_all.ingestion_since(SOURCE))
     assert WithMetadata.calls == [
-        ("connect",), ("login",), ("select", "jobs/Linkedin", True), ("search", None, "ALL"),
-        ("fetch", b"5", "(RFC822)"), ("fetch", b"4", "(RFC822)"),
+        ("connect",), ("login",), ("select", "jobs/Linkedin", True), ("search", None, since),
+        *[("fetch", str(n).encode(), yahoo_imap.HEADER_FETCH_ITEMS) for n in range(1, 6)],
     ]
-    assert first["message"] == run.token("uid", route["route"], "fixture", "77", "21")
-    assert first["delivery_date"] == "2026-12-05T00:15:00+00:00"
-    assert first["sender_date"] == "2026-12-05T09:00:00-08:00"
-    assert second["basis"] == "scoped_header" and second["delivery_date"] is None
+    # Each message is bound to its own UID; only 5's response carries a delivery
+    # date (the newest, converted from +0530), and the nested FLAGS UID is ignored.
+    by_message = {e["message"]: e for e in (first, second)}
+    five = by_message[run.token("uid", route["route"], "fixture", "77", "5")]
+    four = by_message[run.token("uid", route["route"], "fixture", "77", "4")]
+    assert (first, second) == (four, five)
+    assert five["delivery_date"] == "2026-12-05T18:15:00+00:00"
+    assert five["sender_date"] == "2026-12-05T09:00:00-08:00"
+    assert four["basis"] == "scoped_uid" and four["delivery_date"] is None
     assert route["metrics"]["delivery_known"] == 1
 
 
@@ -743,17 +760,16 @@ def test_all_selected_processed_requires_the_complete_selection(root, monkeypatc
         Selected.calls = []
         run = obs.Workflow("ingestion")
         with obs.bind(run):
-            expected = (0, 0, 0 if loses_response else 5)
+            # P15: one lost response no longer discards the folder's other messages.
+            expected = (0, 0, 4 if loses_response else 5)
             assert ingest_all.ingest_source(dict(SOURCE, email_limit=10)) == expected
         run.finish()
         route, = run.routes.values()
         assert route["outcome"] == outcome
-        assert route["metrics"]["fetch_attempts"] == route["metrics"]["selected"] == 5
+        assert route["metrics"]["fetch_attempts"] == 5
+        assert route["metrics"]["selected"] == 5 - int(loses_response)
         assert route["metrics"]["fetch_failures"] == int(loses_response)
-        if loses_response:
-            assert "examined" not in route["metrics"]
-        else:
-            assert route["metrics"]["marker_hits"] == 5
+        assert route["metrics"]["marker_hits"] == 5 - int(loses_response)
 
 
 def test_untraceable_existing_row_is_not_a_confirmed_visibility_miss(root):
@@ -1179,7 +1195,7 @@ def test_ingestion_abort_leaves_later_configured_route_unmeasured(root, monkeypa
     monkeypatch.setattr(service, "load_sources", lambda: routes)
     attempted = []
 
-    def ingest(source):
+    def ingest(source, **kwargs):
         attempted.append(source["source_id"])
         if len(attempted) == 2:
             raise RuntimeError("synthetic early ingestion failure")
