@@ -137,6 +137,10 @@ def initialize_database() -> None:
             """
         )
 
+        # P15 revision 2: discovered but unfinished email work (approved table).
+        from src.pending_emails import ensure_table as ensure_pending_emails_table
+        ensure_pending_emails_table(connection)
+
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS application_status (
@@ -275,20 +279,29 @@ def mark_email_processed(
     ]
 
     with get_connection() as connection:
-        connection.execute(
-            """
-            INSERT OR IGNORE INTO processed_emails (
-                email_key,
-                source,
-                email_message_id,
-                email_subject,
-                email_date,
-                source_folder
+        # P15 revision 2: the completed marker and the email's unfinished work
+        # are written and cleared atomically.
+        connection.execute("BEGIN TRANSACTION")
+        try:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO processed_emails (
+                    email_key,
+                    source,
+                    email_message_id,
+                    email_subject,
+                    email_date,
+                    source_folder
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                connection_values,
             )
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            connection_values,
-        )
+            connection.execute("DELETE FROM pending_emails WHERE email_key = ?", [email_key])
+            connection.execute("COMMIT")
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise
 
 
 def insert_jobs(

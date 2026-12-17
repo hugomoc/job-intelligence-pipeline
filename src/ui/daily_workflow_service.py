@@ -87,6 +87,8 @@ class IngestionSummary:
     processed_emails: int
     total_jobs: int
     log_lines: tuple[str, ...]
+    # P15: documented counters (src.ingest_all.INGESTION_COUNTERS), summed over folders.
+    accounting: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -201,6 +203,9 @@ def run_email_ingestion() -> IngestionSummary:
         duplicate_jobs = 0
         skipped_emails = 0
         log_lines: list[str] = []
+        from src.ingest_all import ingestion_accounting_line, new_ingestion_counters
+        counters = new_ingestion_counters()
+        attempted_keys: set = set()      # one attempt per canonical email per execution
 
         for source in sources:
             (
@@ -213,6 +218,8 @@ def run_email_ingestion() -> IngestionSummary:
             ) = capture_stdout_lines(
                 ingest_source,
                 source,
+                counters=counters,
+                attempted_keys=attempted_keys,
             )
 
             log_lines.extend(source_log_lines)
@@ -237,6 +244,12 @@ def run_email_ingestion() -> IngestionSummary:
             )
 
         stored_jobs = get_raw_jobs()
+        log_lines.append(ingestion_accounting_line(counters))
+        if counters["folders_failed"] or counters["folders_incomplete"] or counters["folders_retrieval_incomplete"]:
+            log_lines.append("Mailbox coverage: INCOMPLETE (a folder failed or an email could not be retrieved).")
+        if counters["outstanding_unfinished"]:
+            log_lines.append(f"Outstanding unfinished emails: {counters['outstanding_unfinished']} "
+                             "(they stay eligible)")
 
         return IngestionSummary(
             inserted_jobs=inserted_jobs,
@@ -246,6 +259,7 @@ def run_email_ingestion() -> IngestionSummary:
             processed_emails=get_processed_email_count(),
             total_jobs=len(stored_jobs),
             log_lines=tuple(log_lines),
+            accounting=dict(counters),
         )
 
     except Exception as error:

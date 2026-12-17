@@ -216,6 +216,8 @@ INGESTION_MESSAGES = {
 INGESTION_OPERATIONS = {
     "new_records": "committed", "existing_records": "existing", "db_write_failures": "write_failed",
     "markers_completed": "marker_completed", "marker_failures": "marker_failures",
+    # P15: full message bodies actually downloaded ("retrieved" counts messages examined).
+    "bodies_downloaded": "bodies_downloaded",
 }
 INGESTION_METRICS = ("retrieved", *INGESTION_MESSAGES, *INGESTION_OPERATIONS)
 COMPLETE_ROUTES = {"completed", "empty_search", "all_processed", "limited_all_processed", "disabled"}
