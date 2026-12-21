@@ -335,10 +335,14 @@ def load_daily_enrichment_plan(*, limit=None, minimum_words=80, source=None,
             continuation = Continuation(checkpoint_path())
         if coverage is not None:
             coverage.continuation = continuation
+        # P17B: the home area is read from the active resume at every plan load,
+        # so a changed resume location changes priority without any setting.
+        from src.candidate_location import home_area_for_resume
         selected, stats = plan_daily_enrichment(
             inventory, limit, retry_failed=retry_failed, minimum_words=minimum_words,
             actionability_only=actionability_only, lensa_cap=lensa_cap, prioritize=not scoped,
-            residency=configured_residency(), resume_order=continuation.remaining() if continuation else (),
+            residency=configured_residency(), home=home_area_for_resume(resume_hash),
+            resume_order=continuation.remaining() if continuation else (),
             coverage=coverage if not scoped else None)
         if continuation and continuation.warning:
             stats["continuation_warning"] = True

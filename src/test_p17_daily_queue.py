@@ -10,6 +10,7 @@ from src.enrichment.daily_queue import Continuation, geographic_priority
 from src.enrichment.queue_coverage import Coverage, OUTCOMES
 from src.enrichment.public_search import SearchRequestBudget
 from src.enrichment.rate_limit_cooldown import RATE_LIMIT_DEFERRED
+from src.candidate_location import ResumeLocation, resolve_home_area
 from src.residency_eligibility import Residency
 from src.targeted_enrichment import plan_daily_enrichment
 from src.test_daily_workflow_service import disposable_enrichment_database
@@ -18,6 +19,10 @@ from src.test_p16_independent_budgets import (
     attempt, enrichment_world, new_job, pending, seed, seed_pending,
 )
 from src.ui import daily_workflow_service as service
+
+
+# P17B: a candidate whose active resume says San Diego, CA (resolved from Census data).
+SAN_DIEGO = resolve_home_area(ResumeLocation("San Diego", "CA"))
 
 
 def keys(jobs):
@@ -43,15 +48,15 @@ def test_uneven_sources_and_stable_within_lane_priority():
 
 @pytest.mark.parametrize("location, expected", [
     ("United States (Remote)", "remote_us"), ("Remote - US", "remote_us"),
-    ("Sacramento, CA (Remote)", "remote_us"), ("San Diego, CA (Hybrid)", "hybrid_san_diego"),
-    ("Hybrid - Carlsbad, CA", "hybrid_san_diego"), ("San Diego, TX (Hybrid)", "other"),
-    ("San Diego, CA (On-site)", "onsite_san_diego"),
-    ("San Diego, CA (Onsite)", "onsite_san_diego"),
-    ("On site - Oceanside, CA", "onsite_san_diego"),
-    ("Chula Vista, CA (In-office)", "onsite_san_diego"),
-    ("In-office - Greater San Diego Area", "onsite_san_diego"),
-    ("San Diego County (Hybrid)", "hybrid_san_diego"),
-    ("Escondido, CA (Hybrid)", "hybrid_san_diego"),
+    ("Sacramento, CA (Remote)", "remote_us"), ("San Diego, CA (Hybrid)", "hybrid_local"),
+    ("Hybrid - Carlsbad, CA", "hybrid_local"), ("San Diego, TX (Hybrid)", "other"),
+    ("San Diego, CA (On-site)", "onsite_local"),
+    ("San Diego, CA (Onsite)", "onsite_local"),
+    ("On site - Oceanside, CA", "onsite_local"),
+    ("Chula Vista, CA (In-office)", "onsite_local"),
+    ("In-office - Greater San Diego Area", "onsite_local"),
+    ("San Diego County (Hybrid)", "hybrid_local"),
+    ("Escondido, CA (Hybrid)", "hybrid_local"),
     ("Los Angeles, CA (On-site)", "other"), ("Los Angeles, CA (Hybrid)", "other"),
     ("San Diego, TX (Onsite)", "other"), ("CA (Onsite)", "other"),
     ("San Diego, CA", "other"), ("San Diego, CA (Not onsite)", "other"),
@@ -66,10 +71,10 @@ def test_uneven_sources_and_stable_within_lane_priority():
 def test_geography_never_filters(location, expected):
     row = job(location=location)
     candidate = Residency("US", "CA")
-    assert geographic_priority(row, candidate) == expected
-    assert len(plan_daily_enrichment([row], residency=candidate)[0]) == 1
+    assert geographic_priority(row, candidate, SAN_DIEGO) == expected
+    assert len(plan_daily_enrichment([row], residency=candidate, home=SAN_DIEGO)[0]) == 1
     row.update(description="Applicants must reside in Texas.")
-    assert geographic_priority(row, candidate) == "other"
+    assert geographic_priority(row, candidate, SAN_DIEGO) == "other"
 
 
 def test_geography_then_fresh_recent_retry_old_and_matched_backfill():
@@ -81,12 +86,12 @@ def test_geography_then_fresh_recent_retry_old_and_matched_backfill():
             retry("matched", full=True, status="MATCHED_UNVERIFIED", discovered_at=old)]
     for row in rows[2:]:
         row["location"] = "Remote - United States"
-    planned, stats = plan_daily_enrichment(rows, now=NOW)
+    planned, stats = plan_daily_enrichment(rows, now=NOW, home=SAN_DIEGO)
     assert keys(planned) == ["new", "recent", "retry", "old", "matched", "hybrid", "other"]
-    assert stats["selected_by_geography"] == {"remote_us": 5, "hybrid_san_diego": 1, "other": 1}
+    assert stats["selected_by_geography"] == {"remote_us": 5, "hybrid_local": 1, "other": 1}
 
 
-def test_san_diego_modes_share_source_turns_and_report_separately():
+def test_local_modes_share_source_turns_and_report_separately():
     rows = [
         job("first", source="a", location="San Diego, CA (Onsite)"),
         job("second", source="a", location="San Diego, CA (Hybrid)"),
@@ -100,9 +105,9 @@ def test_san_diego_modes_share_source_turns_and_report_separately():
     for score, row in enumerate(reversed(rows), 1):
         row["rule_score"] = score
     ledger = Coverage()
-    planned, stats = plan_daily_enrichment(rows, now=NOW, coverage=ledger)
+    planned, stats = plan_daily_enrichment(rows, now=NOW, coverage=ledger, home=SAN_DIEGO)
     assert keys(planned) == ["remote", "first", "second", "third", "peer", "fourth", "other"]
-    counts = {"remote_us": 1, "onsite_san_diego": 2, "hybrid_san_diego": 3, "other": 1}
+    counts = {"remote_us": 1, "onsite_local": 2, "hybrid_local": 3, "other": 1}
     assert stats["selected_by_geography"] == stats["eligible_by_geography"] == counts
     report = ledger.finish(SearchRequestBudget(0))
     for unit in ("records", "postings"):
@@ -111,9 +116,9 @@ def test_san_diego_modes_share_source_turns_and_report_separately():
 
 
 @pytest.mark.parametrize("location", ["San Diego, CA (Onsite)", "San Diego, CA (Hybrid)"])
-def test_san_diego_modes_respect_existing_residency_exclusion(location):
+def test_local_modes_respect_existing_residency_exclusion(location):
     row = job(location=location, residency_status="INELIGIBLE")
-    planned, _ = plan_daily_enrichment([row], now=NOW, residency=Residency("US", "CA"))
+    planned, _ = plan_daily_enrichment([row], now=NOW, residency=Residency("US", "CA"), home=SAN_DIEGO)
     assert len(planned) == 1 and planned[0]["geographic_priority"] == "other"
 
 
