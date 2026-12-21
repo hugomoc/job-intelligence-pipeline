@@ -710,20 +710,24 @@ with st.sidebar:
         value=0,
         step=5,
     )
-    enrichment_limit = st.number_input(
-        "Enrichment / employer lookup batch",
-        min_value=1,
-        max_value=100,
-        value=DEFAULT_ENRICHMENT_LIMIT,
-        step=5,
+    all_eligible = st.checkbox(
+        "All eligible", value=True,
+        help="Process the entire daily enrichment queue. Search and scoring budgets remain separate.",
+    )
+    diagnostic_limit = st.number_input(
+        "Enrichment / employer lookup batch", min_value=1, value=DEFAULT_ENRICHMENT_LIMIT, step=5,
+        disabled=all_eligible, help="Optional controlled run limit. Scoped recovery retains its own limit.",
     )
     recent_hidden_recovery = st.checkbox(
         "Recover hidden jobs discovered in the past five days", value=False,
         help="Only postings first discovered in the last 120 hours and absent from the All view. Older backlog is excluded.",
     )
+    enrichment_limit = None if all_eligible else int(diagnostic_limit)
+    if all_eligible and recent_hidden_recovery:
+        enrichment_limit = DEFAULT_ENRICHMENT_LIMIT
     retry_deferred_lookups = st.checkbox(
         "Include eligible deferred employer lookups", value=True,
-        help="Shares the batch limit with fresh work. Seven-day cooldowns and identity checks remain enforced.",
+        help="Shares the daily queue with fresh work. Seven-day cooldowns and identity checks remain enforced.",
     )
     enrichment_search_budget = st.number_input(
         "Maximum search provider requests", min_value=0, max_value=100,
@@ -1072,7 +1076,7 @@ if enrich_descriptions_clicked or (run_daily_clicked and ingestion_succeeded):
         with preserve_workflow_on_error(handled=(DailyWorkflowError,)), bind(observed_workflow), \
                 st.status("Visiting job pages...", expanded=True) as status:
             enrichment_result = run_description_enrichment(
-                limit=int(enrichment_limit),
+                limit=enrichment_limit,
                 minimum_words=80,
                 resume_hash=st.session_state.get("resume_hash"),
                 retry_failed=retry_deferred_lookups,
@@ -1099,6 +1103,15 @@ if enrich_descriptions_clicked or (run_daily_clicked and ingestion_succeeded):
             st.write(f"External requests: {enrichment_result.external_requests}")
             st.write(f"Eligible jobs not processed this run: {enrichment_result.unprocessed_eligible}")
             st.write(f"Search circuit: {enrichment_result.search_circuit}")
+            coverage = getattr(enrichment_result, "queue_coverage", {})
+            if coverage:
+                st.write(f"Queue coverage {coverage['status']} · remaining {coverage['postings']['remaining']}")
+                remaining = coverage["remaining_eligible"]
+                st.write("Still eligible in the original cohort", remaining if remaining is not None else "Unknown")
+                if coverage["continuation_warning"]:
+                    st.warning("Queue restart order could not be reliably checkpointed.")
+                with st.expander("Daily queue reconciliation"):
+                    st.json(coverage)
             if enrichment_result.queue_statistics:
                 st.write(enrichment_result.queue_statistics)
             st.write(
@@ -1135,8 +1148,8 @@ if enrich_descriptions_clicked or (run_daily_clicked and ingestion_succeeded):
                 enrichment_result.log_lines,
             )
             status.update(
-                label="Description enrichment complete",
-                state="complete",
+                label=(f"Description enrichment {coverage['status']}" if coverage else "Description enrichment complete"),
+                state="error" if coverage and coverage["status"] != "complete" else "complete",
             )
             enrichment_succeeded = True
             st.session_state["show_saved_jobs"] = True
@@ -1170,7 +1183,7 @@ if resume_preparation_succeeded and (
                 recent_hidden_days=5 if recent_hidden_recovery else None,
                 enrichment_summary=enrichment_result,
                 # Scoring never enriches (P16); these only scope recent recovery.
-                enrichment_limit=int(enrichment_limit),
+                enrichment_limit=enrichment_limit,
                 retry_failed=retry_deferred_lookups,
                 workflow=(
                     "ingest_enrich_score"
@@ -1232,7 +1245,7 @@ if check_current_postings_clicked and enrichment_result is None:
     try:
         with st.spinner("Resolving eligible employer identities before activity checks…"):
             enrichment_result = run_description_enrichment(
-                limit=int(enrichment_limit), resume_hash=st.session_state.get("resume_hash"),
+                limit=enrichment_limit, resume_hash=st.session_state.get("resume_hash"),
                 retry_failed=retry_deferred_lookups,
                 search_request_limit=int(enrichment_search_budget), actionability_only=True,
                 recent_hidden_days=5 if recent_hidden_recovery else None,
@@ -1797,13 +1810,13 @@ with operations_tab:
         st.subheader("Runnable enrichment and employer verification")
         from src.ui.daily_workflow_service import load_daily_enrichment_plan
         queue_key = (st.session_state.get("resume_hash"),
-                     st.session_state.get("dataset_version", 0), int(enrichment_limit),
+                     st.session_state.get("dataset_version", 0), enrichment_limit,
                      retry_deferred_lookups, recent_hidden_recovery, date.today())
         cached_queue = st.session_state.get("daily_enrichment_queue")
         try:
             if cached_queue is None or cached_queue["key"] != queue_key:
                 _, queue_stats = load_daily_enrichment_plan(
-                    limit=int(enrichment_limit), resume_hash=st.session_state.get("resume_hash"),
+                    limit=enrichment_limit, resume_hash=st.session_state.get("resume_hash"),
                     retry_failed=retry_deferred_lookups,
                     recent_hidden_days=5 if recent_hidden_recovery else None,
                 )
@@ -1818,8 +1831,13 @@ with operations_tab:
                 "fresh_description", "eligible_deferred_retries", "employer_verification_pending",
                 "full_jd_employer_pending", "fit_recommended_employer_pending", "cooldown",
                 "excluded", "retry_disabled", "runnable", "selected")})
+            if "selected_by_geography" in queue_stats:
+                st.write("Selected by geographic priority", queue_stats["selected_by_geography"])
+                st.write("Selected by source", queue_stats["selected_by_source"])
+                st.caption(f"Resuming {queue_stats['resumed']} unvisited turns. "
+                           f"Deferred by manual limits {queue_stats['manual_deferrals']}.")
             st.caption("Counts overlap; eligible retries include employer-only work. "
-                       "Selection shares one batch limit; pending verification is not a visible or active posting.")
+                       "Pending verification is not a visible or active posting.")
             st.dataframe([
                 {"Source": source,
                  "Pending employer identity (all New)": queue_stats['pending_employer_all_new_by_source'][source],

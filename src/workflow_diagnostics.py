@@ -415,6 +415,12 @@ def consolidated_log(run, finished):
         "search_duckduckgo", "search_requests", "search_request_limit")})]
     lines.extend(line(source if stage_has_totals("enrichment_batch") else f"Observed source outcomes ({source})", row)
                  for source, row in sorted(sources.items()))
+    queue = {k[6:]: v for k, v in observed_metrics("enrichment").items() if k.startswith("queue_")}
+    if queue:
+        status = ("interrupted" if queue.get("interrupted") else
+                  "observed only" if not stage_has_totals("enrichment") else
+                  "incomplete" if queue.get("incomplete") else "complete")
+        lines.append(line("Enrichment coverage", {"status": status, **queue}))
     lines += ["", "Candidate identity, ownership and selection"]
     lines.extend(line(event["detail"].get("kind", "Diagnostic"), {
         "source":event["source"], "record":event["record"], **{

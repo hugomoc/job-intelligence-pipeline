@@ -9,11 +9,15 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 from dataclasses import dataclass, field
 
 from src.targeted_enrichment import plan_daily_enrichment, plan_recent_hidden_recovery
 from src.enrichment.capacity import lensa_slot_cap
+from src.enrichment.daily_queue import Continuation, checkpoint_path, search_age
+from src.enrichment.queue_coverage import Coverage
+from src.residency_eligibility import configured_residency
 from src.drain_enrichment_backlog import RateLimitGuard
 from src.enrichment.official_job_resolver import PublicSearchCircuit
 
@@ -129,6 +133,8 @@ class EnrichmentSummary:
     rate_limit_deferred: int = 0
     genuine_failures: int = 0
     unprocessed_eligible: int = 0
+    queue_coverage: dict = field(default_factory=dict)
+    queue_incomplete: int = 0
 
 
 @dataclass(frozen=True)
@@ -289,21 +295,30 @@ def refresh_rule_matches() -> int:
     return len(match_results)
 
 
-def load_daily_enrichment_plan(*, limit, minimum_words=80, source=None,
+def load_daily_enrichment_plan(*, limit=None, minimum_words=80, source=None,
                                retry_failed=True, resume_hash=None,
                                actionability_only=False, recent_hidden_days=None,
-                               include_fresh_cohort=False):
+                               include_fresh_cohort=False, coverage=None):
     """Full stored inventory, then the SAME pure selector for UI and execution.
 
     No generic 10,000-row truncation, no authoritative-reuse writes. Production
     initializers remain normal; read-only replay suppresses migrations explicitly.
     """
+    resume_hash = resume_hash or load_latest_resume_hash(get_model_name())
     inventory = load_jobs_to_enrich(
         limit=limit, minimum_words=minimum_words, source=source,
         retry_failed=retry_failed, force=False, resume_hash=resume_hash,
         deduplicate=False, inventory_only=True,
     )
-    lensa_cap = None if source else lensa_slot_cap("DAILY")
+    scoped = recent_hidden_days is not None or actionability_only
+    if scoped and limit is None:
+        from src.enrich_jobs import DEFAULT_ENRICHMENT_LIMIT
+        limit = DEFAULT_ENRICHMENT_LIMIT
+    # Keep route caps for explicitly scoped work. A configured diagnostic cap
+    # can be used with a manual limit, never for an all-eligible daily run.
+    lensa_cap = None
+    if not source and (scoped or (limit is not None and "ENRICHMENT_LENSA_DAILY_CAP" in os.environ)):
+        lensa_cap = lensa_slot_cap("DAILY")
     if recent_hidden_days is not None:
         from src.repositories.recommendation_repository import load_all_jobs, prepare_job_display
         snapshot = load_all_jobs(resume_hash=resume_hash, for_session_snapshot=True)
@@ -315,9 +330,18 @@ def load_daily_enrichment_plan(*, limit, minimum_words=80, source=None,
             days=recent_hidden_days, retry_failed=retry_failed, minimum_words=minimum_words,
             lensa_cap=lensa_cap)
     else:
-        selected, stats = plan_daily_enrichment(inventory, limit, retry_failed=retry_failed,
-                                               minimum_words=minimum_words,
-                                               actionability_only=actionability_only, lensa_cap=lensa_cap)
+        continuation = None
+        if limit is None and not source and not scoped:
+            continuation = Continuation(checkpoint_path())
+        if coverage is not None:
+            coverage.continuation = continuation
+        selected, stats = plan_daily_enrichment(
+            inventory, limit, retry_failed=retry_failed, minimum_words=minimum_words,
+            actionability_only=actionability_only, lensa_cap=lensa_cap, prioritize=not scoped,
+            residency=configured_residency(), resume_order=continuation.remaining() if continuation else (),
+            coverage=coverage if not scoped else None)
+        if continuation and continuation.warning:
+            stats["continuation_warning"] = True
     if include_fresh_cohort:
         # Fixed once, from the full inventory, when the run's plan loads: the
         # fresh-coverage denominator cannot move during the run.
@@ -334,7 +358,7 @@ def load_daily_enrichment_plan(*, limit, minimum_words=80, source=None,
 
 @stage("enrichment")
 def run_description_enrichment(
-    limit: int,
+    limit: int | None = None,
     minimum_words: int = 80,
     source: str | None = None,
     retry_failed: bool = True,
@@ -347,13 +371,14 @@ def run_description_enrichment(
     """Fetch richer descriptions for stored jobs without changing source rows."""
     try:
         resume_hash = resume_hash or load_latest_resume_hash(get_model_name())
-        if limit < 1 or search_request_limit < 0:
+        if (limit is not None and limit < 1) or search_request_limit < 0:
             raise ValueError("Positive batch size and nonnegative search budget required")
+        ledger = Coverage()
         jobs, queue_summary = load_daily_enrichment_plan(
             limit=limit, minimum_words=minimum_words, source=source,
             retry_failed=retry_failed, resume_hash=resume_hash,
             actionability_only=actionability_only, recent_hidden_days=recent_hidden_days,
-            include_fresh_cohort=True,
+            include_fresh_cohort=True, coverage=ledger,
         )
         fresh = queue_summary.pop("fresh_cohort", None)
         log_lines: list[str] = [
@@ -370,24 +395,47 @@ def run_description_enrichment(
                 jobs, candidates)
         from src.enrichment.public_search import SearchRequestBudget
         budget = SearchRequestBudget(search_request_limit)
+        # An interrupted pass can have unvisited turns ahead of the oldest
+        # debt. Keep their dispatch order without letting them spend its slot.
+        due = min((j for j in jobs if "daily_paid_search_since" in j), key=search_age, default=None)
+        if search_request_limit and due is not None and due is not jobs[0]:
+            budget.held_for = due["record_key"]
         circuit = PublicSearchCircuit()
         guard = RateLimitGuard()
         sent = []
-        with create_http_client() as client:
-            client.search_request_budget = budget
-            client.event_hooks.setdefault("response", []).append(guard.observe)
-            # Appended after the protective request hooks, so a request they
-            # refuse (cooldown, protected destination) is never counted.
-            client.event_hooks.setdefault("request", []).append(lambda request: sent.append(1))
-            batch_summary = process_enrichment_batch(
-                jobs=jobs,
-                client=client,
-                delay_seconds=0.5,
-                max_seconds=max_seconds,
-                search_circuit=circuit,
-                rate_limit_guard=guard,
-                route="recent-hidden enrichment" if recent_hidden_days is not None else "daily enrichment",
-            )
+        report = {}
+        if ledger.continuation:
+            ledger.continuation.start(jobs)
+        reason = "interruption"
+        try:
+            with create_http_client() as client:
+                client.search_request_budget = budget
+                client.event_hooks.setdefault("response", []).append(guard.observe)
+                # Appended after the protective request hooks, so a request they
+                # refuse (cooldown, protected destination) is never counted.
+                client.event_hooks.setdefault("request", []).append(lambda request: sent.append(1))
+                batch_summary = process_enrichment_batch(
+                    jobs=jobs,
+                    client=client,
+                    delay_seconds=0.5,
+                    max_seconds=max_seconds,
+                    search_circuit=circuit,
+                    rate_limit_guard=guard, coverage=ledger if ledger.planned else None,
+                    route="recent-hidden enrichment" if recent_hidden_days is not None else "daily enrichment",
+                )
+
+            reason = ("global_rate_limit" if guard.stopped else
+                      "time_limit" if batch_summary.stopped_for_time_budget else None)
+        finally:
+            if ledger.planned:
+                report = ledger.finish(budget, reason)
+                # Record aggregate counts even on a catchable interruption.
+                stage_counts("enrichment", **{
+                    f"queue_{unit}_{name}": value for unit in ("postings", "records")
+                    for name, value in report[unit].items()
+                }, queue_interrupted=int(bool(reason)), queue_search_requests=budget.attempted,
+                    queue_duration_ms=report["duration_ms"])
+
 
         from src.enrichment.public_search import provider_metrics
         counts = provider_metrics(client)
@@ -425,7 +473,7 @@ def run_description_enrichment(
             f"search cache hits={cache_hits}; descriptions updated={batch_summary.descriptions_updated}; "
             f"deferred by search budget={accounting.get('paid_search_deferred', 0)}; "
             f"deferred by rate limit={accounting.get('rate_limit_deferred', 0)}; "
-            f"genuine failures={accounting.get('genuine_failures', 0)}; "
+            f"genuine failures={report['postings']['unsuccessful'] if report else accounting.get('genuine_failures', 0)}; "
             f"eligible not processed this run={unprocessed}"
         )
 
@@ -434,6 +482,24 @@ def run_description_enrichment(
         if batch_summary.descriptions_updated:
             rule_matches_refreshed = refresh_rule_matches()
 
+        if report:
+            # The end-of-run eligible subset can differ from outstanding
+            # dispositions (e.g. an unsuccessful lookup is now cooling).
+            try:
+                remaining = ledger.remaining_eligible(
+                    load_jobs_to_enrich(limit=None, minimum_words=minimum_words, source=source,
+                                        retry_failed=retry_failed, force=False, resume_hash=resume_hash,
+                                        deduplicate=False, inventory_only=True),
+                    minimum_words=minimum_words, retry_failed=retry_failed)
+            except Exception:
+                remaining = None
+                if report["status"] == "complete":
+                    report["status"] = "incomplete"
+            report["remaining_eligible"] = remaining
+            if remaining is not None:
+                stage_counts("enrichment", queue_due_records=remaining["records"],
+                             queue_due_postings=remaining["postings"])
+            log_lines.append("Daily queue coverage " + json.dumps(report, sort_keys=True))
         return EnrichmentSummary(
             jobs_selected=len(jobs),
             jobs_processed=batch_summary.jobs_processed,
@@ -472,8 +538,11 @@ def run_description_enrichment(
             external_requests=len(sent),
             paid_search_deferred=accounting.get("paid_search_deferred", 0),
             rate_limit_deferred=accounting.get("rate_limit_deferred", 0),
-            genuine_failures=accounting.get("genuine_failures", 0),
+            genuine_failures=(report["postings"]["unsuccessful"] if report else
+                              accounting.get("genuine_failures", 0)),
             unprocessed_eligible=unprocessed,
+            queue_coverage=report,
+            queue_incomplete=int(bool(report and report["status"] != "complete")),
         )
 
     except Exception as error:

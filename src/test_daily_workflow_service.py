@@ -373,7 +373,7 @@ def test_streamlit_renders_partial_enrichment_diagnostics() -> None:
         next(button for button in app.button if button.label == "Enrich descriptions").click().run()
         assert not app.exception, str(app.exception)
         assert not app.error
-        assert any(item.label == "Description enrichment complete" for item in app.status)
+        assert any(item.label == "Description enrichment incomplete" for item in app.status)
         assert any(item.value == "Persistence errors: 1" for item in app.markdown)
         assert any(item.value == "Fetch errors: 0" for item in app.markdown)
         assert any("Persistence rejected" in item.value and "Following Co" in item.value for item in app.code)

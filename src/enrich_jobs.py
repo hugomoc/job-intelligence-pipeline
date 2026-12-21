@@ -227,6 +227,7 @@ class EnrichmentSaveOutcome:
     newly_verified: bool
     # Committed transition INTO the matched-but-ownership-unverified status.
     newly_matched: bool = False
+    pending_search_retained: bool = False
 
 
 @dataclass(frozen=True)
@@ -2189,7 +2190,7 @@ def _handled_enrichment_exclusions(jobs, guarded):
 
 
 def load_jobs_to_enrich(
-    limit: int,
+    limit: int | None,
     minimum_words: int,
     source: str | None,
     retry_failed: bool,
@@ -2561,8 +2562,9 @@ def process_enrichment_batch(
     *,
     force=False,
     route="daily enrichment",
+    coverage=None,
 ) -> EnrichmentBatchSummary:
-    """Process a bounded batch and keep going after per-job failures."""
+    """One pass through the frozen plan, sharing all run-scoped protections."""
     totals = default_enrichment_totals()
     updated_count = 0
     processed_count = 0
@@ -2594,7 +2596,16 @@ def process_enrichment_batch(
             )
             break
 
+        # A subsequent daily chunk must respect a stop from a previous one.
+        # Legacy callers sample their guard after the first attempted save.
+        if coverage and rate_limit_guard is not None and rate_limit_guard.stopped:
+            break
+        if coverage:
+            client.search_request_budget.begin_turn(job["record_key"])
         if not force and skip_automatic_enrichment_dispatch(job, handled_skips):
+            if coverage:
+                coverage.record(job, "dispatch_policy" if job["record_key"] in handled_skips
+                                else "unfinished", client.search_request_budget)
             stage_counts("enrichment_batch",handled_skips=1)
             continue
         log(
@@ -2606,6 +2617,8 @@ def process_enrichment_batch(
 
         try:
             options = {"search_circuit": search_circuit} if search_circuit is not None else {}
+            if coverage:
+                coverage.begin(job, client.search_request_budget)
             stage_counts("enrichment_batch",attempts=1)
             processed = process_enrichment_job(
                 job=job,
@@ -2697,6 +2710,8 @@ def process_enrichment_batch(
             # Do not retry the rejected result under a fetch-error disguise.
             totals["persistence_error"] += 1
             accounting["persistence_errors"] += 1
+            if coverage:
+                coverage.record(job, "persistence_error", client.search_request_budget)
             if stored_status == "fetch_error":
                 totals["fetch_error"] += 1
             outcome = "rejected" if isinstance(error, ValueError) else "failed"
@@ -2733,6 +2748,26 @@ def process_enrichment_batch(
                       "rate_limit_deferred" if stored_status == RATE_LIMIT_DEFERRED and saved is None else
                       "genuine_failures" if stored_status in FAILED_STATUSES else "other_outcomes")
             accounting[bucket] += 1
+            if coverage:
+                if deferred_by_budget:
+                    disposition = "pending_paid_search"
+                elif stored_status == RATE_LIMIT_DEFERRED and saved is None:
+                    disposition = "host_cooldown"
+                elif official and official.status == OFFICIAL_SEARCH_DEFERRED:
+                    disposition = "provider_deferred"
+                elif saved and saved.pending_search_retained:
+                    disposition = "pending_paid_search"
+                elif saved and (updated or saved.newly_verified or saved.newly_matched):
+                    disposition = "completed"
+                elif stored_status == POLICY_SKIPPED:
+                    disposition = "dispatch_policy"
+                elif stored_status in FAILED_STATUSES or (
+                        official and official.status in OFFICIAL_RETRY_STATUSES - {OFFICIAL_MATCHED_UNVERIFIED}):
+                    disposition = "unsuccessful"
+                else:
+                    disposition = "completed"
+                coverage.record(job, disposition, client.search_request_budget,
+                                recovered=bool(saved and saved.newly_recovered_complete))
             if deferred_by_budget:
                 log("Paid search deferred: search budget exhausted; pending, not failed "
                     + ("(repeated deferral with nothing new retrieved: nothing written)" if saved is None else
@@ -3469,6 +3504,7 @@ def save_enrichment_attempt(
                                error_message = ? WHERE record_key = ?""",
                         [USER_PASTED_RETAINED, job["record_key"]])
             # P16: pending paid search, in the SAME transaction as the evidence.
+            pending_retained = job.get("pending_paid_search_since") is not None
             if budget_deferred:
                 _write_pending_paid_search_state(
                     connection, job["record_key"], deferred_at=datetime.now(timezone.utc),
@@ -3476,6 +3512,7 @@ def save_enrichment_attempt(
             elif _pending_paid_search_resolved(job, official_resolution, persisted_official_status,
                                                description_updated and saved_complete):
                 _write_pending_paid_search_state(connection, job["record_key"], clear=True)
+                pending_retained = False
             connection.execute("COMMIT")
         except Exception:
             connection.execute("ROLLBACK")
@@ -3491,6 +3528,7 @@ def save_enrichment_attempt(
 
     return EnrichmentSaveOutcome(
         status=final_status,
+        pending_search_retained=bool(pending_retained or budget_deferred),
         description_updated=description_updated,
         newly_recovered_complete=newly_recovered_complete,
         newly_verified=(

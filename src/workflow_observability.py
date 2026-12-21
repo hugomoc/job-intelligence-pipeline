@@ -22,6 +22,8 @@ import threading
 import time
 import uuid
 
+from src.enrichment.queue_coverage import FIELDS as QUEUE_FIELDS
+
 CURRENT = ContextVar("observed_workflow", default=None)
 CURRENT_STAGE = ContextVar("observed_stage", default=None)
 REPO = Path(__file__).resolve().parents[1]
@@ -41,6 +43,8 @@ STAGE_FIELDS = frozenset("candidates_selected screened failed attempts jobs_sele
 STAGE_FIELDS |= frozenset("policy_skipped search_request_limit search_duckduckgo fresh_relevant fresh_attempted fresh_scored "
                          "remaining_eligible cohort_recommended cohort_needs_review cohort_low_fit cohort_verified "
                          "cohort_unverified".split())
+STAGE_FIELDS |= frozenset(f"queue_{unit}_{field}" for unit in ("records", "postings") for field in QUEUE_FIELDS)
+STAGE_FIELDS |= {"queue_due_records", "queue_due_postings", "queue_incomplete", "queue_interrupted", "queue_search_requests", "queue_duration_ms"}
 SCHEMA = {
     "workflow_started": {"kind","revision","dirty","recent_hidden"},
     "stage_started": {"stage"}, "stage_id": {"stage","ledger_id"}, "stage_counts": {"stage","metrics"},
@@ -628,7 +632,7 @@ def stage(name):
                                   metrics={k:v for k,v in values.items() if k in STAGE_FIELDS})
                     outcome = "partial" if any(metrics.get(key, 0) for key in
                                                ("persistence_error", "jobs_failed", "failed",
-                                                "quota_exhausted", "stopped_for_time_budget")) else "completed"
+                                                "quota_exhausted", "stopped_for_time_budget", "queue_incomplete")) else "completed"
                     run.note_outcome(outcome)
                     run.event("stage_finished", stage=name, outcome=outcome, metrics=metrics)
                 observe(completed)

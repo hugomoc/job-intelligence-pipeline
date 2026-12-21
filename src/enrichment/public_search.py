@@ -30,13 +30,20 @@ class SearchRequestBudget:
     """
     maximum: int
     attempted: int = 0
+    held_for: str | None = None
 
     def __post_init__(self):
         if self.maximum < 0:
             raise ValueError("Search request budget cannot be negative")
 
+    def begin_turn(self, record_key):
+        # Release even on a policy skip, cache hit or free recovery. Only an
+        # actual provider request spends capacity.
+        if self.held_for == record_key:
+            self.held_for = None
+
     def reserve(self, provider):
-        if self.attempted >= self.maximum:
+        if self.attempted >= self.maximum - int(self.held_for is not None):
             raise SearchBudgetExhausted(provider)
         self.attempted += 1
 
