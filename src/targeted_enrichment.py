@@ -135,8 +135,9 @@ def fresh_cohort(jobs, *, now=None):
     return cohort
 
 
-def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, now=None,
-                          actionability_only=False, lensa_cap=None):
+def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=80, now=None,
+                          actionability_only=False, lensa_cap=None, residency=None,
+                          resume_order=(), coverage=None, prioritize=True):
     """One exact-identity queue for execution and diagnostics; no I/O.
 
     Employer verification is independent of description retrieval. Historical
@@ -151,7 +152,10 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
                                 confirmed_expired,
                                 RETRYABLE_DESCRIPTION_STATUSES, official_retry_cutoff, as_utc_datetime)
 
-    if limit < 0:
+    from src.enrichment.daily_queue import geographic_priority, interleave, token
+    from src.residency_eligibility import Residency
+    residency = residency or Residency()
+    if limit is not None and limit < 0:
         raise ValueError('Batch limit cannot be negative')
     now = now or datetime.now(timezone.utc)
     groups = processing_groups(jobs)
@@ -178,7 +182,7 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
                     as_utc_datetime(m.get('pending_paid_search_last_deferred_at')) or oldest, str(m['record_key']))))
         latest = max(members, key=lambda j: (
             as_utc_datetime(j.get('previous_attempted_at')) or oldest,
-            as_utc_datetime(j.get('official_url_resolved_at')) or oldest))
+            as_utc_datetime(j.get('official_url_resolved_at')) or oldest, str(j['record_key'])))
         # First discovery is the earliest alias, so a new alert never makes an
         # old posting look recent. Any unknown alias date means unknown.
         discovered = [as_utc_datetime(j.get('discovered_at')) for j in members]
@@ -274,9 +278,17 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
                    daily_queue_attempted=attempted,
                    daily_queue_first_discovered_at=first_discovered,
                    exact_posting_key=job.get('exact_posting_key') or job['record_key'])
+        if prioritize:
+            job.update(geographic_priority=geographic_priority(job, residency), queue_token=token(key))
+            if budget_deferred:
+                # P16 preserves first deferral across retries. Legacy markers
+                # predate the pending table and use their recorded lookup time.
+                job["daily_paid_search_since"] = (
+                    as_utc_datetime(job.get("pending_paid_search_since"))
+                    or as_utc_datetime(schedule.get("official_url_resolved_at"))
+                    or last_attempt or oldest)
         candidates.append(job)
-    # Round-robin fresh and deferred lanes within ONE final bound. A busy fresh
-    # stream cannot starve eligible history, nor can history starve new alerts.
+    # Preserve the existing within-lane tie breakers.
     def priority(j):
         return (as_utc_datetime(j.get('daily_queue_last_attempt')) or oldest,
                 not is_fit_recommended(j),
@@ -308,19 +320,27 @@ def plan_daily_enrichment(jobs, limit, *, retry_failed=True, minimum_words=80, n
         if t in (2, 3):  # recent tiers: newest discovery first
             return (t, -j['daily_queue_first_discovered_at'].timestamp(), *priority(j))
         return (t, 0.0, *priority(j))
-    # P1c-1: complete matched-but-unverified jobs are kept out of the tiers and
-    # only fill slots no other runnable job needs, so the order of every other
-    # candidate is exactly what it would be without them.
+    # Complete matched postings are the final lane in each geography.
     from src.enrich_jobs import is_complete_matched_job
     backfill = sorted((j for j in candidates if is_complete_matched_job(j)), key=retry_priority)
-    # Strict priority within ONE final bound (the per-run limit is unchanged):
-    # 1 new never-attempted, 2 recent unresolved, 3 recent retryable failures,
-    # 4 historical backlog.
     ordered = sorted((j for j in candidates if not is_complete_matched_job(j)), key=tier_order)
     for j in ordered:
         j['daily_queue_tier'] = tier(j)
     ordered.extend(backfill)
+    if prioritize:
+        ordered = list(interleave(ordered))
+        # Preserve only unfinished turns, always rechecking current eligibility.
+        prior = {key: n for n, key in enumerate(resume_order)}
+        if prior:
+            ordered.sort(key=lambda j: prior.get(j["queue_token"], len(resume_order)))
+        stats["resumed"] = sum(j["queue_token"] in prior for j in ordered)
     selected = select_with_lensa_cap(ordered, limit, lensa_cap)
+    if coverage is not None:
+        coverage.plan(groups, ordered, selected, residency, _unhandled_members, _representative)
+    if prioritize:
+        stats["selected_by_geography"] = dict(Counter(j["geographic_priority"] for j in selected))
+        stats["eligible_by_geography"] = dict(Counter(j["geographic_priority"] for j in ordered))
+        stats["manual_deferrals"] = len(ordered) - len(selected)
     stats.update(runnable=len(candidates), selected=len(selected),
                  pending_employer_by_source=dict(sorted(pending_sources.items())),
                  pending_employer_all_new_by_source=dict(sorted(all_new_pending_sources.items())),
@@ -373,13 +393,13 @@ def plan_recent_hidden_recovery(jobs, visible_jobs, limit, *, days=5, now=None,
         discovery[key] = first
     inventory = [j for members in hidden.values() for j in members]
     runnable, stats = plan_daily_enrichment(inventory, len(inventory),
-        retry_failed=retry_failed, minimum_words=minimum_words, now=now, lensa_cap=None)
+        retry_failed=retry_failed, minimum_words=minimum_words, now=now, lensa_cap=None, prioritize=False)
     # A group attribution is for accounting only, not a source quota or filter.
     record_group = {j['record_key']: key for key, members in hidden.items() for j in members}
     pending_records = []
     for key, members in hidden.items():
         _, item_stats = plan_daily_enrichment(members, len(members),
-            retry_failed=retry_failed, minimum_words=minimum_words, now=now)
+            retry_failed=retry_failed, minimum_words=minimum_words, now=now, prioritize=False)
         representative = max(_unhandled_members(members), key=lambda j: (bool(trusted_key(j)),
             description_state(j) == 'FULL_JD', str(j['record_key'])))
         counts = source_counts[str(representative.get('source') or 'unknown')]
