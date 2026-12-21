@@ -1,0 +1,935 @@
+10100	micro	Aberdeen, SD
+10140	micro	Aberdeen, WA
+10180	metro	Abilene, TX
+10220	micro	Ada, OK
+10300	micro	Adrian, MI
+10380	metro	Aguadilla, PR
+10420	metro	Akron, OH
+10460	micro	Alamogordo, NM
+10480	micro	Alamosa, CO
+10500	metro	Albany, GA
+10540	metro	Albany, OR
+10580	metro	Albany-Schenectady-Troy, NY
+10620	micro	Albemarle, NC
+10660	micro	Albert Lea, MN
+10700	micro	Albertville, AL
+10740	metro	Albuquerque, NM
+10760	micro	Alexander City, AL
+10780	metro	Alexandria, LA
+10820	micro	Alexandria, MN
+10860	micro	Alice, TX
+10900	metro	Allentown-Bethlehem-Easton, PA-NJ
+10940	micro	Alma, MI
+10980	micro	Alpena, MI
+11020	metro	Altoona, PA
+11060	micro	Altus, OK
+11100	metro	Amarillo, TX
+11140	micro	Americus, GA
+11180	metro	Ames, IA
+11200	metro	Amherst Town-Northampton, MA
+11220	micro	Amsterdam, NY
+11260	metro	Anchorage, AK
+11360	micro	Anderson Creek, NC
+11380	micro	Andrews, TX
+11420	micro	Angola, IN
+11460	metro	Ann Arbor, MI
+11500	metro	Anniston-Oxford, AL
+11540	metro	Appleton, WI
+11580	micro	Arcadia, FL
+11620	micro	Ardmore, OK
+11640	metro	Arecibo, PR
+11660	micro	Arkadelphia, AR
+11680	micro	Arkansas City-Winfield, KS
+11700	metro	Asheville, NC
+11740	micro	Ashland, OH
+11820	micro	Astoria, OR
+11860	micro	Atchison, KS
+11900	micro	Athens, OH
+11940	micro	Athens, TN
+11980	micro	Athens, TX
+12020	metro	Athens-Clarke County, GA
+12060	metro	Atlanta-Sandy Springs-Roswell, GA
+12100	metro	Atlantic City-Hammonton, NJ
+12140	micro	Auburn, IN
+12180	micro	Auburn, NY
+12220	metro	Auburn-Opelika, AL
+12260	metro	Augusta-Richmond County, GA-SC
+12300	micro	Augusta-Waterville, ME
+12380	micro	Austin, MN
+12420	metro	Austin-Round Rock-San Marcos, TX
+12460	micro	Bainbridge, GA
+12520	micro	Baker City, OR
+12540	metro	Bakersfield-Delano, CA
+12580	metro	Baltimore-Columbia-Towson, MD
+12620	metro	Bangor, ME
+12660	micro	Baraboo, WI
+12700	metro	Barnstable Town, MA
+12740	micro	Barre, VT
+12780	micro	Bartlesville, OK
+12860	micro	Batavia, NY
+12900	micro	Batesville, AR
+12940	metro	Baton Rouge, LA
+12980	metro	Battle Creek, MI
+13020	metro	Bay City, MI
+13060	micro	Bay City, TX
+13100	micro	Beatrice, NE
+13140	metro	Beaumont-Port Arthur, TX
+13180	micro	Beaver Dam, WI
+13220	metro	Beckley, WV
+13260	micro	Bedford, IN
+13300	micro	Beeville, TX
+13340	micro	Bellefontaine, OH
+13380	metro	Bellingham, WA
+13420	micro	Bemidji, MN
+13460	metro	Bend, OR
+13540	micro	Bennington, VT
+13660	micro	Big Rapids, MI
+13700	micro	Big Spring, TX
+13740	metro	Billings, MT
+13780	metro	Binghamton, NY
+13820	metro	Birmingham, AL
+13860	micro	Bishop, CA
+13900	metro	Bismarck, ND
+13940	micro	Blackfoot, ID
+13980	metro	Blacksburg-Christiansburg-Radford, VA
+14010	metro	Bloomington, IL
+14020	metro	Bloomington, IN
+14100	micro	Bloomsburg-Berwick, PA
+14140	micro	Bluefield, WV-VA
+14180	micro	Blytheville, AR
+14220	micro	Bogalusa, LA
+14260	metro	Boise City, ID
+14300	micro	Bonham, TX
+14380	micro	Boone, NC
+14420	micro	Borger, TX
+14460	metro	Boston-Cambridge-Newton, MA-NH
+14500	metro	Boulder, CO
+14540	metro	Bowling Green, KY
+14580	metro	Bozeman, MT
+14620	micro	Bradford, PA
+14660	micro	Brainerd, MN
+14700	micro	Branson, MO
+14710	micro	Brattleboro, VT
+14720	micro	Breckenridge, CO
+14740	metro	Bremerton-Silverdale-Port Orchard, WA
+14780	micro	Brenham, TX
+14820	micro	Brevard, NC
+14860	metro	Bridgeport-Stamford-Danbury, CT
+14940	micro	Brigham City, UT-ID
+15020	micro	Brookhaven, MS
+15060	micro	Brookings, OR
+15100	micro	Brookings, SD
+15180	metro	Brownsville-Harlingen, TX
+15220	micro	Brownwood, TX
+15260	metro	Brunswick-St. Simons, GA
+15340	micro	Bucyrus, OH
+15380	metro	Buffalo-Cheektowaga, NY
+15420	micro	Burley, ID
+15460	micro	Burlington, IA-IL
+15500	metro	Burlington, NC
+15540	metro	Burlington-South Burlington, VT
+15580	micro	Butte-Silver Bow, MT
+15620	micro	Cadillac, MI
+15660	micro	Calhoun, GA
+15700	micro	Cambridge, MD
+15740	micro	Cambridge, OH
+15780	micro	Camden, AR
+15820	micro	Campbellsville, KY
+15860	micro	Cañon City, CO
+15900	micro	Canton, IL
+15940	metro	Canton-Massillon, OH
+15980	metro	Cape Coral-Fort Myers, FL
+16020	metro	Cape Girardeau, MO-IL
+16060	micro	Carbondale, IL
+16100	micro	Carlsbad-Artesia, NM
+16140	micro	Carroll, IA
+16180	metro	Carson City, NV
+16220	metro	Casper, WY
+16260	micro	Cedar City, UT
+16300	metro	Cedar Rapids, IA
+16340	micro	Cedartown, GA
+16380	micro	Celina, OH
+16460	micro	Centralia, IL
+16500	micro	Centralia, WA
+16540	metro	Chambersburg, PA
+16580	metro	Champaign-Urbana, IL
+16620	metro	Charleston, WV
+16660	micro	Charleston-Mattoon, IL
+16700	metro	Charleston-North Charleston, SC
+16740	metro	Charlotte-Concord-Gastonia, NC-SC
+16820	metro	Charlottesville, VA
+16860	metro	Chattanooga, TN-GA
+16940	metro	Cheyenne, WY
+16980	metro	Chicago-Naperville-Elgin, IL-IN
+17020	metro	Chico, CA
+17060	micro	Chillicothe, OH
+17140	metro	Cincinnati, OH-KY-IN
+17220	micro	Clarksburg, WV
+17260	micro	Clarksdale, MS
+17300	metro	Clarksville, TN-KY
+17340	micro	Clearlake, CA
+17380	micro	Cleveland, MS
+17410	metro	Cleveland, OH
+17420	metro	Cleveland, TN
+17500	micro	Clewiston, FL
+17540	micro	Clinton, IA
+17580	micro	Clovis, NM
+17620	micro	Coamo, PR
+17640	micro	Coco, PR
+17650	micro	Cody, WY
+17660	metro	Coeur d'Alene, ID
+17740	micro	Coldwater, MI
+17780	metro	College Station-Bryan, TX
+17820	metro	Colorado Springs, CO
+17860	metro	Columbia, MO
+17900	metro	Columbia, SC
+17980	metro	Columbus, GA-AL
+18020	metro	Columbus, IN
+18060	micro	Columbus, MS
+18100	micro	Columbus, NE
+18140	metro	Columbus, OH
+18180	micro	Concord, NH
+18220	micro	Connersville, IN
+18260	micro	Cookeville, TN
+18300	micro	Coos Bay-North Bend, OR
+18340	micro	Corbin, KY
+18380	micro	Cordele, GA
+18420	micro	Corinth, MS
+18460	micro	Cornelia, GA
+18500	micro	Corning, NY
+18580	metro	Corpus Christi, TX
+18620	micro	Corsicana, TX
+18660	micro	Cortland, NY
+18700	metro	Corvallis, OR
+18740	micro	Coshocton, OH
+18820	micro	Crawfordsville, IN
+18860	micro	Crescent City, CA
+18880	metro	Crestview-Fort Walton Beach-Destin, FL
+18900	micro	Crossville, TN
+18980	micro	Cullman, AL
+19060	micro	Cumberland, MD-WV
+19100	metro	Dallas-Fort Worth-Arlington, TX
+19140	metro	Dalton, GA
+19180	micro	Danville, IL
+19220	micro	Danville, KY
+19260	micro	Danville, VA
+19300	metro	Daphne-Fairhope-Foley, AL
+19340	metro	Davenport-Moline-Rock Island, IA-IL
+19430	metro	Dayton-Kettering-Beavercreek, OH
+19460	metro	Decatur, AL
+19500	metro	Decatur, IL
+19540	micro	Decatur, IN
+19580	micro	Defiance, OH
+19620	micro	Del Rio, TX
+19660	metro	Deltona-Daytona Beach-Ormond Beach, FL
+19700	micro	Deming, NM
+19740	metro	Denver-Aurora-Centennial, CO
+19760	micro	DeRidder, LA
+19780	metro	Des Moines-West Des Moines, IA
+19810	micro	Detroit Lakes, MN
+19820	metro	Detroit-Warren-Dearborn, MI
+19860	micro	Dickinson, ND
+19940	micro	Dixon, IL
+19980	micro	Dodge City, KS
+20020	metro	Dothan, AL
+20060	micro	Douglas, GA
+20100	metro	Dover, DE
+20140	micro	Dublin, GA
+20180	micro	DuBois, PA
+20220	metro	Dubuque, IA
+20260	metro	Duluth, MN-WI
+20300	micro	Dumas, TX
+20340	micro	Duncan, OK
+20420	micro	Durango, CO
+20460	micro	Durant, OK
+20500	metro	Durham-Chapel Hill, NC
+20540	micro	Dyersburg, TN
+20580	metro	Eagle Pass, TX
+20660	micro	Easton, MD
+20700	micro	East Stroudsburg, PA
+20740	metro	Eau Claire, WI
+20780	micro	Edwards, CO
+20820	micro	Effingham, IL
+20900	micro	El Campo, TX
+20940	metro	El Centro, CA
+20980	micro	El Dorado, AR
+21020	micro	Elizabeth City, NC
+21060	metro	Elizabethtown, KY
+21120	micro	Elk City, OK
+21140	metro	Elkhart-Goshen, IN
+21180	micro	Elkins, WV
+21220	micro	Elko, NV
+21260	micro	Ellensburg, WA
+21300	metro	Elmira, NY
+21340	metro	El Paso, TX
+21380	micro	Emporia, KS
+21420	metro	Enid, OK
+21460	micro	Enterprise, AL
+21500	metro	Erie, PA
+21540	micro	Escanaba, MI
+21580	micro	Española, NM
+21640	micro	Eufaula, AL-GA
+21660	metro	Eugene-Springfield, OR
+21700	micro	Eureka-Arcata, CA
+21740	micro	Evanston, WY-UT
+21780	metro	Evansville, IN
+21820	metro	Fairbanks-College, AK
+21860	micro	Fairmont, MN
+21900	micro	Fairmont, WV
+21980	micro	Fallon, NV
+22020	metro	Fargo, ND-MN
+22060	micro	Faribault-Northfield, MN
+22100	micro	Farmington, MO
+22140	metro	Farmington, NM
+22180	metro	Fayetteville, NC
+22190	micro	Fayetteville, TN
+22220	metro	Fayetteville-Springdale-Rogers, AR
+22260	micro	Fergus Falls, MN
+22300	micro	Findlay, OH
+22340	micro	Fitzgerald, GA
+22380	metro	Flagstaff, AZ
+22420	metro	Flint, MI
+22500	metro	Florence, SC
+22520	metro	Florence-Muscle Shoals, AL
+22540	metro	Fond du Lac, WI
+22580	micro	Forest City, NC
+22620	micro	Forrest City, AR
+22660	metro	Fort Collins-Loveland, CO
+22700	micro	Fort Dodge, IA
+22780	micro	Fort Leonard Wood, MO
+22800	micro	Fort Madison, IA
+22820	micro	Fort Morgan, CO
+22840	micro	Fort Payne, AL
+22900	metro	Fort Smith, AR-OK
+23060	metro	Fort Wayne, IN
+23140	micro	Frankfort, IN
+23180	micro	Frankfort, KY
+23190	micro	Franklin, KY
+23240	micro	Fredericksburg, TX
+23300	micro	Freeport, IL
+23340	micro	Fremont, NE
+23380	micro	Fremont, OH
+23420	metro	Fresno, CA
+23460	metro	Gadsden, AL
+23500	micro	Gaffney, SC
+23540	metro	Gainesville, FL
+23580	metro	Gainesville, GA
+23620	micro	Gainesville, TX
+23660	micro	Galesburg, IL
+23680	micro	Gallipolis, OH
+23700	micro	Gallup, NM
+23780	micro	Garden City, KS
+23820	micro	Gardnerville Ranchos, NV-CA
+23900	metro	Gettysburg, PA
+23940	micro	Gillette, WY
+23980	micro	Glasgow, KY
+24020	metro	Glens Falls, NY
+24100	micro	Gloversville, NY
+24140	metro	Goldsboro, NC
+24180	micro	Granbury, TX
+24220	metro	Grand Forks, ND-MN
+24260	metro	Grand Island, NE
+24300	metro	Grand Junction, CO
+24330	micro	Grand Rapids, MN
+24340	metro	Grand Rapids-Wyoming-Kentwood, MI
+24420	metro	Grants Pass, OR
+24460	micro	Great Bend, KS
+24500	metro	Great Falls, MT
+24540	metro	Greeley, CO
+24580	metro	Green Bay, WI
+24600	micro	Greencastle, IN
+24620	micro	Greeneville, TN
+24640	micro	Greenfield, MA
+24660	metro	Greensboro-High Point, NC
+24700	micro	Greensburg, IN
+24740	micro	Greenville, MS
+24780	metro	Greenville, NC
+24820	micro	Greenville, OH
+24860	metro	Greenville-Anderson-Greer, SC
+24900	micro	Greenwood, MS
+24940	micro	Greenwood, SC
+24980	micro	Grenada, MS
+25020	metro	Guayama, PR
+25060	metro	Gulfport-Biloxi, MS
+25100	micro	Guymon, OK
+25180	metro	Hagerstown-Martinsburg, MD-WV
+25200	micro	Hailey, ID
+25220	metro	Hammond, LA
+25260	metro	Hanford-Corcoran, CA
+25300	micro	Hannibal, MO
+25420	metro	Harrisburg-Carlisle, PA
+25460	micro	Harrison, AR
+25500	metro	Harrisonburg, VA
+25540	metro	Hartford-West Hartford-East Hartford, CT
+25580	micro	Hastings, NE
+25620	metro	Hattiesburg, MS
+25700	micro	Hays, KS
+25720	micro	Heber, UT
+25740	metro	Helena, MT
+25770	micro	Hemlock Farms, PA
+25775	micro	Henderson, KY
+25780	micro	Henderson, NC
+25820	micro	Hereford, TX
+25840	micro	Hermiston-Pendleton, OR
+25850	micro	Hermitage, PA
+25860	metro	Hickory-Lenoir-Morganton, NC
+25880	micro	Hillsdale, MI
+25900	micro	Hilo-Kailua, HI
+25940	metro	Hilton Head Island-Bluffton-Port Royal, SC
+25980	metro	Hinesville, GA
+26020	micro	Hobbs, NM
+26090	micro	Holland, MI
+26140	metro	Homosassa Springs, FL
+26220	micro	Hood River, OR
+26300	metro	Hot Springs, AR
+26340	micro	Houghton, MI
+26380	metro	Houma-Bayou Cane-Thibodaux, LA
+26420	metro	Houston-Pasadena-The Woodlands, TX
+26460	micro	Hudson, NY
+26500	micro	Huntingdon, PA
+26540	micro	Huntington, IN
+26580	metro	Huntington-Ashland, WV-KY-OH
+26620	metro	Huntsville, AL
+26660	micro	Huntsville, TX
+26700	micro	Huron, SD
+26740	micro	Hutchinson, KS
+26780	micro	Hutchinson, MN
+26820	metro	Idaho Falls, ID
+26860	micro	Indiana, PA
+26900	metro	Indianapolis-Carmel-Greenwood, IN
+26980	metro	Iowa City, IA
+27020	micro	Iron Mountain, MI-WI
+27060	metro	Ithaca, NY
+27100	metro	Jackson, MI
+27140	metro	Jackson, MS
+27180	metro	Jackson, TN
+27220	micro	Jackson, WY-ID
+27260	metro	Jacksonville, FL
+27300	micro	Jacksonville, IL
+27340	metro	Jacksonville, NC
+27380	micro	Jacksonville, TX
+27420	micro	Jamestown, ND
+27460	micro	Jamestown-Dunkirk, NY
+27500	metro	Janesville-Beloit, WI
+27540	micro	Jasper, IN
+27600	micro	Jefferson, GA
+27620	metro	Jefferson City, MO
+27700	micro	Jesup, GA
+27740	metro	Johnson City, TN
+27780	metro	Johnstown, PA
+27860	metro	Jonesboro, AR
+27900	metro	Joplin, MO-KS
+27940	micro	Juneau, AK
+27980	metro	Kahului-Wailuku, HI
+28020	metro	Kalamazoo-Portage, MI
+28060	micro	Kalispell, MT
+28100	metro	Kankakee, IL
+28140	metro	Kansas City, MO-KS
+28180	micro	Kapaa, HI
+28260	micro	Kearney, NE
+28300	micro	Keene, NH
+28340	micro	Kendallville, IN
+28380	micro	Kennett, MO
+28420	metro	Kennewick-Richland, WA
+28450	metro	Kenosha, WI
+28500	micro	Kerrville, TX
+28540	micro	Ketchikan, AK
+28580	micro	Key West-Key Largo, FL
+28620	micro	Kill Devil Hills, NC
+28660	metro	Killeen-Temple, TX
+28680	micro	Kingsland, GA
+28700	metro	Kingsport-Bristol, TN-VA
+28740	metro	Kingston, NY
+28780	micro	Kingsville, TX
+28820	micro	Kinston, NC
+28860	micro	Kirksville, MO
+28880	metro	Kiryas Joel-Poughkeepsie-Newburgh, NY
+28900	micro	Klamath Falls, OR
+28940	metro	Knoxville, TN
+29020	metro	Kokomo, IN
+29060	micro	Laconia, NH
+29100	metro	La Crosse-Onalaska, WI-MN
+29180	metro	Lafayette, LA
+29200	metro	Lafayette-West Lafayette, IN
+29260	micro	La Grande, OR
+29300	micro	LaGrange, GA-AL
+29340	metro	Lake Charles, LA
+29380	micro	Lake City, FL
+29420	metro	Lake Havasu City-Kingman, AZ
+29460	metro	Lakeland-Winter Haven, FL
+29470	micro	Lake of the Woods, VA
+29540	metro	Lancaster, PA
+29620	metro	Lansing-East Lansing, MI
+29660	micro	Laramie, WY
+29700	metro	Laredo, TX
+29720	micro	Lares, PR
+29740	metro	Las Cruces, NM
+29780	micro	Las Vegas, NM
+29820	metro	Las Vegas-Henderson-North Las Vegas, NV
+29860	micro	Laurel, MS
+29900	micro	Laurinburg, NC
+29940	metro	Lawrence, KS
+29980	micro	Lawrenceburg, TN
+30020	metro	Lawton, OK
+30060	micro	Lebanon, MO
+30140	metro	Lebanon, PA
+30150	micro	Lebanon-Claremont, NH-VT
+30180	micro	Le Mars, IA
+30260	micro	Lewisburg, PA
+30280	micro	Lewisburg, TN
+30300	metro	Lewiston, ID-WA
+30340	metro	Lewiston-Auburn, ME
+30380	micro	Lewistown, PA
+30420	micro	Lexington, NE
+30460	metro	Lexington-Fayette, KY
+30500	metro	Lexington Park, MD
+30580	micro	Liberal, KS
+30620	metro	Lima, OH
+30660	micro	Lincoln, IL
+30700	metro	Lincoln, NE
+30780	metro	Little Rock-North Little Rock-Conway, AR
+30820	micro	Lock Haven, PA
+30860	metro	Logan, UT-ID
+30900	micro	Logansport, IN
+30980	metro	Longview, TX
+31020	metro	Longview-Kelso, WA
+31060	micro	Los Alamos, NM
+31080	metro	Los Angeles-Long Beach-Anaheim, CA
+31140	metro	Louisville/Jefferson County, KY-IN
+31180	metro	Lubbock, TX
+31220	micro	Ludington, MI
+31260	micro	Lufkin, TX
+31300	micro	Lumberton, NC
+31340	metro	Lynchburg, VA
+31380	micro	Macomb, IL
+31420	metro	Macon-Bibb County, GA
+31500	micro	Madison, IN
+31540	metro	Madison, WI
+31580	micro	Madisonville, KY
+31620	micro	Magnolia, AR
+31680	micro	Malvern, AR
+31700	metro	Manchester-Nashua, NH
+31740	metro	Manhattan, KS
+31820	micro	Manitowoc, WI
+31860	metro	Mankato, MN
+31900	metro	Mansfield, OH
+31930	micro	Marietta, OH
+31940	micro	Marinette, WI-MI
+31980	micro	Marion, IN
+32000	micro	Marion, NC
+32020	micro	Marion, OH
+32060	micro	Marion-Herrin, IL
+32100	micro	Marquette, MI
+32140	micro	Marshall, MN
+32180	micro	Marshall, MO
+32260	micro	Marshalltown, IA
+32280	micro	Martin, TN
+32300	micro	Martinsville, VA
+32340	micro	Maryville, MO
+32380	micro	Mason City, IA
+32390	micro	Massena-Ogdensburg, NY
+32420	metro	Mayagüez, PR
+32460	micro	Mayfield, KY
+32540	micro	McAlester, OK
+32580	metro	McAllen-Edinburg-Mission, TX
+32620	micro	McComb, MS
+32660	micro	McMinnville, TN
+32700	micro	McPherson, KS
+32740	micro	Meadville, PA
+32780	metro	Medford, OR
+32820	metro	Memphis, TN-MS-AR
+32860	micro	Menomonie, WI
+32900	metro	Merced, CA
+32940	micro	Meridian, MS
+33020	micro	Mexico, MO
+33060	micro	Miami, OK
+33100	metro	Miami-Fort Lauderdale-West Palm Beach, FL
+33140	metro	Michigan City-La Porte, IN
+33180	micro	Middlesborough, KY
+33220	metro	Midland, MI
+33260	metro	Midland, TX
+33300	micro	Milledgeville, GA
+33340	metro	Milwaukee-Waukesha, WI
+33380	micro	Minden, LA
+33420	micro	Mineral Wells, TX
+33460	metro	Minneapolis-St. Paul-Bloomington, MN-WI
+33500	metro	Minot, ND
+33540	metro	Missoula, MT
+33580	micro	Mitchell, SD
+33620	micro	Moberly, MO
+33660	metro	Mobile, AL
+33700	metro	Modesto, CA
+33740	metro	Monroe, LA
+33780	metro	Monroe, MI
+33860	metro	Montgomery, AL
+33900	micro	Monticello, IN
+33910	micro	Monticello, NY
+33940	micro	Montrose, CO
+33980	micro	Morehead City, NC
+34020	micro	Morgan City, LA
+34060	metro	Morgantown, WV
+34100	metro	Morristown, TN
+34140	micro	Moscow, ID
+34180	micro	Moses Lake, WA
+34220	micro	Moultrie, GA
+34260	micro	Mountain Home, AR
+34300	micro	Mountain Home, ID
+34340	micro	Mount Airy, NC
+34380	micro	Mount Pleasant, MI
+34420	micro	Mount Pleasant, TX
+34460	micro	Mount Sterling, KY
+34500	micro	Mount Vernon, IL
+34540	micro	Mount Vernon, OH
+34580	metro	Mount Vernon-Anacortes, WA
+34620	metro	Muncie, IN
+34660	micro	Murray, KY
+34680	micro	Murrells Inlet, SC
+34700	micro	Muscatine, IA
+34740	metro	Muskegon-Norton Shores, MI
+34780	micro	Muskogee, OK
+34820	metro	Myrtle Beach-Conway-North Myrtle Beach, SC
+34860	micro	Nacogdoches, TX
+34880	micro	Nantucket, MA
+34900	metro	Napa, CA
+34940	metro	Naples-Marco Island, FL
+34980	metro	Nashville-Davidson--Murfreesboro--Franklin, TN
+35020	micro	Natchez, MS-LA
+35060	micro	Natchitoches, LA
+35100	micro	New Bern, NC
+35140	micro	Newberry, SC
+35220	micro	New Castle, IN
+35300	metro	New Haven, CT
+35340	micro	New Iberia, LA
+35380	metro	New Orleans-Metairie, LA
+35420	micro	New Philadelphia-Dover, OH
+35440	micro	Newport, OR
+35460	micro	Newport, TN
+35580	micro	New Ulm, MN
+35620	metro	New York-Newark-Jersey City, NY-NJ
+35660	metro	Niles, MI
+35700	micro	Nogales, AZ
+35740	micro	Norfolk, NE
+35820	micro	North Platte, NE
+35840	metro	North Port-Bradenton-Sarasota, FL
+35900	micro	North Wilkesboro, NC
+35940	micro	Norwalk, OH
+35980	metro	Norwich-New London-Willimantic, CT
+36020	micro	Oak Harbor, WA
+36100	metro	Ocala, FL
+36180	micro	Ocean Pines, MD
+36220	metro	Odessa, TX
+36260	metro	Ogden, UT
+36340	micro	Oil City, PA
+36380	micro	Okeechobee, FL
+36420	metro	Oklahoma City, OK
+36460	micro	Olean, NY
+36500	metro	Olympia-Lacey-Tumwater, WA
+36540	metro	Omaha, NE-IA
+36580	micro	Oneonta, NY
+36620	micro	Ontario, OR-ID
+36660	micro	Opelousas, LA
+36700	micro	Orangeburg, SC
+36740	metro	Orlando-Kissimmee-Sanford, FL
+36780	metro	Oshkosh-Neenah, WI
+36820	micro	Oskaloosa, IA
+36830	micro	Othello, WA
+36837	micro	Ottawa, IL
+36840	micro	Ottawa, KS
+36900	micro	Ottumwa, IA
+36940	micro	Owatonna, MN
+36980	metro	Owensboro, KY
+37020	micro	Owosso, MI
+37060	micro	Oxford, MS
+37100	metro	Oxnard-Thousand Oaks-Ventura, CA
+37120	micro	Ozark, AL
+37140	metro	Paducah, KY-IL
+37220	micro	Pahrump, NV
+37260	micro	Palatka, FL
+37300	micro	Palestine, TX
+37340	metro	Palm Bay-Melbourne-Titusville, FL
+37420	micro	Pampa, TX
+37460	metro	Panama City-Panama City Beach, FL
+37500	micro	Paragould, AR
+37540	micro	Paris, TN
+37580	micro	Paris, TX
+37620	metro	Parkersburg-Vienna, WV
+37740	micro	Payson, AZ
+37800	micro	Pella, IA
+37860	metro	Pensacola-Ferry Pass-Brent, FL
+37900	metro	Peoria, IL
+37940	micro	Peru, IN
+37950	micro	Petoskey, MI
+37980	metro	Philadelphia-Camden-Wilmington, PA-NJ-DE-MD
+38060	metro	Phoenix-Mesa-Chandler, AZ
+38100	micro	Picayune, MS
+38180	micro	Pierre, SD
+38210	micro	Pikeville, KY
+38220	micro	Pine Bluff, AR
+38240	metro	Pinehurst-Southern Pines, NC
+38260	micro	Pittsburg, KS
+38300	metro	Pittsburgh, PA
+38340	metro	Pittsfield, MA
+38380	micro	Plainview, TX
+38420	micro	Platteville, WI
+38460	micro	Plattsburgh, NY
+38500	micro	Plymouth, IN
+38540	metro	Pocatello, ID
+38620	micro	Ponca City, OK
+38660	metro	Ponce, PR
+38700	micro	Pontiac, IL
+38740	micro	Poplar Bluff, MO
+38820	micro	Port Angeles, WA
+38860	metro	Portland-South Portland, ME
+38900	metro	Portland-Vancouver-Hillsboro, OR-WA
+38920	micro	Port Lavaca, TX
+38940	metro	Port St. Lucie, FL
+39020	micro	Portsmouth, OH
+39040	micro	Port Townsend, WA
+39060	micro	Pottsville, PA
+39150	metro	Prescott Valley-Prescott, AZ
+39220	micro	Price, UT
+39300	metro	Providence-Warwick, RI-MA
+39340	metro	Provo-Orem-Lehi, UT
+39380	metro	Pueblo, CO
+39420	micro	Pullman, WA
+39460	metro	Punta Gorda, FL
+39480	micro	Putnam, CT
+39500	micro	Quincy, IL-MO
+39540	metro	Racine-Mount Pleasant, WI
+39580	metro	Raleigh-Cary, NC
+39660	metro	Rapid City, SD
+39700	micro	Raymondville, TX
+39740	metro	Reading, PA
+39780	micro	Red Bluff, CA
+39820	metro	Redding, CA
+39860	micro	Red Wing, MN
+39900	metro	Reno, NV
+39940	micro	Rexburg, ID
+39960	micro	Rice Lake, WI
+39980	micro	Richmond, IN
+40060	metro	Richmond, VA
+40080	micro	Richmond-Berea, KY
+40090	micro	Rifle, CO
+40100	micro	Rio Grande City-Roma, TX
+40140	metro	Riverside-San Bernardino-Ontario, CA
+40180	micro	Riverton, WY
+40220	metro	Roanoke, VA
+40260	micro	Roanoke Rapids, NC
+40300	micro	Rochelle, IL
+40340	metro	Rochester, MN
+40380	metro	Rochester, NY
+40420	metro	Rockford, IL
+40460	micro	Rockingham, NC
+40540	micro	Rock Springs, WY
+40580	metro	Rocky Mount, NC
+40620	micro	Rolla, MO
+40660	metro	Rome, GA
+40700	micro	Roseburg, OR
+40740	micro	Roswell, NM
+40760	micro	Ruidoso, NM
+40770	micro	Russellville, AL
+40780	micro	Russellville, AR
+40820	micro	Ruston, LA
+40860	micro	Rutland, VT
+40900	metro	Sacramento-Roseville-Folsom, CA
+40940	micro	Safford, AZ
+40980	metro	Saginaw, MI
+41060	metro	St. Cloud, MN
+41100	metro	St. George, UT
+41140	metro	St. Joseph, MO-KS
+41180	metro	St. Louis, MO-IL
+41260	micro	St. Marys, PA
+41400	micro	Salem, OH
+41420	metro	Salem, OR
+41460	micro	Salina, KS
+41500	metro	Salinas, CA
+41540	metro	Salisbury, MD
+41620	metro	Salt Lake City-Murray, UT
+41660	metro	San Angelo, TX
+41700	metro	San Antonio-New Braunfels, TX
+41740	metro	San Diego-Chula Vista-Carlsbad, CA
+41760	micro	Sandpoint, ID
+41780	metro	Sandusky, OH
+41820	micro	Sanford, NC
+41860	metro	San Francisco-Oakland-Fremont, CA
+41940	metro	San Jose-Sunnyvale-Santa Clara, CA
+41980	metro	San Juan-Bayamón-Caguas, PR
+42020	metro	San Luis Obispo-Paso Robles, CA
+42100	metro	Santa Cruz-Watsonville, CA
+42140	metro	Santa Fe, NM
+42200	metro	Santa Maria-Santa Barbara, CA
+42220	metro	Santa Rosa-Petaluma, CA
+42300	micro	Sault Ste. Marie, MI
+42340	metro	Savannah, GA
+42380	micro	Sayre, PA
+42420	micro	Scottsbluff, NE
+42460	micro	Scottsboro, AL
+42540	metro	Scranton--Wilkes-Barre, PA
+42580	micro	Seaford, DE
+42620	micro	Searcy, AR
+42660	metro	Seattle-Tacoma-Bellevue, WA
+42680	metro	Sebastian-Vero Beach-West Vero Corridor, FL
+42700	metro	Sebring, FL
+42740	micro	Sedalia, MO
+42780	micro	Selinsgrove, PA
+42820	micro	Selma, AL
+42860	micro	Seneca, SC
+42900	micro	Seneca Falls, NY
+42940	micro	Sevierville, TN
+42980	micro	Seymour, IN
+43020	micro	Shawano, WI
+43060	micro	Shawnee, OK
+43100	metro	Sheboygan, WI
+43140	micro	Shelby-Kings Mountain, NC
+43180	micro	Shelbyville, TN
+43220	micro	Shelton, WA
+43260	micro	Sheridan, WY
+43300	metro	Sherman-Denison, TX
+43320	micro	Show Low, AZ
+43340	metro	Shreveport-Bossier City, LA
+43380	micro	Sidney, OH
+43420	metro	Sierra Vista-Douglas, AZ
+43460	micro	Sikeston, MO
+43500	micro	Silver City, NM
+43580	metro	Sioux City, IA-NE-SD
+43620	metro	Sioux Falls, SD-MN
+43640	metro	Slidell-Mandeville-Covington, LA
+43660	micro	Snyder, TX
+43700	micro	Somerset, KY
+43740	micro	Somerset, PA
+43760	micro	Sonora, CA
+43780	metro	South Bend-Mishawaka, IN-MI
+43890	micro	Sparta, WI
+43900	metro	Spartanburg, SC
+43940	micro	Spearfish, SD
+43980	micro	Spencer, IA
+44020	micro	Spirit Lake, IA
+44060	metro	Spokane-Spokane Valley, WA
+44100	metro	Springfield, IL
+44140	metro	Springfield, MA
+44180	metro	Springfield, MO
+44220	metro	Springfield, OH
+44260	micro	Starkville, MS
+44300	metro	State College, PA
+44340	micro	Statesboro, GA
+44420	metro	Staunton-Stuarts Draft, VA
+44460	micro	Steamboat Springs, CO
+44500	micro	Stephenville, TX
+44540	micro	Sterling, CO
+44580	micro	Sterling, IL
+44620	micro	Stevens Point-Plover, WI
+44660	micro	Stillwater, OK
+44700	metro	Stockton-Lodi, CA
+44740	micro	Storm Lake, IA
+44780	micro	Sturgis, MI
+44860	micro	Sulphur Springs, TX
+44900	micro	Summerville, GA
+44940	metro	Sumter, SC
+44980	micro	Sunbury, PA
+45000	micro	Susanville, CA
+45020	micro	Sweetwater, TX
+45060	metro	Syracuse, NY
+45140	micro	Tahlequah, OK
+45180	micro	Talladega-Sylacauga, AL
+45220	metro	Tallahassee, FL
+45300	metro	Tampa-St. Petersburg-Clearwater, FL
+45340	micro	Taos, NM
+45380	micro	Taylorville, IL
+45460	metro	Terre Haute, IN
+45500	metro	Texarkana, TX-AR
+45520	micro	The Dalles, OR
+45580	micro	Thomaston, GA
+45620	micro	Thomasville, GA
+45660	micro	Tiffin, OH
+45700	micro	Tifton, GA
+45740	micro	Toccoa, GA
+45780	metro	Toledo, OH
+45820	metro	Topeka, KS
+45860	micro	Torrington, CT
+45880	micro	Town of Pecos, TX
+45900	metro	Traverse City, MI
+45940	metro	Trenton-Princeton, NJ
+45980	micro	Troy, AL
+46020	micro	Truckee-Grass Valley, CA
+46060	metro	Tucson, AZ
+46100	micro	Tullahoma-Manchester, TN
+46140	metro	Tulsa, OK
+46180	micro	Tupelo, MS
+46220	metro	Tuscaloosa, AL
+46300	metro	Twin Falls, ID
+46340	metro	Tyler, TX
+46380	micro	Ukiah, CA
+46460	micro	Union City, TN
+46500	micro	Urbana, OH
+46520	metro	Urban Honolulu, HI
+46540	metro	Utica-Rome, NY
+46580	micro	Utuado, PR
+46620	micro	Uvalde, TX
+46660	metro	Valdosta, GA
+46700	metro	Vallejo, CA
+46780	micro	Van Wert, OH
+46820	micro	Vermillion, SD
+46860	micro	Vernal, UT
+46900	micro	Vernon, TX
+46980	micro	Vicksburg, MS
+47020	metro	Victoria, TX
+47080	micro	Vidalia, GA
+47180	micro	Vincennes, IN
+47220	metro	Vineland, NJ
+47240	micro	Vineyard Haven, MA
+47260	metro	Virginia Beach-Chesapeake-Norfolk, VA-NC
+47300	metro	Visalia, CA
+47340	micro	Wabash, IN
+47380	metro	Waco, TX
+47420	micro	Wahpeton, ND-MN
+47460	metro	Walla Walla, WA
+47540	micro	Wapakoneta, OH
+47580	metro	Warner Robins, GA
+47620	micro	Warren, PA
+47660	micro	Warrensburg, MO
+47700	micro	Warsaw, IN
+47780	micro	Washington, IN
+47820	micro	Washington, NC
+47900	metro	Washington-Arlington-Alexandria, DC-VA-MD-WV
+47920	micro	Washington Court House, OH
+47930	metro	Waterbury-Shelton, CT
+47940	metro	Waterloo-Cedar Falls, IA
+47980	micro	Watertown, SD
+48020	micro	Watertown-Fort Atkinson, WI
+48060	metro	Watertown-Fort Drum, NY
+48140	metro	Wausau, WI
+48180	micro	Waycross, GA
+48200	micro	Waynesville, NC
+48220	micro	Weatherford, OK
+48260	metro	Weirton-Steubenville, WV-OH
+48300	metro	Wenatchee-East Wenatchee, WA
+48460	micro	West Plains, MO
+48540	metro	Wheeling, WV-OH
+48580	micro	Whitewater-Elkhorn, WI
+48620	metro	Wichita, KS
+48660	metro	Wichita Falls, TX
+48680	metro	Wildwood-The Villages, FL
+48700	metro	Williamsport, PA
+48780	micro	Williston, ND
+48820	micro	Willmar, MN
+48900	metro	Wilmington, NC
+48940	micro	Wilmington, OH
+48980	micro	Wilson, NC
+49010	micro	Winchester, TN
+49020	metro	Winchester, VA-WV
+49080	micro	Winnemucca, NV
+49100	micro	Winona, MN
+49180	metro	Winston-Salem, NC
+49220	micro	Wisconsin Rapids-Marshfield, WI
+49260	micro	Woodward, OK
+49300	micro	Wooster, OH
+49340	metro	Worcester, MA
+49380	micro	Worthington, MN
+49420	metro	Yakima, WA
+49460	micro	Yankton, SD
+49620	metro	York-Hanover, PA
+49660	metro	Youngstown-Warren, OH
+49700	metro	Yuba City, CA
+49740	metro	Yuma, AZ
+49780	micro	Zanesville, OH
+49820	micro	Zapata, TX

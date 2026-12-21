@@ -6,25 +6,26 @@ from pathlib import Path
 import re
 import tempfile
 
-from src.enrichment.job_identity import _countries, _city_state
+from src.enrichment.job_identity import _countries
 from src.residency_eligibility import INELIGIBLE, _ON_SITE, _REMOTE, job_residency
 
+# Ordinary work: US remote first, then onsite and hybrid in the candidate's own
+# home area (equal priority), then everything else. The home area comes from the
+# active resume (src/candidate_location.py); no place is hardcoded here.
+GEOGRAPHY_LABELS = ("remote_us", "onsite_local", "hybrid_local", "other")
 _GEOGRAPHY_RANK = {
     "remote_us": 0,
-    "onsite_san_diego": 1,
-    "hybrid_san_diego": 1,
+    "onsite_local": 1,
+    "hybrid_local": 1,
     "other": 2,
 }
-_METRO = frozenset((
-    "san diego", "san diego county", "la jolla", "carlsbad", "chula vista",
-    "coronado", "del mar", "el cajon", "encinitas", "escondido", "imperial beach",
-    "la mesa", "lemon grove", "national city", "oceanside", "poway", "san marcos",
-    "santee", "solana beach", "vista",
-))
 
 
-def geographic_priority(job, residency):
-    """Classify advertised work location for scheduling and reporting."""
+def geographic_priority(job, residency, home=None):
+    """Classify advertised work location for scheduling and reporting.
+
+    ``home`` is the candidate's HomeArea, or None for no local preference.
+    """
     location = str(job.get("location") or "").strip()
     if not location or job.get("residency_status") == INELIGIBLE:
         return "other"
@@ -36,13 +37,10 @@ def geographic_priority(job, residency):
         return "other"
     if remote and not office_modes and _countries(location) == {"US"}:
         return "remote_us"
-    if len(office_modes) == 1 and not remote and not re.search(r"[;/|]", location):
+    if home is not None and len(office_modes) == 1 and not remote and not re.search(r"[;/|]", location):
         place = _ON_SITE.sub("", location).strip(" ,()-")
-        city = _city_state(place)
-        if (city and city[1] == "CA" and city[0] in _METRO) or place.casefold() in {
-                "san diego", "san diego county", "san diego metropolitan area",
-                "san diego metro area", "greater san diego area", "la jolla"}:
-            return "hybrid_san_diego" if office_modes[0].casefold() == "hybrid" else "onsite_san_diego"
+        if home.contains(place):
+            return "hybrid_local" if office_modes[0].casefold() == "hybrid" else "onsite_local"
     return "other"
 
 
@@ -72,8 +70,11 @@ def interleave(ordered):
                 turns.append(queue)
 
 
-def token(group):
-    return hashlib.sha256(str(group).encode()).hexdigest()
+def token(group, home=None):
+    """Restart token. Includes the home area so a changed resume location
+    reorders the queue immediately instead of resuming the previous order."""
+    value = str(group) if home is None else f"{group}|{home.key}"
+    return hashlib.sha256(value.encode()).hexdigest()
 
 
 def checkpoint_path():
