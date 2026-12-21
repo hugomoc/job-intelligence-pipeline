@@ -9,7 +9,12 @@ import tempfile
 from src.enrichment.job_identity import _countries, _city_state
 from src.residency_eligibility import INELIGIBLE, _ON_SITE, _REMOTE, job_residency
 
-GEOGRAPHIES = ("remote_us", "hybrid_san_diego", "other")
+_GEOGRAPHY_RANK = {
+    "remote_us": 0,
+    "onsite_san_diego": 1,
+    "hybrid_san_diego": 1,
+    "other": 2,
+}
 _METRO = frozenset((
     "san diego", "san diego county", "la jolla", "carlsbad", "chula vista",
     "coronado", "del mar", "el cajon", "encinitas", "escondido", "imperial beach",
@@ -19,25 +24,25 @@ _METRO = frozenset((
 
 
 def geographic_priority(job, residency):
-    """Only explicit, consistent US evidence earns the remote preference."""
+    """Classify advertised work location for scheduling and reporting."""
     location = str(job.get("location") or "").strip()
     if not location or job.get("residency_status") == INELIGIBLE:
         return "other"
     remote = _REMOTE.search(location)
-    hybrid = re.search(r"\bhybrid\b", location, re.I)
-    if not (remote or hybrid) or job_residency(job, residency).status == INELIGIBLE:
+    office_modes = _ON_SITE.findall(location)
+    if not (remote or office_modes) or job_residency(job, residency).status == INELIGIBLE:
         return "other"
     if remote and re.search(r"\b(?:no|not|non)[\s‐‑–—-]+(?:fully\s+)?$", location[:remote.start()], re.I):
         return "other"
-    if remote and not _ON_SITE.search(location) and _countries(location) == {"US"}:
+    if remote and not office_modes and _countries(location) == {"US"}:
         return "remote_us"
-    if hybrid and not remote and not re.search(r"\bon[ -]?site\b|[;/|]", location, re.I):
-        place = re.sub(r"\bhybrid\b", "", location, flags=re.I).strip(" ,()-")
+    if len(office_modes) == 1 and not remote and not re.search(r"[;/|]", location):
+        place = _ON_SITE.sub("", location).strip(" ,()-")
         city = _city_state(place)
         if (city and city[1] == "CA" and city[0] in _METRO) or place.casefold() in {
                 "san diego", "san diego county", "san diego metropolitan area",
                 "san diego metro area", "greater san diego area", "la jolla"}:
-            return "hybrid_san_diego"
+            return "hybrid_san_diego" if office_modes[0].casefold() == "hybrid" else "onsite_san_diego"
     return "other"
 
 
@@ -53,7 +58,7 @@ def interleave(ordered):
         if "daily_paid_search_since" in job:
             due.append(job)
             continue
-        lane = GEOGRAPHIES.index(job["geographic_priority"]), job.get("daily_queue_tier", 5)
+        lane = _GEOGRAPHY_RANK[job["geographic_priority"]], job.get("daily_queue_tier", 5)
         queues[lane][str(job.get("source") or "unknown").casefold()].append(job)
     for job in sorted(due, key=search_age):
         queues[(-1, 0)][str(job.get("source") or "unknown").casefold()].append(job)
