@@ -315,19 +315,22 @@ def test_batch_defers_linkedin_jobs_during_cooldown_and_keeps_employer_discovery
         assert cooldown.rate_limited == 1 and cooldown.skipped == 3
         # Employer/ATS discovery ran for every job, deferred ones included.
         assert sorted(discovery.employer()) == ["li1", "li2", "li3", "li4"]
-        # Public search: the actually rate-limited job keeps its existing
-        # behaviour; deferred jobs cause no search request.
-        assert discovery.searches() == ["li1"]
-        # Only the real 429 is saved (unchanged); deferred jobs write nothing.
-        assert attempt_rows() == [("li1", "blocked", 1, 429)]
+        # R-01: public search precedes LinkedIn, so it completes for every job.
+        assert discovery.searches() == ["li1", "li2", "li3", "li4"]
+        # Only the real 429 is a failed attempt. The completed (paid) search of a
+        # deferred job is recorded without one, so it is not repeated.
+        assert attempt_rows() == [("li1", "blocked", 1, 429),
+                                  *((key, "official_resolution_only", 0, None) for key in ("li2", "li3", "li4"))]
         assert summary.totals[RATE_LIMIT_DEFERRED] == 3 and summary.totals["blocked"] == 1
-        # Deferred jobs remain first-attempt eligible for a later run.
-        later = enrich_jobs.load_jobs_to_enrich(10, 80, None, False, False, never_attempted_only=True)
+        # Deferred jobs stay eligible for a later run without the retry toggle,
+        # for the LinkedIn page only (their employer search is complete).
+        later = enrich_jobs.load_jobs_to_enrich(10, 80, None, False, False)
         assert sorted(j["record_key"] for j in later) == ["li2", "li3", "li4"]
-        assert all(not j.get("previous_status") and not j.get("attempt_count") for j in later)
+        assert all(j["needs_description_enrichment"] and not j["needs_official_resolution"]
+                   and not j.get("attempt_count") for j in later)
         log = "\n".join(summary.log_lines)
         assert "1 HTTP 429 response(s); 3 LinkedIn request(s) not sent during cooldown" in log
-        assert "jobs deferred without a saved attempt: 3" in log
+        assert "jobs deferred without a failed attempt: 3" in log
         assert "access=rate_limited" in log and "access=rate_limit_cooldown_skipped" in log
         assert "method=cooldown_skip" in log
 
@@ -375,7 +378,7 @@ def test_deferral_preserves_existing_state_and_exclusion_evidence(monkeypatch):
     with disposable_enrichment_database():
         seed(jobs)
         summary, _, _ = run_batch(jobs, site, clock, monkeypatch)
-        assert attempt_rows() == [("li1", "blocked", 1, 429)]
+        assert attempt_rows() == [("li1", "blocked", 1, 429), ("li2", "official_resolution_only", 0, None)]
     for key in ("actionability_status", "actionability_official_url", "actionability_reason",
                 "official_job_url", "needs_description_enrichment", "description_state"):
         assert jobs[1][key] == before[key]
@@ -383,10 +386,9 @@ def test_deferral_preserves_existing_state_and_exclusion_evidence(monkeypatch):
     assert not jobs[1].get("previous_status") and not jobs[1].get("attempt_count")
 
 
-@pytest.mark.parametrize("status", [official_job_resolver.OFFICIAL_NOT_FOUND,
-                                    official_job_resolver.OFFICIAL_AMBIGUOUS,
+@pytest.mark.parametrize("status", [official_job_resolver.OFFICIAL_ERROR,
                                     official_job_resolver.OFFICIAL_SEARCH_DEFERRED, None])
-def test_deferred_save_writes_nothing_for_inconclusive_employer_outcomes(status):
+def test_deferred_save_writes_nothing_when_no_search_completed(status):
     resolution = None if status is None else SimpleNamespace(status=status)
     result = SimpleNamespace(status=RATE_LIMIT_DEFERRED)
     with patch.object(enrich_jobs, "get_connection", side_effect=AssertionError("no write expected")):

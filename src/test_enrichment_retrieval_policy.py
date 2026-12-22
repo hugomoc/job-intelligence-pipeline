@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -432,17 +433,20 @@ def test_policy_skip_records_real_employer_attempt_without_source_failure(monkey
         discovery.assert_called_once()
         handler.assert_not_called()
         assert "private" not in repr(summary.log_lines)
-        assert summary.totals["policy_skipped"] == 1
+        # R-01: search did not complete, so the alert stage was never reached.
+        assert summary.totals["official_resolution_only"] == 1
         with database.get_connection() as connection:
             result = connection.execute(
                 "SELECT status, attempt_count, official_url_status, requested_url, http_status "
                 "FROM job_enrichment_attempts"
             ).fetchone()
-            assert result[:3] == ("policy_skipped", 0, official_job_resolver.OFFICIAL_SEARCH_DEFERRED)
+            assert result[:3] == ("official_resolution_only", 0, official_job_resolver.OFFICIAL_SEARCH_DEFERRED)
             assert result[4] is None and "private" not in result[3]
             assert connection.execute("SELECT apply_url FROM raw_jobs").fetchone() == (url,)
         assert enrich_jobs.load_jobs_to_enrich(4, 80, None, True, False, never_attempted_only=True) == []
-        assert enrich_jobs.load_jobs_to_enrich(4, 80, None, True, False, retry_official_search=True) == []
+        # The unfinished search waits out its cooldown (only the explicit
+        # --retry-official-search flag, as for any deferred search, overrides it).
+        assert enrich_jobs.load_jobs_to_enrich(4, 80, None, True, False) == []
         with database.get_connection() as connection:
             connection.execute("UPDATE job_enrichment_attempts SET last_attempted_at=now()-INTERVAL 8 DAY,"
                                " official_url_resolved_at=now()-INTERVAL 8 DAY")
@@ -450,8 +454,8 @@ def test_policy_skip_records_real_employer_attempt_without_source_failure(monkey
 
 
 def test_no_attempt_row_for_policy_only_and_genuine_fetch_failure_is_unchanged():
-    bypass = dict(_queue()[0], needs_official_resolution=False)
-    failing = dict(_queue()[-1], needs_official_resolution=False)
+    searched = dict(needs_official_resolution=False, official_url_status="OFFICIAL_NOT_FOUND")
+    bypass, failing = dict(_queue()[0], **searched), dict(_queue()[-1], **searched)
     with disposable_enrichment_database(), httpx.Client(
         transport=httpx.MockTransport(lambda _: httpx.Response(404)),
     ) as client:
@@ -704,7 +708,9 @@ def test_zero_attempt_count_with_persisted_policy_skip_is_a_prior_attempt(monkey
 
 
 def test_forced_retrieval_during_policy_cooldown_sends_no_request(monkeypatch):
-    monkeypatch.setattr(enrich_jobs, "resolve_official_job", Mock(return_value=_negative_resolution()))
+    # A completed search: the protected alert is reached and recorded as such.
+    monkeypatch.setattr(enrich_jobs, "resolve_official_job", Mock(return_value=replace(
+        _negative_resolution(), status=official_job_resolver.OFFICIAL_NOT_FOUND)))
     record = dict(_queue()[0])
     handler = Mock()
     with disposable_enrichment_database(), httpx.Client(transport=httpx.MockTransport(handler)) as client:

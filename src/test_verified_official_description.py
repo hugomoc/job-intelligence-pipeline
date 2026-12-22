@@ -61,16 +61,27 @@ def result(**changes):
         resolved_location_source='jobposting_json_ld'), **changes)
 
 class VerifiedDescriptionTests(unittest.TestCase):
-    def run_job(self, j, static, dynamic=None, updated=True):
-        return in_db(lambda: (persist(j), self._run_job(j, static, dynamic, updated))[1])
+    def run_job(self, j, static, dynamic=None, updated=True, later_stages=False):
+        return in_db(lambda: (persist(j), self._run_job(j, static, dynamic, updated, later_stages))[1])
 
-    def _run_job(self, j, static, dynamic=None, updated=True):
+    def _run_job(self, j, static, dynamic=None, updated=True, later_stages=False):
+        # R-01: without a complete description from the verified posting, public
+        # search and then the alert run for the description only.
+        self.searched = []
+        def search_miss(**kw):
+            self.searched.append(kw['stages'])
+            return resolver.OfficialJobResolutionResult('OFFICIAL_NOT_FOUND', None, 'search', None, None,
+                                                        'nothing', None, None, None)
+        source = dict(return_value=result(status='blocked', description='', word_count=0)) if later_stages else dict(
+            side_effect=AssertionError('source fetch'))
+        discovery = dict(side_effect=search_miss) if later_stages else dict(side_effect=AssertionError('discovery'))
         with patch.object(resolver, 'fetch_job_description', return_value=static) as fetch, \
              patch.object(resolver, 'fetch_dynamic_job_description', return_value=dynamic) as browser, \
-             patch.object(e, 'fetch_job_description', side_effect=AssertionError('source fetch')), \
-             patch.object(e, 'resolve_official_job', side_effect=AssertionError('discovery')), \
+             patch.object(e, 'fetch_job_description', **source), \
+             patch.object(e, 'resolve_official_job', **discovery), \
              patch.object(e, 'update_job_description', return_value=updated) as save:
             outcome = e.process_enrichment_job(j, object())
+            self.assertEqual(self.searched, [(resolver.SEARCH_STAGE,)] if later_stages else [])
             return outcome, fetch, browser, save
 
     def test_static_direct_no_discovery_and_hash(self):
@@ -86,7 +97,8 @@ class VerifiedDescriptionTests(unittest.TestCase):
         browser.assert_called_once_with(URL); self.assertTrue(outcome.updated); save.assert_called_once()
 
     def test_dynamic_failure(self):
-        outcome, _, browser, save=self.run_job(job(), result(status='no_description', description='', word_count=0))
+        outcome, _, browser, save=self.run_job(job(), result(status='no_description', description='', word_count=0), later_stages=True)
+        self.assertEqual(outcome.official_resolution.status, 'FOUND_VERIFIED')
         browser.assert_called_once(); self.assertFalse(outcome.updated); save.assert_not_called()
         self.assertEqual(outcome.stored_status, 'no_description')
 
@@ -129,7 +141,7 @@ class VerifiedDescriptionTests(unittest.TestCase):
         in_db(run)
 
     def test_short_quality_failure_not_saved(self):
-        outcome, _, _, save=self.run_job(job(), result(description='Responsibilities SQL',word_count=2))
+        outcome, _, _, save=self.run_job(job(), result(description='Responsibilities SQL',word_count=2), later_stages=True)
         save.assert_not_called(); self.assertEqual(outcome.stored_status,'no_description')
 
     def test_real_persistence_and_full_jd_transition(self):

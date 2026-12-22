@@ -4,6 +4,7 @@ from urllib.parse import urlsplit
 
 from src.actionability import trusted_key
 from src.enrich_jobs import OFFICIAL_RETRY_COOLDOWN_DAYS, OFFICIAL_RETRY_STATUSES
+from src.enrichment.retrieval_policy import unsafe_alert_link
 from src.repositories.recommendation_repository import normalize_datetime
 from src.targeted_enrichment import plan_recent_hidden_recovery
 from src.ui.job_visibility import passes_source_trust_gate
@@ -44,7 +45,8 @@ def pending_verification_rows(snapshot, visible_jobs, *, days=5, now=None):
             employer=job.get('company_name') or '', source=job.get('source') or '',
             location=job.get('location') or 'Not stored',
             discovered_at=normalize_datetime(job.get('discovered_at')),
-            original_source_url=job.get('apply_url') or '',
+            original_source_url=job.get('apply_url') or '',   # provenance, whether or not it may be opened
+            source_link_blocked=unsafe_alert_link(job),
             description_state=job.get('description_state') or 'NEEDS_ENRICHMENT',
             description_word_count=int(job.get('current_word_count') or 0),
             title_classification=job.get('title_classification') or '',
@@ -66,9 +68,10 @@ def description_evidence_label(row):
 
 
 def usable_source_url(url):
-    from src.enrichment.retrieval_policy import protected_ziprecruiter_url
+    """A page a person may open: never a tracker, sign-in, membership or form URL."""
+    from src.enrichment.retrieval_policy import unsafe_link_destination
 
-    if protected_ziprecruiter_url(url):
+    if unsafe_link_destination(url):
         return False
     try:
         parsed = urlsplit(url)
@@ -96,12 +99,7 @@ def render_pending_verification(st, rows):
             st.write('Last attempt: ' + date_text(row['last_attempt']))
             st.write('Next retry: ' + (date_text(row['next_retry']) if row['next_retry'] else 'No scheduled cooldown; normal processing rules apply'))
             st.write('Blocked reason: ' + row['blocked_reason'])
-            try:
-                parsed = urlsplit(row['original_source_url'])
-                usable = parsed.scheme in {'http', 'https'} and bool(parsed.hostname) and not parsed.username and not parsed.password
-            except ValueError:
-                usable = False
-            if usable:
+            if not row.get('source_link_blocked') and usable_source_url(row['original_source_url']):
                 st.link_button('Open original source listing — unverified', row['original_source_url'])
             else:
                 st.caption('Unverified original source link unavailable.')

@@ -202,7 +202,7 @@ class DrainTests(unittest.TestCase):
         self.assertEqual(report['remaining_never_attempted_needing_jd'], 5)
         self.assertEqual(report['stop_reason'], 'excessive rate limiting')
 
-    def test_search_circuit_defers_sixth_job_but_source_ats_and_drain_continue(self):
+    def test_search_circuit_defers_sixth_job_while_ats_and_drain_continue_without_alert_bypass(self):
         circuit = resolver.PublicSearchCircuit()
         source_result = JobDescriptionResult(
             requested_url='https://example.com/job', final_url=None,
@@ -228,13 +228,14 @@ class DrainTests(unittest.TestCase):
             report = drain.drain(None, loader=loader, processor=processor, search_circuit=circuit,
                                  emit=lambda text: None, sleeper=lambda seconds: None)
         self.assertEqual(search.call_count, 5)
-        self.assertEqual(source.call_count, 6)
+        self.assertEqual(source.call_count, 0)  # R-01: a failed search never opens the alert URL
         self.assertEqual(ats.call_count, 6)
         self.assertEqual(report['processed'], 6)
         self.assertIsNone(report['stop_reason'])
         self.assertTrue(circuit.open)
         self.assertEqual(circuit.summary(), {'opened': True, 'calls_attempted': 5, 'errors': 5, 'jobs_deferred': 1})
         self.assertEqual(persist.call_args.kwargs['official_resolution'].status, resolver.OFFICIAL_SEARCH_DEFERRED)
+        self.assertEqual(persist.call_args.kwargs['status'], enrich_jobs.ALERT_NOT_REQUESTED)
 
     def test_deferred_status_is_persisted_and_fresh_retry_circuit_searches(self):
         with TemporaryDirectory() as directory, \
@@ -261,8 +262,11 @@ class DrainTests(unittest.TestCase):
                 search.assert_not_called()
                 with database.get_connection() as c:
                     stored = c.execute('SELECT attempt_count,official_url_status FROM job_enrichment_attempts').fetchone()
-                self.assertEqual(stored, (1, resolver.OFFICIAL_SEARCH_DEFERRED))
-                self.assertEqual(drain.load_queue(), [])
+                    owed = c.execute('SELECT deferral_count, employer_ats_completed_at IS NOT NULL FROM pending_paid_search').fetchone()
+                # R-01: the outage left the search (and so the alert) owed: no
+                # failed attempt, no fabricated outcome, durable resumable work.
+                self.assertEqual(stored, (0, None))
+                self.assertEqual(owed, (1, True))
                 retry = drain.load_queue(retry_official_search=True)
                 self.assertEqual(len(retry), 1)
                 drain.process_one(retry[0], None, search_circuit=resolver.PublicSearchCircuit())

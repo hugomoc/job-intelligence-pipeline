@@ -874,6 +874,16 @@ def extract_job_description_from_html(
     description = (
         extract_json_ld_description(soup)
     )
+    from src.enrichment.official_job_resolver import ats_type_for_url
+    if count_words(description) < MINIMUM_USEFUL_DESCRIPTION_WORDS and not ats_type_for_url(page_url):
+        # R-01: a sign-in, membership or paywall page is not a description. A
+        # page that publishes the posting's own structured text is not a gate,
+        # and ATS shells keep their existing posting-detail fallbacks.
+        from src.enrichment.retrieval_policy import gate_page_kind
+        headings = [tag.get_text(" ", strip=True) for tag in (soup.title, soup.find("h1")) if tag is not None]
+        if gate := gate_page_kind(headings):
+            parts = urlparse(page_url)
+            return policy_skipped_result(requested_url, f"https://{parts.hostname or ''}{parts.path}", gate)
 
     extraction_method = "json_ld"
     if breezy:

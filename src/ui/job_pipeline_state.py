@@ -18,6 +18,7 @@ OFFICIAL_RETRY_STATUSES = {
 
 
 PAID_SEARCH_PENDING_LABEL = "Paid search pending — request budget exhausted"
+SEARCH_INTERRUPTED_LABEL = "Public search pending — it could not finish"
 
 
 @dataclass(frozen=True)
@@ -117,7 +118,9 @@ def derive_job_pipeline_state(
                 job, now=now, cooldown_days=OFFICIAL_RETRY_COOLDOWN_DAYS):
             # P16: owed paid search, not a failure, cooldown or official result.
             code = "PAID_SEARCH_PENDING"
-            label = PAID_SEARCH_PENDING_LABEL
+            error = str(job.get("enrichment_error_message") or "")
+            label = (SEARCH_INTERRUPTED_LABEL if "public search has not completed" in error
+                     and "request budget exhausted" not in error else PAID_SEARCH_PENDING_LABEL)
         elif is_official_retry_in_cooldown(job, now=now):
             code = "ENRICHMENT_COOLDOWN"
             label = "Official lookup retry after cooldown"
