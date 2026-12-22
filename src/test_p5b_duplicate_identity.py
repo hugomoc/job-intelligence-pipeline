@@ -457,8 +457,10 @@ def test_duplicate_reads_and_actions_cannot_grant_or_extend_ownership(alias_pair
         proof = dict(zip([col[0] for col in cursor.description], cursor.fetchone()))
         assert enrich_jobs.ownership_record_entry(proof, {"company_name": COMPANY}, GH_ALIAS, connection=connection) is None
     if invalidity == "matched":
-        assert effective["alias"] == "new"
-        assert cards() == {"first", "alias"}
+        # P11 (approved policy): the matched copy of the same requisition
+        # shares the posting's status and card. Ownership stays unattested (asserted above).
+        assert effective["alias"] == "applied"
+        assert cards() == {"first"}
 
 
 def test_cross_tenant_collision_does_not_mark_candidate_assessment_complete(different_tenants):

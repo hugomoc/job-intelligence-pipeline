@@ -127,19 +127,112 @@ def _identity_inputs(connection, record_keys=None):
     cursor = connection.execute('SELECT '+select+' FROM raw_jobs'+where, args)
     raw = [dict(zip([d[0] for d in cursor.description], r)) for r in cursor.fetchall()]
     attempts = {}
+    contested = frozenset()          # source postings carrying more than one distinct scope
+    withheld = frozenset()           # matched observations contradicting their scope (P11 rev 3.1)
+    isolated = frozenset()           # records that must leave their source posting (P11 rev 3.2)
     if connection.execute("SELECT count(*) FROM information_schema.tables WHERE table_name='job_enrichment_attempts'").fetchone()[0]:
         fields = ['record_key', 'official_url_status', 'official_job_url', 'verified_posting_key',
-                  'verified_posting_key_trust', 'verified_posting_key_source', 'verified_posting_key_verified_at']
+                  'verified_posting_key_trust', 'verified_posting_key_source', 'verified_posting_key_verified_at',
+                  'final_url']
         present = {r[0] for r in connection.execute('DESCRIBE job_enrichment_attempts').fetchall()}
         select = ','.join(name if name in present else 'NULL AS '+name for name in fields)
         cursor = connection.execute('SELECT '+select+' FROM job_enrichment_attempts'+where,args)
         columns = [d[0] for d in cursor.description]
         attempts = {row[0]: dict(zip(columns, row)) for row in cursor.fetchall()}
-    return raw, attempts
+        contested, withheld, isolated = _excluded_scopes(connection, select, present)
+    return raw, attempts, contested, withheld, isolated
 
 
-def _posting_identities(raw, attempts):
-    from src.posting_association import association_scope
+def _scoped_source_identities(connection, select, present):
+    """(record key, source identity, scoped identity, matched-only, evidence) for every
+    record that carries a scope."""
+    from src.posting_association import (
+        EVIDENCE_FIELDS, association_scope, matched_posting_scope, posting_scope,
+    )
+    from src.repositories.recommendation_repository import association_source_identity
+    fields = ['source', 'source_job_id', 'apply_url', 'company_name', 'location']
+    existing = {r[0] for r in connection.execute('DESCRIBE raw_jobs').fetchall()}
+    raw_select = ','.join('r.'+name if name in existing else 'NULL AS '+name for name in fields)
+    resolved = ','.join('e.'+name if name in present else 'NULL AS '+name
+                        for name in ('official_resolved_company', 'official_resolved_location'))
+    columns = [part.strip().split()[-1] for part in select.split(',')]
+    attempt_select = ','.join(('e.'+part.strip()) if ' AS ' not in part else part for part in select.split(','))
+    cursor = connection.execute(
+        'SELECT r.record_key,'+raw_select+','+resolved+','+attempt_select+
+        " FROM job_enrichment_attempts e JOIN raw_jobs r ON r.record_key = e.record_key"
+        " WHERE e.official_url_status IN ('FOUND_VERIFIED', 'MATCHED_UNVERIFIED')")
+    for row in cursor.fetchall():
+        key, source, source_job_id, apply_url, company, location, resolved_company, resolved_location = row[:8]
+        attempt = dict(zip(columns, row[8:]))
+        verified = association_scope(attempt)
+        scope = posting_scope(verified,
+                              matched_posting_scope(attempt.get('official_url_status'), attempt.get('final_url')))
+        if scope:
+            evidence = dict(zip(EVIDENCE_FIELDS, (company, resolved_company, location, resolved_location)))
+            yield (key, 'exact:' + association_source_identity(source, source_job_id, apply_url, key),
+                   scope, not verified, evidence)
+
+
+def _excluded_scopes(connection, select, present):
+    """The association graph's exclusions (posting_associations), computed over
+    all records so a subset query sees the same answer as the full graph:
+
+    - contested: source postings carrying more than one distinct scope;
+    - withheld: matched observations whose stored evidence contradicts another
+      observation of their scope (P11 revision 3.1), among non-contested records;
+    - isolated: withheld observations whose source posting still shares the scope, and
+      repeats of that source posting contradicting the scope (P11 revision 3.2). They
+      take a record-local identity, so they cannot rejoin through the source posting.
+    """
+    from src.posting_association import excluded_observations
+    records = list(_scoped_source_identities(connection, select, present))
+    scopes = {}
+    for _, source_identity, scope, _, _ in records:
+        scopes.setdefault(source_identity, set()).add(scope)
+    contested = {source_identity for source_identity, found in scopes.items() if len(found) > 1}
+    members = {}
+    for key, source_identity, scope, matched, evidence in records:
+        if source_identity not in contested:
+            members.setdefault(scope, []).append(
+                dict(record_key=key, source_key=source_identity, matched=matched, **evidence))
+    withheld, isolated, split = set(), set(), {}
+    for scope, group in members.items():
+        if len(group) > 1 and any(member['matched'] for member in group):
+            scope_withheld, scope_isolated = excluded_observations(group)
+            withheld |= scope_withheld
+            isolated |= scope_isolated
+            if scope_isolated:
+                split[scope] = group
+    # Repeats matter only where a source posting was split (rare), so they are read only then.
+    # They never change the withheld set, so this gives the graph's answer.
+    if split:
+        sources = {member['source_key']: scope for scope, group in split.items() for member in group}
+        scoped = {key for key, *_ in records}
+        repeats = {}
+        for key, source_identity, company, location in _source_records(connection):
+            if key not in scoped and source_identity in sources:
+                repeats.setdefault(sources[source_identity], []).append(dict(
+                    record_key=key, source_key=source_identity, matched=False, repeat=True,
+                    company_name=company, official_resolved_company=None,
+                    location=location, official_resolved_location=None))
+        for scope, found in repeats.items():
+            isolated |= excluded_observations(split[scope] + found)[1]
+    return contested, withheld, isolated
+
+
+def _source_records(connection):
+    """(record key, source identity, alert employer, alert location) for every record."""
+    from src.repositories.recommendation_repository import association_source_identity
+    fields = ['record_key', 'source', 'source_job_id', 'apply_url', 'company_name', 'location']
+    existing = {r[0] for r in connection.execute('DESCRIBE raw_jobs').fetchall()}
+    select = ','.join(name if name in existing else 'NULL AS '+name for name in fields)
+    for key, source, source_job_id, apply_url, company, location in connection.execute(
+            'SELECT '+select+' FROM raw_jobs').fetchall():
+        yield key, 'exact:' + association_source_identity(source, source_job_id, apply_url, key), company, location
+
+
+def _posting_identities(raw, attempts, contested=frozenset(), withheld=frozenset(), isolated=frozenset()):
+    from src.posting_association import association_scope, matched_posting_scope
     from src.repositories.recommendation_repository import association_source_identity
     identities, exact, proofs = {}, {}, {}
     for job in raw:
@@ -147,7 +240,28 @@ def _posting_identities(raw, attempts):
         source_identity = 'exact:' + association_source_identity(
             job.get('source'), job.get('source_job_id'), job.get('apply_url'), key,
         )
-        official = association_scope(attempts.get(key, {}))
+        if key in isolated:
+            # P11 revision 3.2: record-local, as in the graph (local key "record:<key>"), so
+            # neither its own exact source posting nor a sibling's proof reaches the scope.
+            source_identity = 'exact:record:' + key
+        attempt = attempts.get(key, {})
+        official = association_scope(attempt)
+        if not official:
+            # P11: this record's own validated matched posting, only where the
+            # association graph shares it (its source posting is not contested).
+            # "verified:" is the stored namespace of a scoped posting identity, so a
+            # later verification keeps the assessment; it is not an ownership claim.
+            # A contested scope remains conflicting evidence for the source posting,
+            # so no sibling resolves to one scope. A withheld observation (its employer
+            # or geography contradicts another observation of the scope; revision 3.1)
+            # keeps its own source identity (record-local when isolated; revision 3.2)
+            # and contributes no proof.
+            matched = matched_posting_scope(attempt.get('official_url_status'), attempt.get('final_url'))
+            if matched:
+                if source_identity in contested:
+                    proofs.setdefault(source_identity, set()).add('verified:' + matched)
+                elif key not in withheld:
+                    official = matched
         exact[key] = source_identity
         identities[key] = 'verified:' + official if official else source_identity
         if official:
@@ -166,8 +280,12 @@ def posting_aliases(connection):
     return _posting_identities(*_identity_inputs(connection))
 
 
-def scoring_identity(connection, record_key):
-    identities, exact, proofs = posting_aliases(connection)
+def _gate_identity(record_key, identities, exact, proofs):
+    """The identity the scoring gate assesses a record under, or None when contested.
+
+    A record without its own scope takes the single scope its exact source posting
+    resolved to; more than one distinct scope is conflicting evidence.
+    """
     identity = identities.get(record_key)
     if identity and identity.startswith('exact:'):
         compatible = proofs.get(exact[record_key], set())
@@ -176,6 +294,17 @@ def scoring_identity(connection, record_key):
         if len(compatible) == 1:
             return next(iter(compatible))
     return identity
+
+
+def scoring_identity(connection, record_key):
+    return _gate_identity(record_key, *posting_aliases(connection))
+
+
+def _completion_identities(connection):
+    """Every record's gate identity (its own source identity when contested), so completion
+    filters and overlays agree with the scoring claim for repeats of one source posting."""
+    aliases = posting_aliases(connection)
+    return {key: _gate_identity(key, *aliases) or identity for key, identity in aliases[0].items()}
 
 
 def _prefer_latest(index, key, item):
@@ -249,13 +378,19 @@ def _assessment_indices(connection, candidate_id, current, exact, proofs, attemp
             _prefer_latest(active, supported, item)
             if frozen_exact == own_exact and known:
                 _prefer_latest(aliases, next(iter(known)), item)
+                if supported != own_exact:
+                    # P11: the assessed record later joined its single shared scope
+                    # (verified or matched). Its exact source
+                    # posting stays completed for exact siblings, matching the
+                    # scoring gate, which resolves them to that same scope.
+                    _prefer_latest(aliases, own_exact, item)
 
     return active, original, aliases
 
 
 def _active_projections(connection, candidate_id):
-    raw, attempts = _identity_inputs(connection)
-    current, exact, proofs = _posting_identities(raw, attempts)
+    raw, attempts, contested, withheld, isolated = _identity_inputs(connection)
+    current, exact, proofs = _posting_identities(raw, attempts, contested, withheld, isolated)
     return _assessment_indices(connection, candidate_id, current, exact, proofs, attempts, raw), current
 
 
@@ -284,7 +419,7 @@ def completed_record_keys(connection, resume_hash):
     if not candidate:
         return set()
     active = assessment_lookup(connection, candidate)
-    return {key for key, identity in job_identities(connection).items()
+    return {key for key, identity in _completion_identities(connection).items()
             if identity in active or 'record:' + key in active}
 
 
@@ -301,7 +436,7 @@ def overlay_saved_scores(connection,resume_hash,jobs):
             raise CandidateIdentityError('Select a registered candidate; this resume has not been confirmed')
         return
     active = assessment_lookup(connection,candidate)
-    identities = job_identities(connection)
+    identities = _completion_identities(connection)
     for job in jobs:
         saved = active.get('record:' + job['record_key']) or active.get(identities.get(job['record_key']))
         # Never leak resume-scoped/mart rows from a different candidate or unimported history.

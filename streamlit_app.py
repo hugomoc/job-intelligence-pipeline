@@ -666,7 +666,7 @@ def render_job_listing(job: dict, similar_role=None) -> None:
                     st.caption("Description reused from verified duplicate.")
 
                 if job.get("ai_score_scope") == "verified_posting":
-                    st.caption("AI score reused from verified duplicate.")
+                    st.caption("AI score reused from another copy of this posting.")
 
                 if job.get("official_url_validation_reason"):
                     st.caption(

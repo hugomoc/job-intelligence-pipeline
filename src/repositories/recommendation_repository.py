@@ -35,7 +35,8 @@ from src.job_title_filter import (
     classify_job_title,
 )
 from src.posting_association import (
-    association_scope, posting_association_scope, scoped_posting_key,
+    association_scope, matched_posting_scope, posting_association_scope, scoped_posting_key,
+    shared_matched_scope, excluded_observations,
 )
 from src.residency_eligibility import INELIGIBLE, configured_residency, job_residency
 from src.ui.job_visibility import (
@@ -559,13 +560,33 @@ def _register_posting_associations(connection, *, has_attempts=True, materialize
     register_exact_posting_identity_function(connection)
     scope = """NULLIF(posting_association_scope(e.verified_posting_key, e.official_job_url,
                    e.verified_posting_key_source, e.verified_posting_key_trust, e.official_url_status), '')"""
+    matched = "NULLIF(posting_matched_scope(e.official_url_status, e.final_url), '')"
+    # A SELECT, so read-only callers stay read-only (no DESCRIBE or PRAGMA).
+    present = ({row[0] for row in connection.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'job_enrichment_attempts'"
+    ).fetchall()} if has_attempts else set())
+    resolved = {name: f"e.{name}" if name in present else "NULL::VARCHAR"
+                for name in ("official_resolved_company", "official_resolved_location")}
+    # P11 (posting_association.posting_scope): a record's own trusted verified scope,
+    # else its own validated matched scope. Equal scopes are one posting, except that
+    # a matched observation whose stored employer or geography contradicts another
+    # observation of the scope is withheld from sharing it (revision 3.1,
+    # posting_association.withheld_matched_observations). Contested source postings
+    # are excluded first, exactly as before. A withheld observation whose source posting
+    # still shares the scope through another observation, and a repeat of that source
+    # posting contradicting the scope, become record-local like contested observations,
+    # so they cannot rejoin through the shared source key (revision 3.2,
+    # posting_association.excluded_observations).
     connection.execute("""
         CREATE OR REPLACE TEMP {relation} posting_associations AS
         WITH inputs AS MATERIALIZED (
             SELECT r.record_key,
                 exact_posting_identity(r.source, r.source_job_id, r.apply_url, r.record_key) AS canonical_key,
                 association_source_identity(r.source, r.source_job_id, r.apply_url, r.record_key) AS source_key,
-                {scope} AS scoped_identity
+                {scope} AS verified_scope,
+                coalesce({scope}, {matched}) AS scoped_identity,
+                r.company_name, {official_resolved_company} AS official_resolved_company,
+                r.location, {official_resolved_location} AS official_resolved_location
             FROM raw_jobs r {attempts}
         ),
         contested AS (
@@ -573,18 +594,61 @@ def _register_posting_associations(connection, *, has_attempts=True, materialize
             WHERE scoped_identity IS NOT NULL
             GROUP BY source_key HAVING count(DISTINCT scoped_identity) > 1
         ),
+        observations AS (
+            SELECT scoped_identity, record_key, source_key, verified_scope IS NULL AS matched,
+                   false AS repeat, company_name, official_resolved_company, location, official_resolved_location
+            FROM inputs
+            WHERE scoped_identity IS NOT NULL AND source_key NOT IN (SELECT source_key FROM contested)
+        ),
+        members AS (
+            SELECT * FROM observations
+            UNION ALL
+            -- Unresolved repeats of a scoped source posting, with their alert evidence only.
+            SELECT scope.scoped_identity, inputs.record_key, inputs.source_key, false, true,
+                   inputs.company_name, NULL, inputs.location, NULL
+            FROM inputs JOIN (SELECT DISTINCT source_key, scoped_identity FROM observations) scope USING(source_key)
+            WHERE inputs.scoped_identity IS NULL
+        ),
+        evidence AS (
+            SELECT from_json(posting_excluded_observations(to_json(list(struct_pack(
+                       record_key := record_key, source_key := source_key, matched := matched, repeat := repeat,
+                       company_name := company_name, official_resolved_company := official_resolved_company,
+                       location := location, official_resolved_location := official_resolved_location)))),
+                   '{{"withheld": ["VARCHAR"], "isolated": ["VARCHAR"]}}') AS excluded
+            FROM members
+            GROUP BY scoped_identity
+            HAVING count(*) FILTER (WHERE NOT repeat) > 1 AND bool_or(matched)
+        ),
+        withheld AS (
+            SELECT DISTINCT unnest(excluded.withheld) AS record_key FROM evidence
+        ),
+        isolated AS (
+            SELECT DISTINCT unnest(excluded.isolated) AS record_key FROM evidence
+        ),
         local AS (
             SELECT inputs.record_key, canonical_key, inputs.source_key,
-                CASE WHEN contested.source_key IS NULL THEN inputs.source_key
+                CASE WHEN contested.source_key IS NULL AND isolated.record_key IS NULL THEN inputs.source_key
                     ELSE 'record:' || inputs.record_key END AS local_key,
-                CASE WHEN contested.source_key IS NULL THEN scoped_identity END AS sharing_scope,
+                CASE WHEN contested.source_key IS NULL AND withheld.record_key IS NULL
+                    THEN scoped_identity END AS sharing_scope,
                 contested.source_key IS NOT NULL AS conflicting_posting_identity
-            FROM inputs LEFT JOIN contested USING(source_key)
+            FROM inputs LEFT JOIN contested USING(source_key) LEFT JOIN withheld USING(record_key)
+                LEFT JOIN isolated USING(record_key)
         )
         SELECT *, count(DISTINCT local_key) OVER (PARTITION BY canonical_key) = 1 AS canonical_join_safe
         FROM local
-    """.format(relation="TABLE" if materialize else "VIEW", scope=scope if has_attempts else "NULL::VARCHAR",
-               attempts="LEFT JOIN job_enrichment_attempts e USING(record_key)" if has_attempts else ""))
+    """.format(relation="TABLE" if materialize else "VIEW",
+               scope=scope if has_attempts else "NULL::VARCHAR",
+               matched=matched if has_attempts else "NULL::VARCHAR",
+               attempts="LEFT JOIN job_enrichment_attempts e USING(record_key)" if has_attempts else "",
+               **resolved))
+
+
+def _excluded_observations_json(members_json):
+    """SQL adapter for posting_association.excluded_observations (JSON in and out)."""
+    import json
+    withheld, isolated = excluded_observations(json.loads(members_json or "[]"))
+    return json.dumps({"withheld": sorted(withheld), "isolated": sorted(isolated)})
 
 
 def register_exact_posting_identity_function(connection) -> None:
@@ -609,6 +673,8 @@ def register_exact_posting_identity_function(connection) -> None:
         pass
     for name, function, arguments in (
         ("posting_association_scope", posting_association_scope, [str] * 5),
+        ("posting_matched_scope", matched_posting_scope, [str] * 2),
+        ("posting_excluded_observations", _excluded_observations_json, [str]),
         ("association_source_identity", association_source_identity, [str] * 4),
     ):
         try:
@@ -1091,7 +1157,9 @@ def verified_identity_scope(key: str | None, official_url: str | None) -> str:
 def trusted_display_posting_key(job: dict[str, Any]) -> str | None:
     if job.get("conflicting_posting_identity"):
         return None
-    return association_scope(job) or None
+    # P11: a matched copy shares its posting's card only where the association
+    # graph shares its scope (job["sharing_scope"]).
+    return association_scope(job) or shared_matched_scope(job) or None
 
 
 def _display_exact_key(job):
@@ -1585,17 +1653,38 @@ def _eligibility_storage_key(record_key, local_key):
     return f"('eligibility:' || sha256({record_key}) || ':' || sha256({local_key}))"
 
 
+def _register_posting_groups(connection):
+    """P5 status groups (exact source posting or shared scope) over posting_associations.
+
+    Same definition as effective_application_status.application_status_group.
+    """
+    connection.execute("""
+        CREATE OR REPLACE TEMP VIEW posting_groups AS
+        SELECT record_key,
+               coalesce('scoped:' || max(sharing_scope) OVER (PARTITION BY local_key),
+                        'exact:' || local_key) AS posting_group
+        FROM posting_associations
+    """)
+
+
 def _register_eligibility_associations(connection):
-    """Project original decisions and share only through a current exact group."""
+    """Project original decisions and share only through a current P5 group.
+
+    P11: a decision saved for its own identity applies to every member of the same
+    confirmed posting group (exact source posting or shared scope), for the same
+    resume and screening prompt. Uncertain or contested observations stay isolated.
+    """
+    _register_posting_groups(connection)
     scoped_storage_key = _eligibility_storage_key("decision.record_key", "original.local_key")
     connection.execute(f"""
         CREATE OR REPLACE TEMP VIEW posting_eligibility AS
         WITH decisions AS (
-            SELECT decision.*, original.local_key,
+            SELECT decision.*, groups.posting_group,
                    (decision.canonical_job_key = original.canonical_key
                     OR decision.canonical_job_key = {scoped_storage_key}) AS shareable
             FROM resume_job_eligibility decision
             JOIN posting_associations original USING(record_key)
+            JOIN posting_groups groups USING(record_key)
         ), applicable AS (
             SELECT record_key, resume_hash, prompt_version, decision, screened_at,
                    canonical_job_key, true AS own
@@ -1604,7 +1693,7 @@ def _register_eligibility_associations(connection):
             SELECT target.record_key, d.resume_hash, d.prompt_version, d.decision,
                    d.screened_at, d.canonical_job_key, false AS own
             FROM decisions d
-            JOIN posting_associations target USING(local_key)
+            JOIN posting_groups target USING(posting_group)
             WHERE d.shareable AND target.record_key <> d.record_key
         )
         SELECT record_key, resume_hash, prompt_version, decision
@@ -1965,6 +2054,8 @@ def load_all_jobs(
                 jobs.application_status_updated_at,
                 jobs.application_status_conflict,
                 jobs.application_status_group,
+                -- P11: the graph's own scope for this record (verified or matched).
+                jobs.sharing_scope,
                 CASE
                     WHEN exact_scores.ai_score IS NOT NULL
                     THEN exact_scores.ai_score
@@ -2240,10 +2331,12 @@ def verified_display_representative_rank(job: dict[str, Any]) -> tuple:
 
     For agreeing statuses, prefer the card with the latest recorded evidence.
     With equal/missing event timestamps, REMOVED/APPLIED precede default NEW.
-    Then prefer FULL_JD, direct official/ATS description provenance, source
-    verification, verified reuse, current complete assessment, newest valid JD
-    and scoring timestamps, and ascending record_key. Never inspect the numeric
-    score, recommendation or fit priority when selecting a representative.
+    Then prefer an observation with its own trusted verification over a matched
+    copy (P11; the copy never carries an official link), then FULL_JD,
+    direct official/ATS description provenance, source verification, verified
+    reuse, current complete assessment, newest valid JD and scoring timestamps,
+    and ascending record_key. Never inspect the numeric score, recommendation or
+    fit priority when selecting a representative.
     """
     from datetime import timedelta
 
@@ -2272,6 +2365,7 @@ def verified_display_representative_rank(job: dict[str, Any]) -> tuple:
     return (
         newest(job.get("application_status_updated_at")),
         -{"removed": 2, "applied": 1}.get(status, 0),
+        -int(bool(association_scope(job))),
         -int(full_jd),
         -provenance_rank,
         -int(complete_score),
@@ -2606,6 +2700,65 @@ def register_automatic_status_filter(connection):
                         (key for key, status in statuses.items() if status != 'new'))
 
 
+def _posting_level_restriction(job):
+    """A restriction that describes the posting itself, not one alert's evidence.
+
+    Critical skill gaps and a filtered-out (non-target) title, as evaluated by the
+    existing admission gate. Missing trust or description evidence is not one.
+    """
+    title = job.get("title_classification") or classify_job_title(job.get("title")).category
+    return bool(job.get("critical_skill_gaps")) or title == FILTERED_OUT
+
+
+def _posting_group_aliases(connection, candidates):
+    """The other observations of the candidates' posting groups, for restrictions only.
+
+    The selectors' own filters (description, title, source, recovery subset) hide these
+    rows, but a restriction one of them states still describes the same posting. A
+    rejected resolution's description belongs to another posting and is not evidence.
+    """
+    groups = sorted({job["posting_group"] for job in candidates})
+    if not groups:
+        return []
+    cursor = connection.execute("""
+        SELECT r.record_key, r.title, r.title_classification, r.company_name, r.location, r.salary_text,
+               CASE WHEN e.status = 'resolution_rejected' AND NOT description_attachment_active(r.record_key)
+                    THEN NULL ELSE r.description END AS description,
+               r.source, r.apply_url, e.official_job_url, e.official_url_status, g.posting_group
+        FROM posting_groups g JOIN raw_jobs r USING(record_key)
+        LEFT JOIN job_enrichment_attempts e USING(record_key)
+        WHERE g.posting_group IN (SELECT unnest(?))
+    """, [groups])
+    columns = [description[0] for description in cursor.description]
+    known = {job["record_key"] for job in candidates}
+    return [job for row in cursor.fetchall() if (job := dict(zip(columns, row)))["record_key"] not in known]
+
+
+def _one_eligible_per_posting_group(candidates, eligible, blocked_groups):
+    """P11: one eligible candidate per confirmed posting group, chosen after the gates.
+
+    ``candidates`` are every observation that passed the SQL filters, in final output
+    order, each with its group and in-group preference (``group_order``). The
+    best-ranked member that passed every existing gate represents the group, so an
+    ineligible or incomplete observation (another copy, or a repeat of the same source
+    posting) never displaces an eligible one. A group with any observation under a
+    posting-level restriction is withheld, so another alias never bypasses it.
+    """
+    best = {}
+    for job in candidates:
+        group = job["posting_group"]
+        if group in blocked_groups or job["record_key"] not in eligible:
+            continue
+        # A trusted source may be eligible with a stub; complete evidence goes first.
+        words = len((job.get("description") or "").split())
+        complete = description_state({**job, "raw_description_word_count": words}) == "FULL_JD"
+        preference = (not complete, job["group_order"])
+        if group not in best or preference < best[group][0]:
+            best[group] = (preference, job)
+    chosen = {job["record_key"] for _, job in best.values()}
+    return [job for job in candidates if job["record_key"] in chosen]
+
+
 def load_candidate_jobs(
     resume_hash: str,
     model_name: str | None,
@@ -2634,8 +2787,11 @@ def load_candidate_jobs(
                     coalesce(nullif(job_fingerprint, ''), raw_jobs.record_key) AS duplicate_fingerprint,
                     local_key AS exact_posting_key,
                     canonical_key AS canonical_job_key,
-                    local_key AS posting_status_key
+                    local_key AS posting_status_key,
+                    -- P11: one candidate per confirmed P5 posting group.
+                    posting_groups.posting_group
                 FROM raw_jobs JOIN posting_associations USING(record_key)
+                JOIN posting_groups ON posting_groups.record_key = raw_jobs.record_key
             ),
 
             existing_scores AS (
@@ -2712,8 +2868,20 @@ def load_candidate_jobs(
                     matches.search_title,
                     matches.is_recommended,
                     matches.needs_review,
+                    -- One row per observation: its best rule match.
                     ROW_NUMBER() OVER (
-                        PARTITION BY jobs.posting_status_key
+                        PARTITION BY jobs.record_key
+                        ORDER BY
+                            matches.is_recommended DESC,
+                            matches.needs_review DESC,
+                            matches.match_score DESC,
+                            matches.title_score DESC,
+                            matches.search_id
+                    ) AS match_rank,
+                    -- P11: preference within the confirmed posting group; the final
+                    -- representative is chosen after the eligibility gates (Python).
+                    ROW_NUMBER() OVER (
+                        PARTITION BY jobs.posting_group
                         ORDER BY
                             matches.is_recommended DESC,
                             matches.needs_review DESC,
@@ -2728,7 +2896,8 @@ def load_candidate_jobs(
                             jobs.description_updated_at DESC NULLS LAST,
                             jobs.discovered_at DESC NULLS LAST,
                             jobs.record_key
-                    ) AS candidate_rank
+                    ) AS group_order,
+                    jobs.posting_group
                 FROM jobs
                 INNER JOIN job_matches AS matches
                     ON jobs.record_key = matches.record_key
@@ -2811,9 +2980,11 @@ def load_candidate_jobs(
                 official_url_status,
                 rule_score,
                 search_id,
-                search_title
+                search_title,
+                posting_group,
+                group_order
             FROM ranked_candidates
-            WHERE candidate_rank = 1
+            WHERE match_rank = 1
             ORDER BY
                 rule_score DESC,
                 title,
@@ -2837,25 +3008,21 @@ def load_candidate_jobs(
         )
 
         columns = [description[0] for description in cursor.description]
-        rows = cursor.fetchall()
-
-    # Assessment eligibility (not UI visibility): trusted sources, or an
-    # unverified job whose own stored description is a FULL_JD.
-    jobs = filter_assessment_eligible_jobs(
-        [
-            dict(zip(columns, row))
-            for row in rows
-        ]
-    )
+        candidates = [dict(zip(columns, row)) for row in cursor.fetchall()]
+        aliases = _posting_group_aliases(connection, candidates)
 
     candidate_residency = configured_residency()
-    jobs = [job for job in jobs if classify_scoring_title(job["title"]).category != FILTERED_OUT
-            and job_residency(job, candidate_residency).status != INELIGIBLE]
-    return apply_admission_gate(
-        jobs=jobs,
-        resume_hash=resume_hash,
-        include_low_priority=False,
-    )[:limit]
+    # Assessment eligibility (not UI visibility): trusted sources, or an
+    # unverified job whose own stored description is a FULL_JD.
+    assessable = {job["record_key"] for job in filter_assessment_eligible_jobs(candidates)}
+    admitted = {job["record_key"] for job in apply_admission_gate(
+        jobs=candidates, resume_hash=resume_hash, include_low_priority=False)}
+    apply_admission_gate(jobs=aliases, resume_hash=resume_hash)        # attaches critical gaps only
+    blocked = {job["posting_group"] for job in [*candidates, *aliases]
+               if _posting_level_restriction(job)
+               or classify_scoring_title(job["title"]).category == FILTERED_OUT
+               or job_residency(job, candidate_residency).status == INELIGIBLE}
+    return _one_eligible_per_posting_group(candidates, assessable & admitted, blocked)[:limit]
 
 
 def count_cached_canonical_scores(
@@ -2936,7 +3103,7 @@ def load_unscreened_job_eligibility_candidates(
     prompt_version: str = ELIGIBILITY_PROMPT_VERSION,
     record_keys: tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
-    """Load one representative raw row per exact posting for AI screening."""
+    """Load one eligible raw row per confirmed posting group for AI screening."""
     initialize_job_eligibility_table()
 
     with get_connection() as connection:
@@ -2955,8 +3122,11 @@ def load_unscreened_job_eligibility_candidates(
                     coalesce(nullif(job_fingerprint, ''), raw_jobs.record_key) AS duplicate_fingerprint,
                     local_key AS exact_posting_key,
                     canonical_key AS canonical_job_key,
-                    local_key AS posting_status_key
+                    local_key AS posting_status_key,
+                    -- P11: one candidate per confirmed P5 posting group.
+                    posting_groups.posting_group
                 FROM raw_jobs JOIN posting_associations USING(record_key)
+                JOIN posting_groups ON posting_groups.record_key = raw_jobs.record_key
             ),
 
             enrichment_attempts AS (
@@ -2989,8 +3159,10 @@ def load_unscreened_job_eligibility_candidates(
                     jobs.apply_url,
                     enrichment_attempts.official_job_url,
                     enrichment_attempts.official_url_status,
+                    -- P11: preference within the confirmed posting group; the final
+                    -- representative is chosen after the eligibility gates (Python).
                     ROW_NUMBER() OVER (
-                        PARTITION BY jobs.posting_status_key
+                        PARTITION BY jobs.posting_group
                         ORDER BY
                             CASE
                                 WHEN COALESCE(
@@ -3005,7 +3177,8 @@ def load_unscreened_job_eligibility_candidates(
                             jobs.description_updated_at DESC NULLS LAST,
                             jobs.discovered_at DESC NULLS LAST,
                             jobs.record_key
-                    ) AS job_rank
+                    ) AS group_order,
+                    jobs.posting_group
                 FROM jobs
                 LEFT JOIN posting_eligibility AS eligibility
                     ON jobs.record_key = eligibility.record_key
@@ -3046,9 +3219,10 @@ def load_unscreened_job_eligibility_candidates(
                 source,
                 apply_url,
                 official_job_url,
-                official_url_status
+                official_url_status,
+                posting_group,
+                group_order
             FROM ranked_jobs
-            WHERE job_rank = 1
             ORDER BY
                 title,
                 company_name,
@@ -3065,21 +3239,16 @@ def load_unscreened_job_eligibility_candidates(
         )
 
         columns = [description[0] for description in cursor.description]
-        rows = cursor.fetchall()
+        candidates = [dict(zip(columns, row)) for row in cursor.fetchall()]
+        aliases = _posting_group_aliases(connection, candidates)
 
     # Assessment eligibility (not UI visibility): trusted sources, or an
     # unverified job whose own stored description is a FULL_JD.
-    jobs = filter_assessment_eligible_jobs(
-        [
-            dict(zip(columns, row))
-            for row in rows
-        ]
-    )
-
-    return apply_admission_gate(
-        jobs=jobs,
-        resume_hash=resume_hash,
-    )[:limit]
+    assessable = {job["record_key"] for job in filter_assessment_eligible_jobs(candidates)}
+    admitted = {job["record_key"] for job in apply_admission_gate(jobs=candidates, resume_hash=resume_hash)}
+    apply_admission_gate(jobs=aliases, resume_hash=resume_hash)        # attaches critical gaps only
+    blocked = {job["posting_group"] for job in [*candidates, *aliases] if _posting_level_restriction(job)}
+    return _one_eligible_per_posting_group(candidates, assessable & admitted, blocked)[:limit]
 
 
 def reviewable_job_metrics(reviewable_jobs: list[dict[str, Any]]) -> dict[str, Any]:

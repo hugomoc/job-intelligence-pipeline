@@ -15,7 +15,11 @@ from src.verified_posting_identity import (
 
 _BOARD = r"[a-z0-9][a-z0-9_-]*"
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
-_TOKEN = r"[a-z0-9][a-z0-9_.~-]*"
+# iCIMS only: the cosmetic title slug may carry percent-encoded characters ("data-%26-analytics").
+# It never contributes to identity (host + numeric ID do). Control characters and a second
+# encoding layer (%25) stay unscoped; encoded separators and dots are refused for every URL below.
+_ICIMS_ESCAPE = r"%(?!25|7f|[01])[0-9a-f]{2}"
+_ICIMS_SLUG = rf"(?:[a-z0-9]|{_ICIMS_ESCAPE})(?:[a-z0-9_.~-]|{_ICIMS_ESCAPE})*"
 _WORKDAY_ID = r"((?:JR|REQ|R|J)[-_]?\d+(?:-\d+)?)$"
 
 
@@ -50,7 +54,7 @@ def _ats_location(provider, host, path, url):
         if match:
             return match[1], match[2]
     elif provider == "icims" and host.endswith(".icims.com") and host not in ("www.icims.com", "api.icims.com"):
-        match = re.fullmatch(rf"/jobs/(\d+)(?:/{_TOKEN}){{0,3}}", path, re.I)
+        match = re.fullmatch(rf"/jobs/(\d+)(?:/{_ICIMS_SLUG}){{0,3}}", path, re.I)
         if match:
             return host, match[1]
     elif provider == "breezy":
@@ -127,6 +131,197 @@ def association_scope(job):
     )
 
 
+def matched_posting_scope(status, url):
+    """The specific scoped posting a MATCHED_UNVERIFIED observation fetched.
+
+    That status is persisted only after the save guard validated this record's own
+    match: a specific ATS posting, exact ATS-reported company, no geographic conflict
+    and an accepted identity. The same specificity, tenant, region and third-party
+    gates as a verified scope apply. It identifies the posting, never who owns the tenant.
+    A non-ATS URL has no provider, tenant and requisition, so it never qualifies here,
+    whatever a stored row claims.
+    """
+    url = str(url or "").strip()
+    if status != "MATCHED_UNVERIFIED" or not url:
+        return ""
+    scope = scoped_posting_key(verified_posting_key_from_url(url), url)
+    return "" if scope.startswith("url:") else scope
+
+
+def posting_scope(verified, matched):
+    """One record's scoped posting identity (P11): its own trusted verified scope, else
+    its own validated matched scope.
+
+    Records share a posting only when these are equal: same provider, tenant (including
+    region) and posting ID. No verified observation is required, because posting identity
+    and employer ownership are separate. Sharing never grants verification, ownership,
+    an official link or activity checks. A matched scope is shared only while its
+    observation's evidence agrees with the scope's other observations, and a withheld
+    observation never rejoins it through its source posting (``excluded_observations``,
+    applied by every graph builder).
+    """
+    return verified or matched or ""
+
+
+def shared_matched_scope(job):
+    """A matched record's scope only where the association graph shares it.
+
+    Requires the graph's own ``sharing_scope`` for this record (absent when the
+    source key is contested), so callers never re-derive sharing locally.
+    """
+    scope = matched_posting_scope(job.get("official_url_status"),
+                                  job.get("resolved_candidate_url") or job.get("final_url"))
+    return scope if scope and job.get("sharing_scope") == scope else ""
+
+
+# P11 revision 3.1: the stored evidence of one observation, as read by every
+# identity consumer (SQL graph, dispatch membership, candidate assessments).
+EVIDENCE_FIELDS = ("company_name", "official_resolved_company", "location", "official_resolved_location")
+
+
+def withheld_matched_observations(members):
+    """Matched observations that must not share their scoped posting (P11 revision 3.1).
+
+    ``members``: every non-contested observation of one scope, as dicts with
+    ``record_key``, ``matched`` (True when the scope is only the record's own
+    validated matched scope) and ``EVIDENCE_FIELDS``. Each matched observation
+    passed the save guard against its OWN fetch; this checks the observations
+    against EACH OTHER with the same employer and geographic safeguards.
+
+    - Verified observations are the reference: a matched observation that
+      contradicts one of them is withheld; matched observations that then still
+      contradict each other are withheld too.
+    - Without a verified observation there is no reference, so any contradiction
+      between matched observations withholds every matched observation of the scope.
+
+    Withheld observations keep their own source identity (card, status, assessment,
+    completion and queue slot). Verified observations are never changed here.
+    Agreement never creates a group; it only keeps one the scope already formed.
+    """
+    members = list(members)
+    matched = [member for member in members if member["matched"]]
+    if not matched or len(members) < 2:
+        return set()
+    postings = _fetched_locations(members)
+
+    def conflict(left, right):
+        return _observations_conflict(left, right, postings)
+
+    anchors = [member for member in members if not member["matched"]]
+    if not anchors:
+        if any(conflict(left, right) for index, left in enumerate(matched) for right in matched[index + 1:]):
+            return {member["record_key"] for member in matched}
+        return set()
+    withheld = {member["record_key"] for member in matched
+                if any(conflict(member, anchor) for anchor in anchors)}
+    remaining = [member for member in matched if member["record_key"] not in withheld]
+    withheld |= {left["record_key"] for left in remaining
+                 for right in remaining if left is not right and conflict(left, right)}
+    return withheld
+
+
+def excluded_observations(members):
+    """``(withheld, isolated)`` record keys for one scope (P11 revisions 3.1 and 3.2).
+
+    ``members``: every non-contested observation of the scope, as for
+    ``withheld_matched_observations``, each with its ``source_key``; plus every
+    unresolved repeat of their source postings (``repeat=True``): a record of the same
+    source posting without a scope of its own, carrying only its alert evidence.
+
+    - ``withheld``: ``withheld_matched_observations`` over the observations. Repeats
+      never change it.
+    - ``isolated``: records that must also leave their source posting's group. When a
+      source posting still shares the scope through one of its observations, its
+      withheld observations would otherwise rejoin the scope through that shared
+      source posting (the revision 3.2 bridge). They become record-local, as a contested
+      source posting's observations do. So do its repeats whose alert evidence
+      contradicts an observation that shares the scope: the source posting is known to
+      carry contradictory observations, so a repeat joins only the side it agrees with.
+
+    When no observation of a source posting shares the scope, its withheld observations
+    keep the source posting, so repeats of one native ID still share with each other.
+    """
+    members = list(members)
+    observations = [member for member in members if not member.get("repeat")]
+    if len(observations) < 2 or not any(member["matched"] for member in observations):
+        return set(), set()
+    withheld = withheld_matched_observations(observations)
+    sharing = [member for member in observations if member["record_key"] not in withheld]
+    shared_sources = {member["source_key"] for member in sharing}
+    isolated = {member["record_key"] for member in observations
+                if member["record_key"] in withheld and member["source_key"] in shared_sources}
+    split = {member["source_key"] for member in observations if member["record_key"] in isolated}
+    postings = _fetched_locations(sharing)
+    isolated |= {member["record_key"] for member in members
+                 if member.get("repeat") and member["source_key"] in split
+                 and any(_observations_conflict(member, other, postings) for other in sharing)}
+    return withheld, isolated
+
+
+def _fetched_locations(members):
+    return [member["official_resolved_location"] for member in members
+            if str(member.get("official_resolved_location") or "").strip()]
+
+
+def _observations_conflict(left, right, postings):
+    return _employers_conflict(left, right) or _geography_conflicts(left, right, postings)
+
+
+def _employers_conflict(left, right):
+    """The ATS-reported employers differ, or the two observations share no employer name.
+
+    Uses the existing comparison key (case, punctuation, legal suffixes and
+    diacritics only); a registry alias accepted at save time stays on its own
+    observation, so "Meta" alert + "Facebook" ATS agrees with a "Facebook" alert.
+    """
+    from src.enrichment.job_identity import employer_name_comparison_key as key
+    left_ats, right_ats = key(left.get("official_resolved_company")), key(right.get("official_resolved_company"))
+    if left_ats and right_ats and left_ats != right_ats:
+        return True
+    names = [{key(member.get(field)) for field in ("company_name", "official_resolved_company")} - {""}
+             for member in (left, right)]
+    return bool(names[0] and names[1] and not names[0] & names[1])
+
+
+def _geography_conflicts(left, right, postings):
+    """Two observations state geography that cannot describe one posting.
+
+    Uses the existing location comparison (``stated_location_compatibility``):
+
+    1. their fetched posting geographies are mismatches for each other;
+    2. their alert geographies are mismatches for each other and no fetched posting
+       geography of the scope covers both (a US-remote or multi-location requisition
+       advertised under several cities is covered);
+    3. one alert is a mismatch for the posting geography the OTHER observation fetched,
+       unless its own fetch reported that same geography (its save guard already
+       compared the two).
+
+    Missing or unscoped geography ("Remote" with no country) is never a conflict.
+    """
+    from src.enrichment.job_identity import stated_location_compatibility as compare
+
+    def text(value):
+        return " ".join(str(value or "").split())
+
+    def mismatch(original, posting):
+        return compare(original, posting)[0] == "mismatch"
+
+    def covers(original, posting):
+        return compare(original, posting)[0] == "compatible"
+
+    left_alert, left_posting = text(left.get("location")), text(left.get("official_resolved_location"))
+    right_alert, right_posting = text(right.get("location")), text(right.get("official_resolved_location"))
+    if left_posting and right_posting and mismatch(left_posting, right_posting) and mismatch(right_posting,
+                                                                                              left_posting):
+        return True
+    if (left_alert and right_alert and mismatch(left_alert, right_alert) and mismatch(right_alert, left_alert)
+            and not any(covers(left_alert, posting) and covers(right_alert, posting) for posting in postings)):
+        return True
+    return any(alert and other and own.casefold() != other.casefold() and mismatch(alert, other)
+               for alert, own, other in ((left_alert, left_posting, right_posting),
+                                         (right_alert, right_posting, left_posting)))
+
+
 def historical_verified_scope(key, url):
     """Read a pre-P5 identity format only when recovering its original pointer."""
     if not key:
@@ -156,11 +351,9 @@ def measured_posting_identity(job):
     scope = association_scope(job)
     if scope:
         return IDENTITY_VERIFIED, scope
-    if job.get("official_url_status") == "MATCHED_UNVERIFIED":
-        url = str(job.get("resolved_candidate_url") or "").strip()
-        scope = scoped_posting_key(verified_posting_key_from_url(url), url) if url else ""
-        if scope:
-            return IDENTITY_MATCHED, scope
+    scope = matched_posting_scope(job.get("official_url_status"), job.get("resolved_candidate_url"))
+    if scope:
+        return IDENTITY_MATCHED, scope
     exact = str(job.get("exact_posting_key") or "")
     source, separator, locator = exact.partition("|")
     if separator and locator and not locator.startswith("record:") and "://" not in locator:

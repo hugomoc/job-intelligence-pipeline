@@ -236,7 +236,22 @@ def location_compatibility(original, resolved, source):
         return "unknown", "authoritative resolved location unavailable"
     if not original:
         return "unknown", "original posting geography unavailable"
+    return _compare_location_statements(original, resolved)
 
+
+def stated_location_compatibility(original, posting):
+    """The same comparison as ``location_compatibility`` between two stored location
+    statements, without an authoritative-source requirement.
+
+    P11: only for checking stored observations of one posting against each other,
+    so a contradiction can withhold an association. It never establishes a match.
+    """
+    if not original or not posting or not str(original).strip() or not str(posting).strip():
+        return "unknown", "location statement unavailable"
+    return _compare_location_statements(original, posting)
+
+
+def _compare_location_statements(original, resolved):
     originals = _LOCATION_SEPARATOR.split(str(original))
     candidates = _LOCATION_SEPARATOR.split(str(resolved))
     if len(originals) == len(candidates) == 1:
