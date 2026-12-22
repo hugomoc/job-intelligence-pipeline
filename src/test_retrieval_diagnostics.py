@@ -188,7 +188,7 @@ class SanitizationAndRunLogTests(unittest.TestCase):
 
         def fake_resolve(job, client, **kwargs):
             if kwargs.get('stages') == (resolver.DIRECT_STAGE,):
-                return None  # the employer stages found nothing; the source URL is next
+                return None  # the employer stages found nothing; public search is next
             # Stand-in for real resolution: one blocked Workday candidate.
             with client_for({WD: (403, '', {})}) as c:
                 diag.record(job, stage='candidate:search', url=WD,
@@ -206,6 +206,7 @@ class SanitizationAndRunLogTests(unittest.TestCase):
                 enrich_jobs.process_enrichment_batch([job()], client, emit=lines.append)
             diag_lines = [l for l in lines if l.startswith('Retrieval diagnostic:')]
             self.assertEqual(len(diag_lines), 2, lines)
+            diag_lines.reverse()   # R-01: the search candidate is evaluated before the source URL
             self.assertIn('stage=source', diag_lines[0])
             self.assertIn('http_status=403; fetch_status=blocked; access=access_denied', diag_lines[0])
             self.assertNotIn('SECRET', ' '.join(lines))           # tracking query dropped

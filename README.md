@@ -358,7 +358,15 @@ per calendar month; each basic search consumes one credit.
 See https://docs.tavily.com/documentation/api-credits and
 https://www.tavily.com/pricing for current limits.
 
-Source URLs, verified cache, and direct ATS discovery precede public search.
+Retrieval order for a direct employer, for both the description and the
+application link: a verified cached posting, the employer careers site, the
+company's ATS, public search, and only then the original alert URL (if it is
+permitted). A later stage runs only for an objective that is still incomplete.
+An unfinished search (budget, outage or time limit) is a deferral: the alert is
+not requested, no attempt is counted, and the next run resumes at the search.
+Known sign-in, membership, application-form and protected tracking links are
+never requested, and none of them is offered as an application link. Staffing
+agencies keep their own route (agency listings, alert, manual review).
 Search results supply candidate URLs **only**. Neither Tavily nor Serper
 titles/snippets are trusted as job-posting identity: a fetched official page
 must pass the same company/title/identity checks. No AI fit scores or
@@ -387,15 +395,17 @@ Each operation has its own budget and triggers no other operation:
 - **Ingest, enrich and score** runs the stages in order, each with its own
   budget; an exhausted search budget does not reduce the scoring budget.
 
-When the search budget runs out, remaining jobs still use every free route
-(source page, employer site, ATS). A job that still needs search is recorded
+When the search budget runs out, remaining jobs still use the free employer
+routes (careers site, ATS); the original alert page waits for the search. A job that still needs search is recorded
 in the `pending_paid_search` table: no attempt is counted, no retry cooldown
 applies, and no official outcome is written (any earlier outcome, its reason
 and time are kept unchanged). The next run with budget resumes at the search
 stage, without the deferred-retry toggle, reusing each free stage the job
 completed in the last seven days; the pending record is cleared only when the
-search produces a genuine outcome or a free stage makes it unnecessary. The
-dashboard shows "Paid search pending — request budget exhausted". Rows written
+search produces a genuine outcome or verified employer evidence makes it
+unnecessary. A provider outage or time limit that holds back the alert page is
+recorded the same way. The dashboard shows "Paid search pending — request
+budget exhausted" or "Public search pending — it could not finish". Rows written
 before this table existed (official status `SEARCH_DEFERRED`, reason
 `public search deferred: request budget exhausted`) are still recognised. The
 run log reports paid requests, cache hits, budget and rate-limit deferrals and

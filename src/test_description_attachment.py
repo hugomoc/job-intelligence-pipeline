@@ -401,9 +401,9 @@ class EnrichmentPrecedence(unittest.TestCase):
             candidate(); seed_glassdoor("target"); seed_attempt("target", status="blocked")
             save("target", PASTE)
             job = enrichment_view("target")
-            # Source refetch only: no employer lookup for this job.
+            # Source refetch only: the employer lookup and search already finished.
             job.update(needs_description_enrichment=True, apply_url=GD + "target", source="glassdoor",
-                       needs_official_resolution=False)
+                       needs_official_resolution=False, official_url_status="OFFICIAL_NOT_FOUND")
             accepted = SimpleNamespace(accepted=True, reason="identity accepted", confidence=1.0)
             with patch.object(enrich_jobs, "fetch_job_description", return_value=result(LONGER_SCRAPE)), \
                  patch.object(enrich_jobs, "validate_enrichment_identity", return_value=accepted), \

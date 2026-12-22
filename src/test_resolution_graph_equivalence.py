@@ -51,7 +51,7 @@ def comparable(result):
 class ResolutionGraphEquivalenceTests(unittest.TestCase):
     def _compare(self, expected, *, urls=(FIRST,), ats=None, ats_error=False,
                  routes=None, circuit_error=None, search_error=None,
-                 expired=False, workday=False, job=None, ats_terminal=True):
+                 expired=False, workday=False, job=None, ats_terminal=True, same_outcome=True):
         outcomes = []
         jobs = []
         for run in (resolver.resolve_official_job, resolve_official_job_graph):
@@ -105,7 +105,8 @@ class ResolutionGraphEquivalenceTests(unittest.TestCase):
                 self.assertEqual(discovery.call_count, 1)
                 outcomes.append(comparable(outcome))
                 jobs.append(fresh)
-        self.assertEqual(outcomes[0], outcomes[1])
+        if same_outcome:
+            self.assertEqual(outcomes[0], outcomes[1])
         return jobs
 
     # P1c-1: ATS- and search-found postings without attested tenant ownership are
@@ -171,9 +172,13 @@ class ResolutionGraphEquivalenceTests(unittest.TestCase):
         generic = candidate("https://boards.greenhouse.io/seismic")
         self._compare(resolver.OFFICIAL_MATCHED_UNVERIFIED, ats=[generic], ats_terminal=False)
 
-    def test_ats_ambiguity_stops_before_search(self):
-        self._compare(resolver.OFFICIAL_AMBIGUOUS, ats=[candidate(), candidate(SECOND)],
-                      urls=(FIRST, SECOND))
+    def test_ats_ambiguity_stops_the_graph_and_is_searched_by_the_resolver(self):
+        # R-01: the graph hands an ambiguous ATS result to human review; the
+        # production resolver continues to public search. Finding the same two
+        # postings again never settles the tie, so both remain AMBIGUOUS.
+        jobs = self._compare(resolver.OFFICIAL_AMBIGUOUS, ats=[candidate(), candidate(SECOND)],
+                             urls=(FIRST, SECOND), same_outcome=False)
+        self.assertEqual(sum("public_search_trace" in job for job in jobs), 1)
 
     def test_ambiguous_interrupt_and_resume(self):
         for decision in (f"accept:{FIRST}", "reject"):

@@ -9,7 +9,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from src.enrichment.ats.greenhouse import greenhouse_posting_scope
 from src.enrichment.official_job_resolver import is_aggregator_job
-from src.enrichment.retrieval_policy import protected_ziprecruiter_url
+from src.enrichment.retrieval_policy import unsafe_alert_link, unsafe_recovered_link
 from src.residency_eligibility import residency_restriction
 from src.ui.job_visibility import has_verified_non_aggregator_official_url
 from src.verified_posting_identity import JOB_ID_QUERY_PARAMETERS
@@ -102,19 +102,86 @@ def login_required_third_party(url: str | None) -> bool:
     return any(host == domain or host.endswith("." + domain) for domain in LOGIN_REQUIRED_THIRD_PARTY_DOMAINS)
 
 
-MANUAL_LOOKUP_REQUIRED = "Manual application lookup required"
-MANUAL_LOOKUP_NOTE = ("No usable application link is stored for this job; "
-                      "look up the employer's posting manually.")
+# R-01: what automatic recovery has done for a job that has no usable link.
+# Only finished recovery asks the person to look the posting up.
+LINK_PENDING = "Link recovery pending"
+LINK_DEFERRED_BUDGET = "Link recovery deferred: search budget"
+LINK_DEFERRED_COOLDOWN = "Link recovery deferred: source cooldown"
+LINK_DEFERRED_SEARCH = "Link recovery deferred: search unavailable"
+LINK_NOT_FOUND = "No usable application link found"
+LINK_NOT_STORED = "No application link stored"
+_UNSAFE_LINK_NOTES = {
+    "protected_alert": "The original alert link is reserved for identifying the email card.",
+    "membership": "The original alert link leads to a membership page.",
+    "authentication": "The original alert link leads to a sign-in page.",
+    "application_form": "The original alert link leads directly to an application form.",
+}
+
+
+def automatic_recovery_applies(job: dict[str, Any]) -> bool:
+    """The daily queue still works on this posting (its own relevance rules)."""
+    from src.actionability import is_fit_recommended
+    from src.job_title_filter import classify_job_title
+    title = classify_job_title(job.get("title"))
+    return (str(job.get("application_status") or "new").lower() == "new"
+            and title.category in {"STRONG_MATCH", "POSSIBLE_MATCH"} and title.matched_pattern is not None
+            and not job.get("critical_skill_gaps")
+            and (not job.get("has_current_complete_ai_assessment") or is_fit_recommended(job)))
+
+
+def missing_link_state(job: dict[str, Any], now=None) -> tuple[str, str]:
+    """(label, explanation) for a job without a usable link, from stored state only."""
+    from datetime import timedelta
+    from src.enrich_jobs import EXPIRED_HTTP_STATUSES
+    from src.enrichment.official_job_resolver import paid_search_pending
+    from src.enrichment.staffing_agencies import is_staffing_agency
+    from src.ui.job_pipeline_state import (
+        OFFICIAL_RETRY_COOLDOWN_DAYS, as_utc_datetime, is_official_retry_in_cooldown,
+    )
+    if not automatic_recovery_applies(job):
+        return LINK_NOT_STORED, "No usable link is stored, and automatic recovery does not process this job."
+    status = str(job.get("official_url_status") or "").strip()
+    error = str(job.get("enrichment_error_message") or "")
+    if paid_search_pending(job):
+        if job.get("pending_paid_search_since") is not None and "public search has not completed" in error.casefold() \
+                and "request budget exhausted" not in error:
+            return LINK_DEFERRED_SEARCH, "Public search could not finish; it resumes automatically."
+        return LINK_DEFERRED_BUDGET, "Public search is waiting for its request budget; it resumes automatically."
+    if job.get("enrichment_status") == "official_resolution_only" and "cooldown active" in error:
+        return LINK_DEFERRED_COOLDOWN, "The alert site asked for a pause; its page is read automatically in a later run."
+    if job.get("enrichment_http_status") in EXPIRED_HTTP_STATUSES:
+        return LINK_NOT_FOUND, ("The alert's listing page is gone, which ends automatic retries; "
+                                "look up the employer's posting manually.")
+    if status in {"SEARCH_DEFERRED", "ERROR"}:
+        return LINK_DEFERRED_SEARCH, "Public search could not finish; it is retried automatically."
+    if is_staffing_agency(job.get("company_name")) and job.get("enrichment_status"):
+        return LINK_NOT_FOUND, "Staffing agency posting: look it up on the agency's site manually."
+    if not status:
+        return LINK_PENDING, "Automatic recovery has not finished for this job yet."
+    if not is_official_retry_in_cooldown(job, now):
+        return LINK_PENDING, "An earlier attempt found no usable link; an automatic retry is due."
+    attempted = as_utc_datetime(job.get("official_url_resolved_at") or job.get("enrichment_attempted_at"))
+    retry = attempted + timedelta(days=OFFICIAL_RETRY_COOLDOWN_DAYS)
+    return LINK_NOT_FOUND, (f"Automatic recovery found none and retries after {retry.date().isoformat()}; "
+                            "until then, look up the employer's posting manually.")
 
 
 def select_job_open_target(job: dict[str, Any]) -> JobOpenTarget:
-    target = _select_job_open_target(job)
-    if protected_ziprecruiter_url(target.url):
-        target = JobOpenTarget("Employer link pending", None,
-            "The ZipRecruiter alert link is reserved for identifying the email card.")
+    """Verified careers/ATS posting, then a matched posting, then a permitted alert link.
+
+    Every tier passes the same destination policy, whatever the alert's source.
+    """
+    unsafe = {field: unsafe_recovered_link(job, field)
+              for field in ("official_job_url", "resolved_candidate_url")}
+    unsafe["apply_url"] = unsafe_alert_link(job)   # its shape, or the page it was seen to open
+    target = _select_job_open_target(dict(job, **{field: None for field, reason in unsafe.items() if reason}))
     if not target.url:
         # The fit recommendation stands; only the destination is missing.
-        return replace(target, note=" ".join(filter(None, (target.note, MANUAL_LOOKUP_NOTE))))
+        if unsafe["official_job_url"] and job.get("official_url_status") == "FOUND_VERIFIED":
+            return JobOpenTarget(LINK_NOT_FOUND, None, "The employer posting is verified, but its only stored link opens "
+                                 "a protected page; look up the posting on the employer's site manually.")
+        label, note = missing_link_state(job)
+        return JobOpenTarget(label, None, " ".join(filter(None, (_UNSAFE_LINK_NOTES.get(unsafe["apply_url"]), note))))
     if login_required_third_party(target.url):
         target = JobOpenTarget(LOGIN_REQUIRED_LABEL, target.url, LOGIN_REQUIRED_NOTE)
     if residency_restriction(job):

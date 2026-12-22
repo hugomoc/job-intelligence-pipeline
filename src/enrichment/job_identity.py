@@ -110,6 +110,20 @@ def compare_posting_evidence(job, result):
                 description_caution=('material_description_difference' if sim is not None and sim < .35 else None))
 
 
+def conflicting_requisitions(first, second) -> bool:
+    """Two fetched postings that each state a different employer requisition.
+
+    An ID that is only the posting's own number in its URL (an ATS or careers-site
+    listing ID) is not a requisition and is never compared.
+    """
+    def requisition(result):
+        value = str(result.resolved_job_id or "").strip().casefold()
+        parts = re.split(r"[/?&=#]+", str(result.final_url or "").casefold())
+        return "" if value in parts else value
+    left, right = requisition(first), requisition(second)
+    return bool(left and right and left != right)
+
+
 def normalize_company_name(value: str | None) -> str:
     if not value:
         return ""

@@ -1794,6 +1794,24 @@ def _pending_paid_search_by_posting(connection) -> dict:
     return {row[0]: (row[1], row[2]) for row in rows}
 
 
+def _gated_alert_urls(connection) -> dict[str, str]:
+    """Alert URLs observed opening a protected page, by normalized URL (R-01, read-only).
+
+    A card can pair one alert's URL with another alert's attempt, so the evidence
+    is looked up by the URL itself, never assumed from the displayed attempt. A
+    row that observed nothing about the alert never cancels another row's gate.
+    """
+    from src.enrichment.retrieval_policy import gated_url_key, observed_alert_gate
+    fields = ("apply_url", "previous_status", "previous_error_message", "official_url_status")
+    rows = connection.execute(
+        """SELECT raw_jobs.apply_url, attempts.status, attempts.error_message, attempts.official_url_status
+           FROM job_enrichment_attempts AS attempts JOIN raw_jobs USING (record_key)
+           WHERE attempts.status = 'policy_skipped'
+              OR attempts.error_message LIKE '%Original alert leads to a protected page%'""").fetchall()
+    observed = ((row[0], observed_alert_gate(dict(zip(fields, row)))) for row in rows)
+    return {gated_url_key(url): kind for url, kind in observed if url and kind}
+
+
 def load_all_jobs(
     resume_hash: str | None = None,
     for_session_snapshot: bool = False,
@@ -2211,9 +2229,15 @@ def load_all_jobs(
         columns = [description[0] for description in cursor.description]
         rows = cursor.fetchall()
         pending_by_posting = _pending_paid_search_by_posting(connection)
+        gated_alerts = _gated_alert_urls(connection)
 
+    from src.enrichment.retrieval_policy import gated_url_key
     jobs = [dict(zip(columns, row)) for row in rows]
     for job in jobs:
+        gates = {field: gated_alerts.get(gated_url_key(job[field])) for field in
+                 ("apply_url", "resolved_candidate_url", "official_job_url") if gated_alerts and job.get(field)}
+        job["alert_url_gate"] = gates.pop("apply_url", None)
+        job["recovered_link_gates"] = {field: kind for field, kind in gates.items() if kind}
         # P16: owed paid search for the displayed posting (read-only; any member).
         pending = pending_by_posting.get(job.get("exact_posting_key"))
         if pending is not None:

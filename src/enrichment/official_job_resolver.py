@@ -290,6 +290,10 @@ class OfficialJobResolutionResult:
     # record (ownership_record_key) before any ownership label is written.
     ownership_attestation: str | None = None
     ownership_record_key: str | None = None
+    # R-01: the ATS tier's own outcome, when it continued only for the description
+    # because the careers posting above it had none that is complete. It never
+    # replaces this resolution's link, identity or ownership evidence.
+    ats_continuation: OfficialJobResolutionResult | None = None
 
 
 def now_utc() -> datetime:
@@ -797,7 +801,7 @@ def fetch_dynamic_job_description(
         return None
 
 
-def _incomplete_description(result: JobDescriptionResult) -> bool:
+def incomplete_description(result: JobDescriptionResult) -> bool:
     from src.repositories.recommendation_repository import (
         MINIMUM_FULL_DESCRIPTION_WORDS, description_has_quality_signals,
     )
@@ -879,7 +883,7 @@ def fetch_candidate_description(
     from dataclasses import replace as _with
     result = _ats_posting_detail_fallback(candidate, client, result, incomplete)
     if result.status == "enriched" and require_full_jd:
-        incomplete = _incomplete_description(result)
+        incomplete = incomplete_description(result)
     elif result.status == "enriched":
         incomplete = False
     if result.status != "no_description" and not incomplete:
@@ -1382,8 +1386,12 @@ def _resolve_from_candidates(
         job,
         candidates,
     )[:MAX_CANDIDATE_FETCHES]
+    # R-01: equally good employer/ATS postings found before public search. Search
+    # evidence joins them; it can never settle the tie by repeating one of them.
+    # The ATS tier weighs equally good careers postings the same way.
+    contenders = tuple(job.get("ambiguous_direct_candidates") or ()) if source in {"search", "ats"} else ()
 
-    if not ranked:
+    if not ranked and not contenders:
         return OfficialJobResolutionResult(
             status=OFFICIAL_NOT_FOUND,
             official_job_url=None,
@@ -1577,8 +1585,14 @@ def _resolve_from_candidates(
             resolved_title=None, resolved_company=None, resolved_location=None,
         )
 
+    verified_jobs = [*contenders, *verified_jobs]
     if verified_jobs:
         chosen = choose_verified_candidate(verified_jobs, job=job, route=source)
+        # Kept in memory, only for a caller that runs the search stage next (it
+        # opens the slot): these are live objects, not checkpoint or stored data.
+        if (chosen.status == OFFICIAL_AMBIGUOUS and source != "search"
+                and "ambiguous_direct_candidates" in job):
+            job["ambiguous_direct_candidates"] = tuple(verified_jobs)
         if chosen.description_result:
             from dataclasses import replace
             from src.enrichment.job_identity import compare_posting_evidence
@@ -1637,7 +1651,36 @@ def _resolve_from_candidates(
     )
 
 
+# Search-stage outcomes that complete an owed public search (a genuine miss included).
+GENUINE_SEARCH_OUTCOMES = frozenset({
+    OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED, OFFICIAL_NOT_FOUND, OFFICIAL_AMBIGUOUS,
+    OFFICIAL_BLOCKED, OFFICIAL_INSUFFICIENT_IDENTITY,
+})
+TIME_BUDGET_DEFERRAL = "official resolution time budget exceeded"
+
+
+def public_search_concluded(job, resolution) -> bool:
+    """The search stage finished: the provider answered and its leads were judged.
+
+    Not concluded: an exhausted request budget, an open circuit, a provider
+    error or refusal, or a time budget that ran out. A lead that policy forbids
+    checking does conclude it (the restriction is recorded; retrying cannot help).
+    An ambiguous employer result is not evidence of a search either way: only an
+    answered search concludes it.
+    """
+    status = getattr(resolution, "status", None)
+    if status == OFFICIAL_AMBIGUOUS:
+        return bool(job.get("paid_search_completed"))
+    if status == OFFICIAL_SEARCH_DEFERRED:
+        return bool(job.get("paid_search_completed")) and not str(
+            getattr(resolution, "official_url_validation_reason", None) or "").startswith(TIME_BUDGET_DEFERRAL)
+    if status == OFFICIAL_BLOCKED and getattr(resolution, "error_message", None):
+        return False   # the provider itself refused the request
+    return status in GENUINE_SEARCH_OUTCOMES
+
+
 DIRECT_STAGE = "direct"   # employer careers site, then the company's ATS
+ATS_STAGE = "ats"         # the company's ATS alone: its careers posting is already known
 SEARCH_STAGE = "search"   # public search and the leads it supplies
 
 
@@ -1658,22 +1701,54 @@ def resolve_official_job(
     timing = job.setdefault("enrichment_timing", {})
     if deadline is None:
         deadline = time.monotonic() + OFFICIAL_RESOLUTION_BUDGET_SECONDS
+    if stages == (ATS_STAGE,):
+        return _resolve_ats_tier(job, client, deadline, timing)
+    direct = None
     if DIRECT_STAGE in stages:
+        if SEARCH_STAGE in stages:
+            job["ambiguous_direct_candidates"] = ()
         direct = _resolve_direct_stage(job, client, deadline, timing)
-        if direct is not None or SEARCH_STAGE not in stages:
+        if SEARCH_STAGE not in stages or (direct is not None and direct.status != OFFICIAL_AMBIGUOUS):
             return direct
-    return _resolve_search_stage(job, client, search_circuit, deadline, timing)
+    found = _resolve_search_stage(job, client, search_circuit, deadline, timing)
+    if direct is not None and not public_search_concluded(job, found) and not paid_search_budget_deferral(
+            found.status, found.official_url_validation_reason):
+        return direct   # search could not run: the ambiguous employer result stands
+    return found
+
+
+def description_objective_open(job) -> bool:
+    """This record still needs a complete description (the caller's current view)."""
+    return bool(job.get("description_objective_open", job.get("needs_description_enrichment", True) is not False
+                        and job.get("description_state") != "FULL_JD"))
 
 
 def _resolve_direct_stage(job, client, deadline, timing):
-    """Employer careers site, then the company's ATS. None when inconclusive."""
+    """Employer careers site, then the company's ATS. None when inconclusive.
+
+    The ATS tier runs for whatever the careers tier left open: both objectives,
+    or only the description behind an established careers link.
+    """
     from src.enrichment.employer_careers import discover_employer_candidates
     employer_candidates = discover_employer_candidates(job, client, deadline=deadline)
     if employer_candidates:
         employer_result = resolve_from_candidates(job, client, employer_candidates, 'employer', deadline=deadline)
-        if employer_result.status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED,
-                                      OFFICIAL_AMBIGUOUS, OFFICIAL_SEARCH_DEFERRED}:
+        if employer_result.status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}:
+            text = employer_result.description_result
+            if description_objective_open(job) and (text is None or incomplete_description(text)):
+                from dataclasses import replace
+                return replace(employer_result, ats_continuation=_resolve_ats_tier(job, client, deadline, timing))
             return employer_result
+        if employer_result.status == OFFICIAL_AMBIGUOUS and "ambiguous_direct_candidates" in job:
+            # Equally good careers postings: the ATS is weighed with them.
+            return _resolve_ats_tier(job, client, deadline, timing) or employer_result
+        if employer_result.status in {OFFICIAL_AMBIGUOUS, OFFICIAL_SEARCH_DEFERRED}:
+            return employer_result
+    return _resolve_ats_tier(job, client, deadline, timing)
+
+
+def _resolve_ats_tier(job, client, deadline, timing):
+    """The company's ATS. None when inconclusive."""
     ats_started = time.monotonic()
     # P10: an ATS tenant published on an employer page without organization
     # metadata is an untrusted lead (no employer provenance): ordinary ATS

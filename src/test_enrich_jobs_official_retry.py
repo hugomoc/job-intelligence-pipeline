@@ -1142,7 +1142,8 @@ def test_same_duplicate_from_multiple_sources_is_selected_once() -> None:
     with_temp_database(scenario)
 
 
-def test_glassdoor_full_description_is_saved() -> None:
+@patch.object(official_job_resolver, "search_candidates", return_value=[])  # R-01: search completes first
+def test_glassdoor_full_description_is_saved(_search) -> None:
     def scenario() -> None:
         insert_raw_job(
             "glassdoor-description",
@@ -1333,7 +1334,8 @@ def test_glassdoor_failed_resolution_retries_after_cooldown() -> None:
     with_temp_database(scenario)
 
 
-def test_glassdoor_wrong_company_description_is_rejected() -> None:
+@patch.object(official_job_resolver, "search_candidates", return_value=[])  # R-01: search completes first
+def test_glassdoor_wrong_company_description_is_rejected(_search) -> None:
     def scenario() -> None:
         insert_raw_job(
             "glassdoor-wrong-company",
@@ -1773,7 +1775,8 @@ def test_historical_candidate_page_alone_does_not_verify_source() -> None:
     with_temp_database(scenario)
 
 
-def test_source_redirect_to_same_key_verifies_known_candidate() -> None:
+@patch.object(official_job_resolver, "search_candidates", return_value=[])  # R-01: search completes first
+def test_source_redirect_to_same_key_verifies_known_candidate(_search) -> None:
     def scenario() -> None:
         verified_key = "greenhouse:123"
         official_url = "https://boards.greenhouse.io/robotsandpencils/jobs/123"
@@ -1880,7 +1883,8 @@ def test_source_redirect_to_same_key_verifies_known_candidate() -> None:
     with_temp_database(scenario)
 
 
-def test_source_redirect_to_different_key_overrides_fuzzy_candidate() -> None:
+@patch.object(official_job_resolver, "search_candidates", return_value=[])  # R-01: search completes first
+def test_source_redirect_to_different_key_overrides_fuzzy_candidate(_search) -> None:
     def scenario() -> None:
         historical_url = "https://boards.greenhouse.io/example/jobs/111"
         new_url = "https://boards.greenhouse.io/example/jobs/222"

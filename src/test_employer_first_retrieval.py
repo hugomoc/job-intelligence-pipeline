@@ -346,19 +346,21 @@ def test_employer_stage_recovers_the_description_before_the_email_url(monkeypatc
     assert job["retrieval_order"] == "direct_employer"
 
 
-def test_email_url_is_next_and_search_is_skipped_when_it_recovers_the_description(monkeypatch):
+def test_email_url_is_read_last_and_only_after_public_search(monkeypatch):
+    # R-01 replaces the PR #95 expectation (email before search).
     job = _order_job()
     events, result = _run_order(monkeypatch, job, email_ok=True)
-    assert events == ["careers", "ats", "email"]
+    assert events == ["careers", "ats", "search", "email"]
     assert result.pending_description is not None
-    assert result.official_resolution is None
-    assert job["search_skipped_reason"] == "description_recovered_from_email"
+    assert result.official_resolution.status == resolver.OFFICIAL_NOT_FOUND
+    assert "search_skipped_reason" not in job
 
 
-def test_search_is_the_last_resort_for_direct_employers(monkeypatch):
+def test_public_search_precedes_the_email_url_for_direct_employers(monkeypatch):
+    # R-01 replaces the PR #95 expectation (search as the last resort).
     job = _order_job()
     events, result = _run_order(monkeypatch, job, search=[GH_POST])
-    assert events == ["careers", "ats", "email", "search", "candidate"]
+    assert events == ["careers", "ats", "search", "candidate"]
     assert result.pending_description is not None and result.pending_description.final_url == GH_POST
 
 
@@ -380,9 +382,13 @@ def test_employer_only_work_keeps_the_existing_single_resolution(monkeypatch):
 
 
 def test_official_cooldown_skips_the_employer_stage(monkeypatch):
-    job = _order_job(needs_official_resolution=False)
+    # The cooldown follows a completed search, so only the email URL is left.
+    job = _order_job(needs_official_resolution=False, official_url_status=resolver.OFFICIAL_NOT_FOUND)
     events, _ = _run_order(monkeypatch, job, email_ok=True)
     assert events == ["email"]
+    # R-01: a cooldown with no completed search on record never opens the email URL.
+    events, _ = _run_order(monkeypatch, _order_job(needs_official_resolution=False), email_ok=True)
+    assert events == []
 
 
 def test_protected_email_urls_stay_guarded_after_the_employer_stage(monkeypatch):
@@ -515,12 +521,13 @@ def test_queue_loader_skips_expired_postings_unless_forced():
 
 
 # Part 5: a job without a description stays visible for manual review, with its link.
-@pytest.mark.parametrize("source, company, url", [
-    ("linkedin", "Acme", "https://www.linkedin.com/jobs/view/555/"),
-    ("glassdoor", "Robert Half", "https://www.glassdoor.com/job-listing/index.htm?jl=7"),
-    ("lensa", "Acme", "https://sg3email.lensa.com/ls/click?upn=manual-use"),
+# R-01: an opaque email tracker is never offered as the link.
+@pytest.mark.parametrize("source, company, url, offered", [
+    ("linkedin", "Acme", "https://www.linkedin.com/jobs/view/555/", True),
+    ("glassdoor", "Robert Half", "https://www.glassdoor.com/job-listing/index.htm?jl=7", True),
+    ("lensa", "Acme", "https://sg3email.lensa.com/ls/click?upn=manual-use", False),
 ])
-def test_jobs_without_a_description_stay_visible_for_manual_review(source, company, url):
+def test_jobs_without_a_description_stay_visible_for_manual_review(source, company, url, offered):
     from src import database
     from src.repositories import recommendation_repository as repo
     from src.test_enrich_jobs_official_retry import insert_attempt
@@ -539,7 +546,8 @@ def test_jobs_without_a_description_stay_visible_for_manual_review(source, compa
         assert vis.is_visible_for_review_filter(job, vis.REVIEW_FILTER_ALL_RELEVANT)
         assert vis.classify_job_review_bucket(job) == vis.REVIEW_BUCKET_NEEDS_REVIEW
         assert vis.job_card_state(job) == vis.JOB_STATE_UNVERIFIED_NEEDS_DESCRIPTION
-        assert select_job_open_target(job).url == url
+        assert select_job_open_target(job).url == (url if offered else None)
+        assert job["apply_url"] == url
     run_db(body)
 
 

@@ -196,12 +196,12 @@ def test_diagnostics_distinguish_protected_destinations_from_http_errors():
 
 
 # ------------------------------------------- manual links vs automated fetch
-def test_manual_application_link_is_kept_while_automated_retrieval_is_refused():
+def test_application_form_is_neither_offered_nor_retrieved():
     from src.ui.job_links import select_job_open_target
     job = {"source": "careerplug", "apply_url": FORM, "official_job_url": None, "official_url_status": None,
            "title": "Data Engineer", "company_name": "IntelliTech"}
     target = select_job_open_target(job)
-    assert target.url == FORM                       # the user may still open it manually
+    assert target.url is None and job["apply_url"] == FORM   # R-01: stored, never an Apply link
     assert blocked_destination(FORM) is not None    # the pipeline never fetches it
 
 
@@ -239,11 +239,11 @@ def enrichment_job(apply_url, **extra):
 
 
 @pytest.mark.parametrize("apply_url,pages,searches", [
-    (FORM, {}, 0),                                        # protected source: no paid search added
-    (DETAIL, {DETAIL: redirect(FORM)}, 0),                # protected redirect hop: same
-    (DETAIL, {DETAIL: httpx.Response(404)}, 1),           # ordinary failure: existing search fallback unchanged
+    (FORM, {}, 1),                                        # R-01: a protected source never suppresses search
+    (DETAIL, {DETAIL: redirect(FORM)}, 1),                # protected redirect hop: same
+    (DETAIL, {DETAIL: httpx.Response(404)}, 1),           # ordinary failure
 ])
-def test_protected_source_keeps_employer_discovery_and_adds_no_search(monkeypatch, apply_url, pages, searches):
+def test_protected_source_keeps_employer_discovery_and_public_search(monkeypatch, apply_url, pages, searches):
     discovery = Discovery()
     monkeypatch.setattr(enrich_jobs, "resolve_official_job", discovery)
     site = Site(pages)
@@ -253,9 +253,9 @@ def test_protected_source_keeps_employer_discovery_and_adds_no_search(monkeypatc
     assert FORM not in site.requests
     assert sum(resolver.SEARCH_STAGE in s for s in discovery.stages) == searches
     assert any(resolver.DIRECT_STAGE in s for s in discovery.stages)          # employer/ATS discovery kept
-    if searches == 0:
+    assert processed.official_resolution.status == resolver.OFFICIAL_NOT_FOUND   # nothing verified or matched
+    if pages.get(DETAIL, httpx.Response(302)).status_code != 404:
         assert processed.stored_status == POLICY_SKIPPED and processed.updated is False
-        assert processed.official_resolution is None        # nothing verified or matched from a form
         assert processed.result.word_count == 0 and not processed.result.resolved_company
 
 
@@ -276,14 +276,14 @@ def test_protected_source_is_saved_as_a_policy_skip_not_an_exclusion(monkeypatch
         with protected_client(Site()) as client:
             summary = enrich_jobs.process_enrichment_batch(selected, client)
         with database.get_connection() as connection:
-            row = connection.execute("SELECT status, attempt_count FROM job_enrichment_attempts").fetchone()
+            row = connection.execute(
+                "SELECT status, attempt_count, official_url_status, http_status FROM job_enrichment_attempts").fetchone()
             stored_url = connection.execute("SELECT apply_url FROM raw_jobs").fetchone()[0]
         still_fresh = enrich_jobs.load_jobs_to_enrich(5, 80, None, False, False, never_attempted_only=True)
-    # Existing policy-skip semantics (no conclusive employer result): nothing is
-    # written, so no failed attempt, closure or exclusion; the job stays
-    # first-attempt eligible and its application URL is kept for the user.
-    assert row is None and stored_url == FORM
-    assert [j["record_key"] for j in still_fresh] == ["p21"]
+    # R-01: employer stages and public search completed, so their outcome and the
+    # policy prohibition are recorded: no failed attempt, closure or exclusion.
+    assert row == (POLICY_SKIPPED, 0, resolver.OFFICIAL_NOT_FOUND, None) and stored_url == FORM
+    assert still_fresh == []
     assert summary.totals[POLICY_SKIPPED] == 1
     assert "access=protected_application_form" in "\n".join(summary.log_lines)
 
@@ -391,7 +391,7 @@ def json_dumps(value):
     (ICIMS_FORM, {}),
     ("https://careers.acme.com/jobs/1990", {"https://careers.acme.com/jobs/1990": redirect(STEP_FORM)}),
 ])
-def test_query_based_protected_source_adds_no_paid_search(monkeypatch, apply_url, pages):
+def test_query_based_protected_source_never_suppresses_public_search(monkeypatch, apply_url, pages):
     discovery = Discovery()
     monkeypatch.setattr(enrich_jobs, "resolve_official_job", discovery)
     site = Site(pages)
@@ -399,9 +399,9 @@ def test_query_based_protected_source_adds_no_paid_search(monkeypatch, apply_url
     with disposable_enrichment_database(), protected_client(site) as client:
         processed = enrich_jobs.process_enrichment_job(job, client)
     assert all("apply" not in url for url in site.requests)
-    assert sum(resolver.SEARCH_STAGE in s for s in discovery.stages) == 0
+    assert sum(resolver.SEARCH_STAGE in s for s in discovery.stages) == 1
     assert any(resolver.DIRECT_STAGE in s for s in discovery.stages)
-    assert job.get("search_skipped_reason") == "protected_application_destination"
+    assert "search_skipped_reason" not in job
     assert processed.stored_status == POLICY_SKIPPED and processed.updated is False
     # Employer/ATS discovery may have run (here: nothing found); nothing is verified or matched.
     assert processed.official_resolution is None or processed.official_resolution.status not in {
@@ -410,11 +410,11 @@ def test_query_based_protected_source_adds_no_paid_search(monkeypatch, apply_url
     assert "access=protected_application_form" in log and no_secrets(log)
 
 
-def test_query_based_manual_link_is_unchanged_and_public_urls_still_retrieved():
+def test_query_based_form_is_not_offered_and_public_urls_still_retrieved():
     from src.ui.job_links import select_job_open_target
     target = select_job_open_target({"source": "icims", "apply_url": ICIMS_FORM, "official_job_url": None,
                                      "official_url_status": None, "title": "Data Engineer", "company_name": "Acme"})
-    assert target.url == ICIMS_FORM          # the user's link is kept exactly as stored
+    assert target.url is None                # R-01: a form is never an Apply link
     site = Site()
     with protected_client(site) as client:
         for url in (ICIMS_PUBLIC + "?in_iframe=1", ICIMS_PUBLIC, "https://careers.acme.com/jobs/1990?step=2",

@@ -148,7 +148,7 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
     from collections import Counter
     from datetime import datetime, timezone
     from src.actionability import trusted_key, is_fit_recommended
-    from src.enrich_jobs import (needs_description_enrichment, needs_official_resolution, policy_skip_cooling,
+    from src.enrich_jobs import (ALERT_NOT_REQUESTED, needs_description_enrichment, needs_official_resolution, policy_skip_cooling,
                                 confirmed_expired,
                                 RETRYABLE_DESCRIPTION_STATUSES, official_retry_cutoff, as_utc_datetime)
 
@@ -183,6 +183,12 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
         latest = max(members, key=lambda j: (
             as_utc_datetime(j.get('previous_attempted_at')) or oldest,
             as_utc_datetime(j.get('official_url_resolved_at')) or oldest, str(j['record_key'])))
+        # R-01: likewise resume the record whose finished employer work left only
+        # its original alert owed.
+        if (latest.get('previous_status') == ALERT_NOT_REQUESTED and not trusted_key(job)
+                and not paid_search_pending(job) and description_state(job) != 'FULL_JD'
+                and any(m is latest for m in unhandled)):
+            job = dict(latest)
         # First discovery is the earliest alias, so a new alert never makes an
         # old posting look recent. Any unknown alias date means unknown.
         discovered = [as_utc_datetime(j.get('discovered_at')) for j in members]
@@ -250,7 +256,14 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
                 and not cooling):
             stats['cooldown'] += 1
         historical = historical or description_retry
-        fresh_description = description_due and not attempted
+        # R-01: a description page that was never requested, or an owed search on
+        # a posting whose link is already verified, is unfinished work: not a
+        # failed attempt, so neither a cooldown nor the retry toggle applies.
+        unfinished = description_due and (
+            job.get('previous_status') == ALERT_NOT_REQUESTED
+            or (bool(trusted_key(job)) and paid_search_due(
+                job, now=now, cooldown_days=OFFICIAL_RETRY_COOLDOWN_DAYS)))
+        fresh_description = description_due and (not attempted or (unfinished and not budget_deferred))
         stats['fresh_description'] += fresh_description
         stats['eligible_deferred_retries'] += historical
         if historical and not retry_failed:
@@ -268,7 +281,7 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
         # existing description rules, without the ordinary retry toggle (fresh
         # completed stages are reused instead; see reusable_paid_search_stages).
         job.update(needs_description_enrichment=bool(description_due and not full and not actionability_only
-                                                    and (not attempted or retry_failed or budget_deferred)),
+                                                    and (not attempted or retry_failed or budget_deferred or unfinished)),
                    needs_official_resolution=bool(allowed_official),
                    requires_trusted_posting_key=pending,
                    daily_queue_kind=('fresh_description' if fresh_description else

@@ -365,19 +365,19 @@ class Tests(unittest.TestCase):
             searched['public_search_trace'] = {'organic_results': [
                 {'url': 'https://jobs.bask.health/careers?utm_source=x&token=private-secret'}]}
             return []
-        def resolve_then_fail(url, client):
-            careers.CAREERS_CACHE.clear()
-            resolver.resolve_official_job(job, client)
+        def fail(url, client):
+            # R-01: both employer passes already ran, before the alert URL.
             raise RuntimeError('synthetic offline failure after resolution')
         output = []
         with self.client(pages) as client, \
-             patch.object(enrich_jobs, 'fetch_job_description', side_effect=resolve_then_fail), \
+             patch.object(enrich_jobs, 'fetch_job_description', side_effect=fail), \
              patch.object(enrich_jobs, 'save_enrichment_attempt', return_value=None), \
              patch.object(resolver, 'discover_ats_candidates', return_value=[]), \
              patch.object(resolver, 'search_candidates', side_effect=fake_search), \
              patch.object(resolver, 'fetch_dynamic_job_description', return_value=None):
             for _ in range(batches):
                 client._employer_public_pages = {}
+                careers.CAREERS_CACHE.clear()
                 summary = enrich_jobs.process_enrichment_batch([job], client)
                 output.append([l for l in summary.log_lines if 'Employer chain diagnostic:' in l])
         return job, output

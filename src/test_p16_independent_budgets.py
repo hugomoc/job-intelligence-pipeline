@@ -154,6 +154,33 @@ class Stages:
         return [stages for key, stages in self.calls if key == record_key]
 
 
+class EmployerStages(Stages):
+    """The company's own ATS posting is found for the listed records."""
+
+    def __init__(self, *found):
+        super().__init__()
+        self.found = found
+
+    def __call__(self, job, client, stages=None, **kwargs):
+        if job["record_key"] not in self.found or resolver.DIRECT_STAGE not in tuple(stages or ()):
+            return super().__call__(job, client, stages=stages, **kwargs)
+        self.calls.append((job["record_key"], tuple(stages)))
+        n = job["record_key"].removeprefix("job")
+        url = f"https://boards.greenhouse.io/acmeanalytics{n}/jobs/{n}"
+        fetched = JobDescriptionResult(
+            requested_url=url, final_url=url, status="enriched", http_status=200, extraction_method="json_ld",
+            description=FULL_TEXT, word_count=len(FULL_TEXT.split()), error_message=None,
+            resolved_title=job["title"], resolved_company=job["company_name"], resolved_location="Remote",
+            resolved_company_source="jobposting_json_ld", resolved_title_source="jobposting_json_ld",
+            resolved_location_source="jobposting_json_ld")
+        return resolver.OfficialJobResolutionResult(
+            status=resolver.OFFICIAL_MATCHED_UNVERIFIED, official_job_url=None, official_url_source="greenhouse",
+            official_url_resolved_at=datetime.now(timezone.utc), official_url_confidence=0.95,
+            official_url_validation_reason="matched", resolved_title=job["title"],
+            resolved_company=job["company_name"], resolved_location="Remote", description_result=fetched,
+            identity_validation=enrich_jobs.validate_enrichment_identity(job=job, result=fetched))
+
+
 class Source:
     """Stands in for the source-page fetch; records every fetch."""
 
@@ -326,19 +353,22 @@ def test_4_and_13_daily_stages_use_independent_budgets(monkeypatch):
 # -------------------------------------------- 5, 6, 7, 10, 12: deferral semantics
 def test_5_and_12_zero_paid_budget_still_recovers_free_descriptions(monkeypatch):
     jobs = [new_job(1), new_job(2), new_job(3)]
-    source = Source({jobs[1]["apply_url"]: "full"})
+    source = Source({jobs[0]["apply_url"]: "full"})
     with disposable_enrichment_database(), enrichment_world(monkeypatch, source) as world:
+        world.stages = EmployerStages("job2")
+        monkeypatch.setattr(enrich_jobs, "resolve_official_job", world.stages)
         seed(jobs)
         summary, client = run_batch(world, jobs, budget=0)
-        assert source.fetched == [job["apply_url"] for job in jobs]      # nothing stopped
+        assert {key for key, _ in world.stages.calls} == {"job1", "job2", "job3"}   # nothing stopped
+        assert source.fetched == []      # R-01: an exhausted budget never opens the alert URL
         assert world.network.paid() == []                                 # no paid request
         assert summary.descriptions_updated == 1
-        # The recovered job no longer needs search (existing rule); the other two
+        # The employer posting recovered job2 without search; the other two
         # are deferred, not failed.
         assert summary.accounting["paid_search_deferred"] == 2
         recovered = attempt("job2")
         assert recovered["status"] == "enriched" and recovered["attempt_count"] == 1
-        assert recovered["official_url_status"] is None
+        assert recovered["official_url_status"] == "MATCHED_UNVERIFIED"
         assert attempt("job1")["official_url_status"] is None and pending("job1") is not None
         with database.get_connection() as connection:
             assert connection.execute("SELECT description FROM raw_jobs WHERE record_key='job2'").fetchone()[0] \
@@ -355,7 +385,8 @@ def test_6_job_needing_paid_search_after_exhaustion_is_deferred_not_failed(monke
         assert row["official_url_status"] is None and row["official_url_validation_reason"] is None
         assert pending("job1")["deferral_count"] == 1
         assert row["attempt_count"] == 0                                  # no attempt counted
-        assert row["status"] == "blocked" and row["http_status"] == 403   # genuine source failure kept
+        assert row["status"] == "official_resolution_only" and row["http_status"] is None   # alert not requested
+        assert world.source.fetched == []
         assert summary.accounting == dict(paid_search_deferred=1, rate_limit_deferred=0, genuine_failures=0,
                                           persistence_errors=0, other_outcomes=0)
         job = loaded("job1")
@@ -389,7 +420,8 @@ def test_8_and_9_deferred_job_resumes_at_paid_search_next_run(monkeypatch):
         seed(jobs)
         run_batch(world, daily_selection({"job1", "job2"}), budget=0)
         stages = pending("job1")
-        assert stages["employer_ats_completed_at"] is not None and stages["source_completed_at"] is not None
+        # R-01: only the employer stages ran; the alert waits for the search.
+        assert stages["employer_ats_completed_at"] is not None and stages["source_completed_at"] is None
         # Next run, without deferred retries enabled: still selected, as pending work.
         selected = daily_selection({"job1", "job2"}, retry_failed=False)
         assert {job["daily_queue_kind"] for job in selected} == {"paid_search_deferred"}
@@ -400,7 +432,8 @@ def test_8_and_9_deferred_job_resumes_at_paid_search_next_run(monkeypatch):
         summary, client = run_batch(world, selected, budget=5)
         # Completed free stages were reused: only the search stage ran.
         assert world.stages.stages_for("job1") == [(resolver.SEARCH_STAGE,)]
-        assert world.source.fetched == []
+        # R-01: with its search finished, each alert URL is read once, last.
+        assert sorted(world.source.fetched) == [job["apply_url"] for job in jobs]
         assert len(world.network.paid()) == 2        # one search per job, now that budget exists
         row = attempt("job1")
         assert row["official_url_status"] == "OFFICIAL_NOT_FOUND" and row["attempt_count"] == 1
@@ -474,7 +507,7 @@ def test_resolver_without_circuit_defers_instead_of_reporting_an_error(monkeypat
 
 
 # -------------------------------------------- 11: LinkedIn cooldown unchanged
-def test_11_linkedin_cooldown_deferral_is_unchanged_under_paid_budget(monkeypatch):
+def test_11_linkedin_cooldown_defers_only_the_linkedin_page(monkeypatch):
     jobs = [new_job(1, source="linkedin", apply_url="https://www.linkedin.com/jobs/view/4400000001/")]
     deferred = JobDescriptionResult(requested_url=jobs[0]["apply_url"], final_url=None, status=RATE_LIMIT_DEFERRED,
                                     http_status=None, extraction_method=None, description="", word_count=0,
@@ -483,10 +516,16 @@ def test_11_linkedin_cooldown_deferral_is_unchanged_under_paid_budget(monkeypatc
         monkeypatch.setattr(enrich_jobs, "fetch_job_description", lambda url, client, **kw: deferred)
         seed(jobs)
         summary, _ = run_batch(world, jobs, budget=0)
-        assert attempt("job1") is None                    # P8: nothing written
-        assert world.stages.stages_for("job1") == [(resolver.DIRECT_STAGE,)]   # no search stage
+        # R-01: search is owed first, so LinkedIn is not reached at all.
+        assert world.stages.stages_for("job1") == [(resolver.DIRECT_STAGE,), (resolver.SEARCH_STAGE,)]
+        assert pending("job1") is not None and attempt("job1")["attempt_count"] == 0
+        assert summary.accounting["rate_limit_deferred"] == 0 and summary.accounting["paid_search_deferred"] == 1
+        # With the search completed, the P8 cooldown defers only the LinkedIn page.
+        summary, _ = run_batch(world, daily_selection({"job1"}), budget=1)
         assert summary.totals[RATE_LIMIT_DEFERRED] == 1
         assert summary.accounting["rate_limit_deferred"] == 1 and summary.accounting["paid_search_deferred"] == 0
+        assert pending("job1") is None and attempt("job1")["attempt_count"] == 0
+        assert [job["record_key"] for job in daily_selection({"job1"}, retry_failed=False)] == ["job1"]
 
 
 # -------------------------------------------- 14, 15: screening
@@ -635,11 +674,12 @@ def test_9_partial_reuse_lists_only_this_runs_stages(monkeypatch):
         selected = daily_selection({"job1"})
         run_batch(world, selected, budget=0)
         assert world.stages.stages_for("job1") == [(resolver.SEARCH_STAGE,)]   # employer stage reused
-        assert world.source.fetched == [jobs[0]["apply_url"]]                    # source fetched now
+        assert world.source.fetched == []                                        # R-01: alert waits for search
         row, stages = attempt("job1"), pending("job1")
         assert row["attempt_count"] == 0 and row["official_url_status"] is None
-        # The reused employer stage keeps its original time; only the source is new.
+        # The reused employer stage keeps its original time. Nothing new was
+        # retrieved, so the earlier deferral stands as written.
         assert abs(stages["employer_ats_completed_at"].astimezone(timezone.utc)
                    - (NOW - timedelta(days=1))) < timedelta(seconds=1)
-        assert stages["source_completed_at"].astimezone(timezone.utc) > NOW
-        assert stages["deferral_count"] == 2
+        assert stages["source_completed_at"] is None
+        assert stages["deferral_count"] == 1

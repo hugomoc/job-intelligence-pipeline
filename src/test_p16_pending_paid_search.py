@@ -103,13 +103,15 @@ def test_pending_search_survives_persistence_and_resumes(monkeypatch, case):
             assert row["official_url_resolved_at"] is None
         # 4: no failed-attempt increment.
         assert row["attempt_count"] == (before["attempt_count"] if before else 0)
-        # 13: genuine source outcome retained.
-        assert (row["status"], row["http_status"]) == ("blocked", 403)
+        # 13: an earlier genuine source outcome is retained; R-01: none is invented,
+        # and an exhausted search budget never opens the alert URL.
+        assert (row["status"], row["http_status"]) == (("blocked", 403) if prior else ("official_resolution_only", None))
+        assert world.source.fetched == []
         if case == "C_matched":
             assert row["official_job_url"] is None and loaded("job1")["resolved_candidate_url"] == MATCHED_URL
         # 6: pending state persisted with the stages that completed.
         assert owed["deferral_count"] == 1
-        assert owed["employer_ats_completed_at"] is not None and owed["source_completed_at"] is not None
+        assert owed["employer_ats_completed_at"] is not None and owed["source_completed_at"] is None
         # 5: no new cooldown (fresh reload).
         assert enrich_jobs.needs_official_resolution(loaded("job1"))
 
@@ -123,7 +125,7 @@ def test_pending_search_survives_persistence_and_resumes(monkeypatch, case):
         world.source.fetched.clear()
         run_batch(world, selected, budget=5)
         assert world.stages.stages_for("job1") == [(resolver.SEARCH_STAGE,)]           # 9: stages reused
-        assert world.source.fetched == []
+        assert world.source.fetched == [jobs[0]["apply_url"]]                           # the alert, last
         assert len(world.network.paid()) == 1                                           # 10: search ran
         assert pending("job1") is None                                                  # 11: cleared
         final = attempt("job1")
@@ -161,7 +163,7 @@ def advance_clock(days):
                            f" source_completed_at = source_completed_at - {shift}")
 
 
-def test_2_pending_survives_a_provider_circuit_and_resumes_after_its_cooldown(monkeypatch):
+def test_2_pending_survives_a_provider_circuit_and_resumes_next_run(monkeypatch):
     from src.ui.job_pipeline_state import derive_job_pipeline_state
     jobs = [new_job(1)]
     with disposable_enrichment_database(), enrichment_world(monkeypatch) as world:
@@ -176,23 +178,21 @@ def test_2_pending_survives_a_provider_circuit_and_resumes_after_its_cooldown(mo
         run_with_circuit(world, daily_selection({"job1"}, retry_failed=False), circuit)
         assert world.network.paid() == []
         assert pending("job1") is not None                       # search never ran: still owed
+        # R-01: the alert URL waits for this search, so a provider outage stays owed
+        # work instead of starting a 7-day cooldown without a description. Nothing
+        # new was retrieved, so nothing is written and no attempt is counted.
+        assert world.source.fetched == []
         row = attempt("job1")
-        assert row["official_url_status"] == "SEARCH_DEFERRED"   # the existing circuit outcome
-        assert not row["official_url_validation_reason"].startswith(MARKER)
-        # The newer circuit outcome's cooldown applies: no immediate retry loop.
-        assert daily_selection({"job1"}) == [] and daily_selection({"job1"}, retry_failed=False) == []
-        assert not enrich_jobs.needs_official_resolution(loaded("job1"))
-        assert derive_job_pipeline_state(loaded("job1")).code == "ENRICHMENT_COOLDOWN"
-
-        # Execution C: past the existing 7-day cooldown; reload, real planner, retry toggle OFF.
-        advance_clock(8)
-        assert pending("job1") is not None                       # still recognisably pending
+        assert row["official_url_status"] is None and row["attempt_count"] == 0
+        assert pending("job1")["deferral_count"] == 1
         assert derive_job_pipeline_state(loaded("job1")).code == "PAID_SEARCH_PENDING"
+
+        # Execution C: 8 days later; reload, real planner, retry toggle OFF.
+        advance_clock(8)
         selected = daily_selection({"job1"}, retry_failed=False)
         assert [j["record_key"] for j in selected] == ["job1"]
         assert selected[0]["daily_queue_kind"] == "paid_search_deferred"
         world.stages.calls.clear()
-        world.source.fetched.clear()
         run_batch(world, selected, budget=5)
         # Stale (8-day-old) free stages were refreshed, not reused.
         assert world.stages.stages_for("job1") == [(resolver.DIRECT_STAGE,), (resolver.SEARCH_STAGE,)]
@@ -200,6 +200,24 @@ def test_2_pending_survives_a_provider_circuit_and_resumes_after_its_cooldown(mo
         assert len(world.network.paid()) == 1                    # paid search executed
         assert pending("job1") is None                           # genuine completion cleared it
         assert attempt("job1")["official_url_status"] == "OFFICIAL_NOT_FOUND"
+
+
+def test_2_an_outage_on_an_employer_only_job_stays_owed_without_a_cooldown(monkeypatch):
+    """R-01 revision 2: an outage is unfinished work even when no alert is waiting."""
+    jobs = [new_job(1)]
+    with disposable_enrichment_database(), enrichment_world(monkeypatch) as world:
+        seed(jobs)
+        with database.get_connection() as connection:
+            connection.execute("UPDATE raw_jobs SET description = ?", [FULL_TEXT])
+        run_batch(world, daily_selection({"job1"}), budget=0)
+        circuit = resolver.PublicSearchCircuit()
+        circuit.state("tavily")["open"] = True
+        run_with_circuit(world, daily_selection({"job1"}, retry_failed=False), circuit)
+        assert pending("job1") is not None and attempt("job1")["official_url_status"] is None
+        assert attempt("job1")["attempt_count"] == 0
+        assert [j["daily_queue_kind"] for j in daily_selection({"job1"}, retry_failed=False)] == ["paid_search_deferred"]
+        run_batch(world, daily_selection({"job1"}, retry_failed=False), budget=5)
+        assert pending("job1") is None and attempt("job1")["official_url_status"] == "OFFICIAL_NOT_FOUND"
 
 
 # ------------------------------------------------ 3, 4: clearing
@@ -213,8 +231,8 @@ def test_3_genuine_paid_search_outcome_clears_pending(monkeypatch):
         assert pending("job1") is None and attempt("job1")["official_url_status"] == "OFFICIAL_NOT_FOUND"
 
 
-@pytest.mark.parametrize("kind,cleared", [("full", True), ("partial", False)])
-def test_4_only_a_complete_free_recovery_makes_search_unnecessary(monkeypatch, kind, cleared):
+@pytest.mark.parametrize("kind", ["full", "partial"])
+def test_4_the_alert_never_makes_the_owed_search_unnecessary(monkeypatch, kind):
     jobs = [new_job(1)]
     source = Sources({jobs[0]["apply_url"]: kind})
     with disposable_enrichment_database(), enrichment_world(monkeypatch, source) as world:
@@ -223,8 +241,9 @@ def test_4_only_a_complete_free_recovery_makes_search_unnecessary(monkeypatch, k
         # Employer stage completed yesterday; the source was never completed.
         seed_pending("job1", since=NOW - timedelta(days=1), employer_at=NOW - timedelta(days=1))
         run_batch(world, daily_selection({"job1"}), budget=5)
-        assert world.network.paid() == []                         # existing rule: search skipped
-        assert (pending("job1") is None) is cleared
+        # R-01: the owed search runs first, whatever the alert would supply.
+        assert len(world.network.paid()) == 1 and source.fetched == [jobs[0]["apply_url"]]
+        assert pending("job1") is None
 
 
 # ------------------------------------------------ 5: only genuinely completed stages are stamped
@@ -238,8 +257,8 @@ def test_5_incomplete_stages_are_not_marked_completed(monkeypatch):
         owed = pending("job1")
         assert owed is not None
         assert owed["employer_ats_completed_at"] is None          # discovery stopped early
-        assert owed["source_completed_at"] is None                # no response received
-        assert attempt("job1")["status"] == "fetch_error"         # the genuine outcome is still saved
+        assert owed["source_completed_at"] is None                # alert not requested
+        assert attempt("job1")["status"] == "official_resolution_only" and source.fetched == []
 
 
 def test_5_policy_skipped_source_is_not_a_completed_stage():
@@ -291,7 +310,7 @@ def test_12_stale_stages_rerun_and_pending_since_is_kept(monkeypatch):
         seed_pending("job1", since=stale, employer_at=stale, source_at=stale)
         run_batch(world, daily_selection({"job1"}), budget=0)
         assert world.stages.stages_for("job1")[0] == (resolver.DIRECT_STAGE,)     # rerun, not reused
-        assert world.source.fetched == [jobs[0]["apply_url"]]
+        assert world.source.fetched == []
         owed = pending("job1")
         assert near(owed["pending_since"], stale) and owed["deferral_count"] == 2
         assert owed["employer_ats_completed_at"].astimezone(timezone.utc) > NOW   # genuinely re-completed
@@ -458,7 +477,7 @@ def test_14_genuine_exclusions_win_over_pending(monkeypatch, exclusion):
         assert daily_selection({"job1"}, retry_failed=False) == []
 
 
-def test_17_linkedin_cooldown_keeps_pending_and_writes_nothing(monkeypatch):
+def test_17_linkedin_cooldown_defers_only_the_page_after_the_owed_search(monkeypatch):
     jobs = [new_job(1, source="linkedin", apply_url="https://www.linkedin.com/jobs/view/4400000001/")]
     deferred = JobDescriptionResult(requested_url=jobs[0]["apply_url"], final_url=None, status=RATE_LIMIT_DEFERRED,
                                     http_status=None, extraction_method=None, description="", word_count=0,
@@ -467,10 +486,13 @@ def test_17_linkedin_cooldown_keeps_pending_and_writes_nothing(monkeypatch):
         monkeypatch.setattr(enrich_jobs, "fetch_job_description", lambda url, client, **kw: deferred)
         seed(jobs)
         seed_pending("job1", since=NOW - timedelta(days=1), employer_at=NOW - timedelta(days=1))
-        before = pending("job1")
         summary, _ = run_batch(world, daily_selection({"job1"}), budget=5)
-        assert attempt("job1") is None and pending("job1") == before
-        assert summary.totals[RATE_LIMIT_DEFERRED] == 1 and world.network.paid() == []
+        # R-01: the owed search completes and is recorded; no failed attempt.
+        assert len(world.network.paid()) == 1 and pending("job1") is None
+        row = attempt("job1")
+        assert (row["status"], row["attempt_count"], row["official_url_status"]) == (
+            "official_resolution_only", 0, "OFFICIAL_NOT_FOUND")
+        assert summary.totals[RATE_LIMIT_DEFERRED] == 1
 
 
 def test_cli_and_targeted_entry_points_keep_pending_work():

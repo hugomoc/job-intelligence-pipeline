@@ -21,7 +21,7 @@ from src.actionability import (
 from src.ai.resume_matcher import MATCHER_PROMPT_VERSION
 from src.enrichment.retrieval_policy import RetrievalPolicySkip, check_retrieval_url
 from src.residency_eligibility import INELIGIBLE, effective_recommendation
-from src.ui.job_links import MANUAL_LOOKUP_NOTE, select_job_open_target
+from src.ui.job_links import LINK_PENDING, select_job_open_target
 from src.ui.job_visibility import (
     JOB_STATE_UNVERIFIED_SCORED, REVIEW_BUCKET_LOW_FIT, REVIEW_BUCKET_NEEDS_REVIEW, REVIEW_BUCKET_RECOMMENDED,
     REVIEW_FILTER_ALL_RELEVANT, REVIEW_FILTER_NEEDS_REVIEW, REVIEW_FILTER_RECOMMENDED,
@@ -135,13 +135,15 @@ class FitIndependentOfLinkTests(unittest.TestCase):
                 self.assertEqual(effective_recommendation(job), "apply")
                 target = select_job_open_target(job)
                 self.assertIsNone(target.url)
-                self.assertIn(MANUAL_LOOKUP_NOTE, target.note)
+                # R-01: unfinished automatic recovery is not a request for manual work.
+                self.assertEqual(target.label, LINK_PENDING)
+                self.assertNotIn("manual", target.note)
                 self.assertNotIn("verified", target.label.casefold().replace("unverified", ""))
 
     def test_links_that_exist_do_not_carry_the_manual_lookup_note(self):
         for job in (checked(verified(), "ACTIVE"), apply_job(),
                     apply_job(official_url_status="MATCHED_UNVERIFIED", resolved_candidate_url=MATCHED)):
-            self.assertNotIn(MANUAL_LOOKUP_NOTE, select_job_open_target(job).note or "")
+            self.assertNotIn("manually", select_job_open_target(job).note or "")
 
 
 class DescriptionIntegrityTests(unittest.TestCase):
@@ -254,6 +256,9 @@ class LinkSafetyTests(unittest.TestCase):
                 self.assertEqual(trusted_key(job), "")
                 self.assertFalse(is_employer_verified(job))
                 target = select_job_open_target(job)
+                if "lensa" in name:   # R-01: an opaque tracker is never offered; the source page is
+                    self.assertEqual((target.label, target.url), ("Open job", SOURCE))
+                    continue
                 self.assertEqual(target.label, "Inspect third-party listing")
                 self.assertIn("not verified", target.note)
 
@@ -263,8 +268,8 @@ class LinkSafetyTests(unittest.TestCase):
                             official_url_status="MATCHED_UNVERIFIED",
                             resolved_candidate_url="https://www.ziprecruiter.com/jobs/v2/abc")
         target = select_job_open_target(zip_job)
-        self.assertEqual((target.label, target.url), ("Employer link pending", None))
-        self.assertIn(MANUAL_LOOKUP_NOTE, target.note)
+        self.assertEqual((target.label, target.url), (LINK_PENDING, None))
+        self.assertIn("reserved for identifying the email card", target.note)
         for url in ("https://www.ziprecruiter.com/km/abc", "https://cts.indeed.com/v3/abc",
                     "https://email.lensa.com/f/a/abc"):
             with self.subTest(url):

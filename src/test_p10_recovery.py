@@ -373,7 +373,7 @@ def test_jobdiva_tenant_and_fragment_route_identify_the_posting():
     assert _same_activity_posting(JOBDIVA, "", JOBDIVA) and not _same_activity_posting(JOBDIVA, "", other)
 
 
-@pytest.mark.parametrize("url", [JOBDIVA, UKG, SAMSARA, "https://app.careerplug.com/jobs/3455132/apps/new?loc=en"])
+@pytest.mark.parametrize("url", [JOBDIVA, UKG, SAMSARA])
 def test_user_navigation_keeps_essential_parameters_and_fragments(url):
     assert public_job_navigation_url(url) == url
     target = select_job_open_target({"source": "company", "apply_url": url, "official_job_url": None,
@@ -390,12 +390,14 @@ def test_ukg_showjob_parameter_is_identity_bearing():
 
 
 # ------------------------------- manual application destinations vs automated retrieval
-def test_manual_application_form_is_preserved_and_automated_retrieval_still_refused():
+def test_application_form_is_stored_but_never_offered_and_automated_retrieval_still_refused():
     form = "https://app.careerplug.com/jobs/3455132/apps/new?loc=en"
     target = select_job_open_target({"source": "ziprecruiter_email_direct", "apply_url": form,
                                      "official_job_url": None, "official_url_status": None,
                                      "title": "Senior Data Engineer", "company_name": "IntelliTech LLC"})
-    assert target.url == form
+    # R-01 (PROJECT_CONTROL section 2): protected application destinations are not Apply links.
+    assert target.url is None and "application form" in target.note
+    assert public_job_navigation_url(form) == form
     assert classify_blocked_destination(form)[1] == "application_form"
     site = Site({form: "<html>application form</html>"})
     with client_for(site) as client:

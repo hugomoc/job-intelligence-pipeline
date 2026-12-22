@@ -228,7 +228,8 @@ def test_real_pending_persistence_and_free_routes_continue(offline, monkeypatch,
             transport=httpx.MockTransport(world.network)))
         result = service.run_description_enrichment(resume_hash="x", search_request_limit=budget)
         assert len(world.network.paid()) == result.search_requests == budget
-        assert len(world.source.fetched) == result.jobs_processed == 4
+        # R-01: every posting is processed; an alert is read only after its search.
+        assert result.jobs_processed == 4 and len(world.source.fetched) == budget
         assert result.queue_coverage["postings"]["pending_paid_search"] == 4-budget
         assert result.queue_coverage["status"] == "incomplete"
         waiting = [key for key in keys(rows) if pending(key)]
@@ -282,12 +283,13 @@ def test_interrupted_stage_records_observed_counts(offline, monkeypatch, tmp_pat
 
 
 def test_two_dispatch_chunks_share_the_same_budget_and_recover_free_work(monkeypatch):
-    from src.test_p16_independent_budgets import Source
+    from src.test_p16_independent_budgets import EmployerStages
     jobs = [new_job(i) for i in range(1, 5)]
-    source = Source({jobs[-1]["apply_url"]: "full"})
     ledger = Coverage()
     planned, _ = plan_daily_enrichment(jobs, coverage=ledger)
-    with disposable_enrichment_database(), enrichment_world(monkeypatch, source) as world:
+    with disposable_enrichment_database(), enrichment_world(monkeypatch) as world:
+        # The last posting is recovered free of charge from the employer's ATS.
+        monkeypatch.setattr(enrich_jobs, "resolve_official_job", EmployerStages("job4"))
         seed(jobs)
         circuit, guard = service.PublicSearchCircuit(), service.RateLimitGuard()
         with httpx.Client(transport=httpx.MockTransport(world.network)) as client:
@@ -301,7 +303,7 @@ def test_two_dispatch_chunks_share_the_same_budget_and_recover_free_work(monkeyp
         assert report["postings"]["pending_paid_search"] == 1
         assert report["postings"]["recovered"] == 1
         assert report["by_source"]["jobright"]["search_requests"] == 2
-        assert len(source.fetched) == 4 and pending(jobs[-1]["record_key"]) is None
+        assert len(world.source.fetched) == 2 and pending(jobs[-1]["record_key"]) is None
         reconcile(report)
 
 
@@ -441,7 +443,7 @@ def test_revision2_restart_keeps_free_turns_but_protects_oldest_request(offline,
         result = service.run_description_enrichment(resume_hash="x", search_request_limit=1)
         assert list(result.processed_record_keys) == ["job1", "job2", "job3"]
         assert len(world.network.paid()) == result.search_requests == 1
-        assert len(world.source.fetched) == 3
+        assert len(world.source.fetched) == 1   # R-01: only after a completed search
         assert pending("job2") is None and attempt("job2")["official_url_status"] == "OFFICIAL_NOT_FOUND"
         assert all(pending(k) and attempt(k)["attempt_count"] == 0 for k in ("job1", "job3"))
 

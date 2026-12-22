@@ -122,7 +122,7 @@ status/URL/source/confidence/reason comparisons.
 | Search permission error | `BLOCKED`; same error fields |
 | Unexpected search error | `ERROR`; same error fields |
 | Nonmatching ATS candidates | Continues to public search |
-| Ambiguous ATS candidates | Stops before public search |
+| Ambiguous ATS candidates | Graph stops for human review; since R-01 the production resolver also runs public search, and stays `AMBIGUOUS` unless new evidence differs |
 | Interrupt and resume | Both accept and reject survive closing/reopening SQLite; no candidate-resolution replay; result unchanged |
 | Serializable checkpoint and thread isolation | JSON-compatible state restored from SQLite for two independent threads; no client/circuit persisted |
 

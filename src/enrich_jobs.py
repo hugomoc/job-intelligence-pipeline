@@ -15,7 +15,7 @@ import argparse
 import os
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -36,6 +36,7 @@ from src.enrichment.job_description import (
 from src.enrichment.rate_limit_cooldown import RATE_LIMIT_DEFERRED
 from src.enrichment.job_identity import (
     JobIdentityValidation,
+    conflicting_requisitions,
     geographic_compatibility,
     location_compatibility,
     normalize_company_name,
@@ -43,7 +44,9 @@ from src.enrichment.job_identity import (
 )
 from src.enrichment.staffing_agencies import is_staffing_agency
 from src.enrichment.official_job_resolver import (
+    ATS_STAGE,
     DIRECT_STAGE,
+    GENUINE_SEARCH_OUTCOMES,
     OFFICIAL_RESOLUTION_BUDGET_SECONDS,
     SEARCH_STAGE,
     OFFICIAL_AMBIGUOUS,
@@ -55,6 +58,9 @@ from src.enrichment.official_job_resolver import (
     OFFICIAL_SEARCH_DEFERRED,
     OFFICIAL_INSUFFICIENT_IDENTITY,
     OfficialJobResolutionResult,
+    TIME_BUDGET_DEFERRAL,
+    incomplete_description,
+    public_search_concluded,
     paid_search_budget_deferral,
     paid_search_due,
     paid_search_pending,
@@ -66,7 +72,11 @@ from src.enrichment.official_job_resolver import (
     resolve_official_job,
     should_attempt_official_resolution,
 )
-from src.enrichment.retrieval_policy import POLICY_SKIPPED, redact_protected_url, redact_protected_urls_in_text
+from src.enrichment.public_search import available_providers as public_search_providers
+from src.enrichment.retrieval_policy import (
+    POLICY_SKIPPED, observed_alert_gate, protected_alert_gate, redact_protected_url, redact_protected_urls_in_text,
+    with_alert_gate,
+)
 from src.enrichment_dispatch_membership import ASSOCIATION_COLUMNS, PostingMembership
 from src.job_title_filter import EXCLUDED_TITLE_SQL_REGEX
 from src.repositories.recommendation_repository import (
@@ -980,12 +990,11 @@ def _write_pending_paid_search_state(connection, record_key, *, deferred_at=None
         [record_key, deferred_at, deferred_at, *stamps])
 
 
-def _pending_paid_search_resolved(job, official_resolution, persisted_official_status,
-                                  complete_description_saved) -> bool:
+def _pending_paid_search_resolved(job, official_resolution, persisted_official_status) -> bool:
     """Only completed paid search or valid evidence making it unnecessary clears it.
 
-    Never: a failed/blocked source fetch, a policy skip, a LinkedIn cooldown,
-    a circuit-open or deadline deferral, or an incomplete free result.
+    Never: any alert fetch (even one that supplied a complete description), a
+    policy skip, a LinkedIn cooldown, or a circuit-open or deadline deferral.
     """
     status = getattr(official_resolution, "status", None)
     if job.get("paid_search_completed") and status in GENUINE_SEARCH_OUTCOMES:
@@ -993,18 +1002,41 @@ def _pending_paid_search_resolved(job, official_resolution, persisted_official_s
     if persisted_official_status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED} and status in {
             OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}:
         return True   # a free stage established the posting: search is no longer needed
-    # Existing rule: search runs only while the description is missing. A
-    # complete description saved by a free stage, with search skipped for that
-    # reason, makes the owed search unnecessary.
-    return (complete_description_saved
-            and job.get("search_skipped_reason") == "description_recovered_from_email")
+    return False
 
 
-# Search-stage outcomes that complete the owed paid search (a genuine miss included).
-GENUINE_SEARCH_OUTCOMES = {
-    OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED, OFFICIAL_NOT_FOUND, OFFICIAL_AMBIGUOUS,
-    OFFICIAL_BLOCKED, OFFICIAL_INSUFFICIENT_IDENTITY,
-}
+SEARCH_NOT_COMPLETED = "Public search has not completed"
+
+
+def time_budget_deferral(resolution) -> bool:
+    """The per-job time limit ended this stage before it finished."""
+    return getattr(resolution, "status", None) == OFFICIAL_SEARCH_DEFERRED and str(
+        getattr(resolution, "official_url_validation_reason", None) or "").startswith(TIME_BUDGET_DEFERRAL)
+
+
+def has_established_link(resolution) -> bool:
+    return getattr(resolution, "status", None) in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}
+
+
+# R-01: an attempt row written although the original alert was not requested.
+# With an incomplete description it means the alert is still owed: never a
+# failed description attempt.
+ALERT_NOT_REQUESTED = "official_resolution_only"
+
+
+def prior_public_search_concluded(job: dict[str, Any]) -> bool:
+    """A stored outcome shows that public search finished for this record.
+
+    A completed alert fetch is never evidence of a search, and an ambiguous or
+    matched employer result written before search ran does not prove one either.
+    """
+    if paid_search_pending(job):
+        return False
+    status = official_status_value(job)
+    if status in {OFFICIAL_NOT_FOUND, OFFICIAL_BLOCKED, OFFICIAL_INSUFFICIENT_IDENTITY}:
+        return True
+    return status in GENUINE_SEARCH_OUTCOMES and (
+        job.get("previous_status") == ALERT_NOT_REQUESTED or job.get("official_url_source") == "search")
 
 
 def policy_skip_cooling(
@@ -1045,6 +1077,13 @@ def needs_description_enrichment(
             and trusted_known_official_description_url(job)
             and previous_status not in FAILED_STATUSES):
         return True
+
+    if previous_status == ALERT_NOT_REQUESTED:
+        # R-01: no description page was requested. The work is still owed, but not
+        # while an unfinished employer search waits out its own cooldown.
+        return bool(prior_public_search_concluded(job) or paid_search_due(
+            job, now=now, cooldown_days=OFFICIAL_RETRY_COOLDOWN_DAYS)
+            or needs_official_resolution(job, now=now))
 
     if previous_status:
         return (
@@ -2666,6 +2705,9 @@ def process_enrichment_batch(
         stored_status = processed.stored_status
         stored_error = processed.stored_error
         identity_validation = processed.identity_validation
+        source_cooldown = stored_status == RATE_LIMIT_DEFERRED
+        if job.get("recovery_trace"):
+            log("Recovery stages: " + " -> ".join(f"{name}={outcome}" for name, outcome in job["recovery_trace"]))
 
         if processed.official_resolution:
             official = processed.official_resolution
@@ -2740,20 +2782,26 @@ def process_enrichment_batch(
                 outcomes["newly_verified"] += saved.newly_verified
                 outcomes["newly_matched"] += saved.newly_matched
             updated_count += updated
+            if source_cooldown and not updated:
+                stored_status = RATE_LIMIT_DEFERRED   # reported as the deferral it is
+            interruption = job.get("public_search_interruption")
+            search_interrupted = bool(job.get("original_alert_withheld") or interruption == "interrupted") and not updated
             totals[stored_status] = totals.get(stored_status, 0) + 1
             official = processed.official_resolution
-            deferred_by_budget = bool(official) and paid_search_budget_deferral(
-                getattr(official, "status", None), getattr(official, "official_url_validation_reason", None))
+            deferred_by_budget = interruption == "budget" and not has_established_link(official) or (
+                bool(official) and paid_search_budget_deferral(
+                    getattr(official, "status", None), getattr(official, "official_url_validation_reason", None)))
             bucket = ("paid_search_deferred" if deferred_by_budget else
-                      "rate_limit_deferred" if stored_status == RATE_LIMIT_DEFERRED and saved is None else
-                      "genuine_failures" if stored_status in FAILED_STATUSES else "other_outcomes")
+                      "rate_limit_deferred" if source_cooldown else
+                      "genuine_failures" if stored_status in FAILED_STATUSES and not search_interrupted else
+                      "other_outcomes")
             accounting[bucket] += 1
             if coverage:
                 if deferred_by_budget:
                     disposition = "pending_paid_search"
-                elif stored_status == RATE_LIMIT_DEFERRED and saved is None:
+                elif source_cooldown and not updated:
                     disposition = "host_cooldown"
-                elif official and official.status == OFFICIAL_SEARCH_DEFERRED:
+                elif search_interrupted or (official and official.status == OFFICIAL_SEARCH_DEFERRED):
                     disposition = "provider_deferred"
                 elif saved and saved.pending_search_retained:
                     disposition = "pending_paid_search"
@@ -2792,7 +2840,7 @@ def process_enrichment_batch(
 
     cooldown = getattr(client, "linkedin_cooldown", None)
     if cooldown is not None and (cooldown.rate_limited or cooldown.skipped):
-        log(cooldown.summary() + f"; jobs deferred without a saved attempt: "
+        log(cooldown.summary() + f"; jobs deferred without a failed attempt: "
             f"{totals.get(RATE_LIMIT_DEFERRED, 0)}")
     for source, counts in sorted(source_outcomes.items()):
         log(f"Source recovery outcomes for {source} "
@@ -3148,24 +3196,37 @@ def save_enrichment_attempt(
     description_update_trusted: bool = False,
 ) -> EnrichmentSaveOutcome | None:
     final_status = status or result.status
-    if final_status == POLICY_SKIPPED and official_resolution is None:
+    alert_withheld = bool(job.get("original_alert_withheld"))
+    if official_resolution is None and (
+            alert_withheld or (final_status == POLICY_SKIPPED and not job.get("employer_stages_ran")
+                               and not job.get("alert_gate_observed"))):
         # No source request completed and no employer work ran.
         return None
-    if final_status == RATE_LIMIT_DEFERRED:
-        if official_resolution is None or official_resolution.status not in {
-                OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}:
+    source_cooldown = final_status == RATE_LIMIT_DEFERRED
+    if source_cooldown:
+        if official_resolution is None or not (public_search_concluded(job, official_resolution)):
             # LinkedIn was not contacted: write nothing, so the job keeps its
             # prior state, attempt count and eligibility for a later run.
             return None
-        # A resolved employer posting is still saved, exactly as when the
-        # source fetch is actually rate-limited.
-        final_status = "blocked"
+        # R-01: the employer stages and public search are finished and saved, so
+        # they are not repeated (or paid for) again. Only the alert is owed: not
+        # a failed description attempt. A stored rejection keeps protecting the
+        # rejected text.
+        previous = str(job.get("previous_status") or "")
+        final_status = previous if previous in {"resolution_rejected", "enriched"} else ALERT_NOT_REQUESTED
     # P16: the paid-search budget, not retrieval, stopped this job. The free
     # stages' genuine results are saved; the attempt counter, any earlier
     # official outcome and its retry time are not changed.
     budget_deferred = bool(official_resolution) and paid_search_budget_deferral(
         getattr(official_resolution, "status", None),
         getattr(official_resolution, "official_url_validation_reason", None))
+    # R-01: the original alert waits for public search, so any unfinished search
+    # is owed work. When this run established no link it is stored exactly like a
+    # budget deferral; a link found by a free stage is saved with the owed search.
+    search_owed = budget_deferred or bool(job.get("public_search_owed"))
+    budget_deferred = budget_deferred or (search_owed and official_resolution is not None
+                                          and official_resolution.status not in {
+                                              OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED})
     if budget_deferred and job.get("paid_search_redeferred") and description_update is None:
         # A resumed job found search still unaffordable and retrieved nothing
         # new: write nothing. The attempt row, pending_since, last_deferred_at,
@@ -3195,13 +3256,22 @@ def save_enrichment_attempt(
         description_update_trusted = validate_description_update(
             job, description_update, official_resolution, identity_validation, description_update_trusted)
     description_covered = description_update_covered(description_update, official_resolution)
+    # The page that supplied the saved text. A description added by a later stage
+    # keeps its own provenance; it never borrows the verified posting's label.
+    linked = getattr(official_resolution, "description_result", None)
+    supplement = bool(
+        description_update is not None and official_resolution is not None
+        and official_resolution.status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}
+        and not description_covered
+        and not (linked is not None and linked.description == description_update.description))
+    supplied = description_update if supplement else result
     previous_attempt_count = int(
         job.get("attempt_count") or 0
     )
 
     if (final_status == "enriched"
             and is_unsafe_linkedin_posting_redirect(
-                job.get("apply_url") or result.requested_url, result.final_url
+                job.get("apply_url") or supplied.requested_url, supplied.final_url
             )):
         raise ValueError(
             "Cannot persist an enriched description from an expired, generic, "
@@ -3213,6 +3283,9 @@ def save_enrichment_attempt(
         if error_message is not None
         else result.error_message
     )
+    if job.get("alert_gate"):
+        # R-01: what the alert URL was seen to open outlives runs that do not read it.
+        final_error = with_alert_gate(final_error, job["alert_gate"])
 
     (
         verified_posting_key,
@@ -3235,8 +3308,8 @@ def save_enrichment_attempt(
                     verified_posting_key_source, verified_posting_key_trust)):
             raise ValueError("FOUND_VERIFIED requires matching trusted posting identity metadata")
     stored_description_hash = (
-        job.get("description_hash")
-        or description_hash(result.description)
+        (None if supplement else job.get("description_hash"))
+        or description_hash(supplied.description)
         or None
     )
     # An unsuccessful official search did not supply this description.
@@ -3251,15 +3324,15 @@ def save_enrichment_attempt(
             or result.extraction_method
         )
     elif (official_resolution and official_resolution.status == OFFICIAL_MATCHED_UNVERIFIED
-            and description_update is not None):
+            and description_update is not None and not supplement):
         # Explicitly unverified provenance: never ranked as official evidence.
         description_source = DESCRIPTION_SOURCE_MATCHED_UNVERIFIED
     else:
         # A failed official search never supplied a newly saved source JD.
         description_source = (
-            (result.extraction_method if final_status == "enriched" else None)
+            (supplied.extraction_method if final_status == "enriched" else None)
             or job.get("description_source")
-            or result.extraction_method
+            or supplied.extraction_method
         )
     posting_status = job.get("posting_status") or "unknown"
     reused_description = bool(job.get("reused_description"))
@@ -3309,14 +3382,18 @@ def save_enrichment_attempt(
             ).fetchone()
             previous_official_status = previous_official[0] if previous_official else None
             attempt_count = previous_attempt_count + 1
-            if final_status == POLICY_SKIPPED or budget_deferred:
-                # A policy skip or a paid-search budget deferral keeps the
-                # persisted counter (read in this transaction).
+            unfinished_lookup = getattr(official_resolution, "status", None) == OFFICIAL_SEARCH_DEFERRED
+            if final_status == POLICY_SKIPPED or search_owed or source_cooldown or alert_withheld or unfinished_lookup:
+                # A policy skip, an unfinished public search or a source cooldown
+                # keeps the persisted counter (read in this transaction).
                 prior_count = connection.execute(
                     "SELECT attempt_count FROM job_enrichment_attempts WHERE record_key = ?",
                     [job["record_key"]],
                 ).fetchone()
                 attempt_count = int(prior_count[0] or 0) if prior_count else 0
+            if alert_withheld and previous_official and (official_resolution is None or official_resolution.status
+                                                         not in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}):
+                attempt_evidence = list(previous_official[14:22])   # no page was requested
             if budget_deferred:
                 # P16: a budget deferral is not an official outcome. The earlier
                 # outcome (none, NOT_FOUND, BLOCKED, MATCHED, FOUND_VERIFIED, ...),
@@ -3326,7 +3403,10 @@ def save_enrichment_attempt(
                 prior_status = official_status_value({"official_url_status": previous_official_status})
                 invalidated = (prior_status == OFFICIAL_MATCHED_UNVERIFIED
                                and matched_posting_invalidated(result, final_status, previous_official[14]))
-                if prior_status and not invalidated:
+                if (official_resolution.status == OFFICIAL_AMBIGUOUS
+                        and (invalidated or prior_status not in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED})):
+                    pass   # the employer stages' own finding, recorded beside the owed search
+                elif prior_status and not invalidated:
                     official_values = [previous_official[1], previous_official[0], *previous_official[2:9]]
                     key_values = list(previous_official[9:14])
                     ownership_link = previous_official[23]
@@ -3335,6 +3415,14 @@ def save_enrichment_attempt(
                         description_source = previous_official[22]
                 else:
                     official_values = [None] * 9
+            elif official_resolution is None and previous_official_status and job.get("official_outcome_unchanged"):
+                # R-01: only the alert was read; the completed employer and search
+                # outcome, its time and its evidence stand.
+                official_values = [previous_official[1], previous_official[0], *previous_official[2:9]]
+                key_values = list(previous_official[9:14])
+                ownership_link = previous_official[23]
+                if official_status_value({"official_url_status": previous_official_status}) == OFFICIAL_MATCHED_UNVERIFIED:
+                    attempt_evidence = list(previous_official[14:22])
             elif (official_resolution is not None
                     and official_resolution.status == OFFICIAL_MATCHED_UNVERIFIED
                     and official_status_value({"official_url_status": previous_official_status})
@@ -3446,8 +3534,8 @@ def save_enrichment_attempt(
                     redact_protected_url(attempt_evidence[0]),
                     final_status,
                     result.http_status,
-                    result.extraction_method,
-                    result.word_count,
+                    supplied.extraction_method,
+                    supplied.word_count,
                     final_error,
                     *attempt_evidence[1:],
                     *official_values,
@@ -3505,12 +3593,11 @@ def save_enrichment_attempt(
                         [USER_PASTED_RETAINED, job["record_key"]])
             # P16: pending paid search, in the SAME transaction as the evidence.
             pending_retained = job.get("pending_paid_search_since") is not None
-            if budget_deferred:
+            if search_owed:
                 _write_pending_paid_search_state(
                     connection, job["record_key"], deferred_at=datetime.now(timezone.utc),
                     stages=job.get("paid_search_stages_completed") or frozenset())
-            elif _pending_paid_search_resolved(job, official_resolution, persisted_official_status,
-                                               description_updated and saved_complete):
+            elif _pending_paid_search_resolved(job, official_resolution, persisted_official_status):
                 _write_pending_paid_search_state(connection, job["record_key"], clear=True)
                 pending_retained = False
             connection.execute("COMMIT")
@@ -3528,7 +3615,7 @@ def save_enrichment_attempt(
 
     return EnrichmentSaveOutcome(
         status=final_status,
-        pending_search_retained=bool(pending_retained or budget_deferred),
+        pending_search_retained=bool(pending_retained or search_owed),
         description_updated=description_updated,
         newly_recovered_complete=newly_recovered_complete,
         newly_verified=(
@@ -3632,7 +3719,7 @@ def existing_description_result(
         final_url=None,
         status=(
             str(job.get("previous_status") or "").strip()
-            or "official_resolution_only"
+            or ALERT_NOT_REQUESTED
         ),
         http_status=None,
         extraction_method=None,
@@ -3785,8 +3872,10 @@ def trusted_known_official_description_url(job: dict[str, Any]) -> bool:
     job = dict(job, **{field: persisted.get(field) for field in verification_fields})
     url = str(job.get("official_job_url") or "").strip()
     key = verified_posting_key_from_url(url)
+    # R-01: a posting on the employer's own careers host qualifies on this record's
+    # persisted, employer-owned verification of exactly this URL.
     return bool(official_status_value(job) == OFFICIAL_FOUND_VERIFIED
-               and is_known_official_or_ats_url(url)
+               and (is_known_official_or_ats_url(url) or ownership_grade_verified_key(job) == key)
                and (stored_verified_key_is_trusted(job)
                     or (job.get("official_url_source") == ats_type_for_url(url)
                         and ats_type_for_url(url)
@@ -3825,7 +3914,8 @@ def fetch_verified_official_description(
             validation = validate_enrichment_identity(job, result)
             # Same specific posting: key AND tenant scope. iCIMS/Greenhouse keys
             # carry no tenant, so a redirect to another tenant is a conflict.
-            exact = (is_known_official_or_ats_url(result.final_url or "")
+            exact = ((is_known_official_or_ats_url(result.final_url or "")
+                      or not is_known_official_or_ats_url(url))   # same employer host: checked below
                      and verified_posting_key_from_url(result.final_url or "") == key
                      and same_specific_posting(result.final_url or "", url))
             if not exact:
@@ -3916,7 +4006,11 @@ def _official_resolution_stage(job, client, search_circuit, stages, deadline):
     if resolution is None:
         return None
     # The persisted registry outcome (admission, quarantine, contradiction) is
-    # enforced BEFORE anything is staged or written for this resolution.
+    # enforced BEFORE anything is staged or written for this resolution, and for
+    # the ATS posting that may only supply its description.
+    if resolution.ats_continuation is not None:
+        resolution = replace(resolution, ats_continuation=reconcile_resolution_with_registry(
+            job, resolution.ats_continuation))
     return reconcile_resolution_with_registry(job, resolution)
 
 
@@ -3937,10 +4031,24 @@ def process_enrichment_job(
     job["paid_search_redeferred"] = False
     job["paid_search_completed"] = False
     job["paid_search_stages_completed"] = frozenset()
+    job["public_search_owed"] = job["original_alert_withheld"] = job["official_outcome_unchanged"] = False
+    job["employer_stages_ran"] = False
+    job["public_search_interruption"] = None   # why an owed search did not finish
+    job["alert_gate"] = observed_alert_gate(job)   # earlier evidence stands until the alert is read again
+    job["alert_gate_observed"] = False
+    job["recovery_trace"] = []
+    job.pop("search_skipped_reason", None)
+    job["ambiguous_direct_candidates"] = ()   # opened for the search stage below
+    known_posting = None
+
+    def trace_stage(stage: str, outcome) -> None:
+        job["recovery_trace"].append((stage, str(outcome or "inconclusive")))
+
     # P16: a fresh paid-search budget deferral already completed these free
     # stages; only the search stage is still owed.
+    # A verified link whose description still waits for that search counts too.
     reused_stages = (reusable_paid_search_stages(job) if job.get("needs_official_resolution")
-                     else frozenset())
+                     or official_status_value(job) == OFFICIAL_FOUND_VERIFIED else frozenset())
     needs_description = bool(
         job.get(
             "needs_description_enrichment",
@@ -3952,10 +4060,19 @@ def process_enrichment_job(
         needs_description = False
     if (needs_description and official_status_value(job) == OFFICIAL_FOUND_VERIFIED
             and description_state(job) != "FULL_JD"):
-        return fetch_verified_official_description(
+        # The known posting is reused in its own tier. If it yields no complete
+        # description, the later stages run for the description only: the
+        # verified link, identity and ownership evidence stay as persisted.
+        known_posting = fetch_verified_official_description(
             job, client, persist=not defer_description_write
         )
+        trace_stage("known_verified_posting", known_posting.stored_status)
+        if (known_posting.updated or not incomplete_description(known_posting.result)
+                or job.get("manual_description_active")
+                or known_posting.official_resolution.status != OFFICIAL_FOUND_VERIFIED):
+            return known_posting
     updated = False
+    description_complete = False
     identity_validation: JobIdentityValidation | None = None
     official_resolution: OfficialJobResolutionResult | None = None
     pending_description: JobDescriptionResult | None = None
@@ -3966,7 +4083,8 @@ def process_enrichment_job(
                        validation: JobIdentityValidation | None = None) -> bool:
         # trusted_official: an identity-verified (FOUND_VERIFIED) official
         # description; only it may replace an active user-pasted description.
-        nonlocal pending_description, pending_description_trusted
+        nonlocal pending_description, pending_description_trusted, description_complete
+        complete = not incomplete_description(candidate)
         try:
             if (resolution is not None
                     and resolution.status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}
@@ -3977,238 +4095,276 @@ def process_enrichment_job(
                                                                trusted_official)
         except ValueError:
             return False
+        # A complete description may replace a longer incomplete one. An accepted
+        # complete page that is still no improvement means the stored text already
+        # meets this objective: no later stage is needed for it.
+        if not description_update_is_improvement(job, candidate, replace_incomplete=True,
+                                                 trusted_official=trusted_official):
+            description_complete = description_complete or complete
+            return False
         if defer_description_write:
-            if not description_update_is_improvement(job, candidate, trusted_official=trusted_official):
-                return False
-            if (pending_description is None or candidate.word_count > pending_description.word_count
+            if (pending_description is None or (complete and not description_complete)
+                    or (complete == description_complete and candidate.word_count > pending_description.word_count)
                     or (trusted_official and job.get("manual_description_active"))):
                 pending_description = candidate
                 pending_description_trusted = trusted_official
+            description_complete = description_complete or complete
             return True
-        if verification_requires_registry(job, resolution):
-            return update_job_description(job, candidate, trusted_official=trusted_official,
-                                          registry_resolution=resolution)
-        return update_job_description(job, candidate, trusted_official=trusted_official)
+        written = update_job_description(
+            job, candidate, replace_incomplete=True, trusted_official=trusted_official,
+            **({"registry_resolution": resolution} if verification_requires_registry(job, resolution) else {}))
+        description_complete = description_complete or (written and complete)
+        return written
 
-    # Retrieval order. Direct employers: careers site, then the company's ATS,
-    # then the original email URL, then public search. Staffing agencies: the
-    # agency's own listings, then the email URL, then manual review (no search).
-    # The email URL is fetched only when the employer stages did not recover the
-    # description; jobs needing no description keep the existing sequence.
+    # R-01 retrieval order, for the description and the application link alike:
+    # employer careers site, the company's ATS, public search, and only then the
+    # original alert URL. A later stage runs only for an objective that is still
+    # incomplete, whatever the alert's source. Staffing agencies keep their
+    # approved route: own listings, then the alert, then manual review (no search).
     agency = is_staffing_agency(job.get("company_name"))
     job["retrieval_order"] = "staffing_agency" if agency else "direct_employer"
     official_deadline = time.monotonic() + OFFICIAL_RESOLUTION_BUDGET_SECONDS
     apply_url = str(job.get("apply_url") or "")
-    # An email URL that is itself a specific ATS posting already is the company's ATS.
+    links = {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}
+    lookup_allowed = job.get("needs_official_resolution") is not False
+    source_reused = needs_description and STAGE_SOURCE in reused_stages
+    source_result = result = existing_description_result(job)
+    if source_reused:
+        # The stored outcome of the source fetch completed before the deferral.
+        source_result = result = replace(result, http_status=job.get("previous_http_status"))
+    stored_status, stored_error = result.status, result.error_message
+    if known_posting is not None:
+        official_resolution = known_posting.official_resolution
+        result, identity_validation = known_posting.result, known_posting.identity_validation
+        stored_status, stored_error = known_posting.stored_status, known_posting.stored_error
+    # The alert URL itself is a specific posting on the company's ATS: a known
+    # posting, read in the ATS tier. Never a second request for a posting the
+    # verified refetch above already asked for.
     source_is_company_ats = bool(ats_type_for_url(apply_url)) and looks_like_individual_posting_url(apply_url)
-    employer_stage_ran = (needs_description and not source_is_company_ats
-                          and job.get("needs_official_resolution") is not False
-                          and STAGE_EMPLOYER_ATS not in reused_stages)
-    recovered_from_employer = False
-    if employer_stage_ran:
-        official_resolution = _official_resolution_stage(
-            job, client, search_circuit, (DIRECT_STAGE,), official_deadline)
-        if official_resolution is not None and official_resolution.status not in {
-                OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED,
-                OFFICIAL_AMBIGUOUS, OFFICIAL_SEARCH_DEFERRED}:
-            official_resolution = None  # inconclusive: public search may still run later
-        if (official_resolution is not None
-                and official_resolution.status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}
-                and official_resolution.description_result is not None):
-            recovered_from_employer = apply_or_stage(
-                official_resolution.description_result,
-                trusted_official=verified_official_description(
-                    official_resolution, official_resolution.identity_validation),
-                resolution=official_resolution, validation=official_resolution.identity_validation)
+    source_already_read = known_posting is not None and source_is_company_ats and same_specific_posting(
+        apply_url, str(job.get("official_job_url") or ""))
+    source_fetched = False
 
-    source_started = time.monotonic()
-    source_reused = needs_description and not recovered_from_employer and STAGE_SOURCE in reused_stages
-    if needs_description and not recovered_from_employer and not source_reused:
-        source_result = fetch_job_description(
-            url=job["apply_url"],
-            client=client,
-        )
-    else:
-        source_result = existing_description_result(job)
-        if STAGE_SOURCE in reused_stages:
-            # The stored outcome of the source fetch completed before the deferral.
-            from dataclasses import replace
-            source_result = replace(source_result, http_status=job.get("previous_http_status"))
-    job["enrichment_timing"]["source_fetch_ms"] = round(
-        1000 * (time.monotonic() - source_started), 1
-    )
+    def has_link() -> bool:
+        return official_resolution is not None and official_resolution.status in links
 
-    # LinkedIn was not contacted (run-local rate-limit cooldown). The employer
-    # stage above already ran; paid public search waits for a later run.
-    source_deferred = source_result.status == RATE_LIMIT_DEFERRED
-    # The source (or a redirect hop) is an application form or sign-in page:
-    # not fetched. Employer/ATS discovery still runs; no paid search replaces it.
-    source_protected = (source_result.status == POLICY_SKIPPED
-                        and str(source_result.access_signal or "").startswith(POLICY_SKIPPED + ":"))
-    result = source_result
-    stored_status = result.status
-    stored_error = result.error_message
-    if recovered_from_employer:
-        result = official_resolution.description_result
-        identity_validation = official_resolution.identity_validation
-        stored_status = result.status
-        stored_error = result.error_message
-        updated = True
-
-    if (needs_description and not recovered_from_employer and not source_reused
-            and result.status == "enriched"):
-        identity_validation = validate_enrichment_identity(
-            job=job,
-            result=result,
-        )
-
-        if not identity_validation.accepted:
-            stored_status = "resolution_rejected"
+    def absorb(found: OfficialJobResolutionResult | None) -> None:
+        """Keep what one employer stage established. Text never replaces a link."""
+        nonlocal official_resolution, result, identity_validation, stored_status, stored_error, updated
+        if found is None:
+            return
+        fetched = found.description_result
+        if (official_resolution is not None and official_resolution.status == OFFICIAL_AMBIGUOUS
+                and found.status not in links and found is search_outcome
+                and not public_search_concluded(job, found)):
+            return   # the employer's ambiguity stands; the unfinished search is owed separately
+        if has_link() and not (found.status == OFFICIAL_FOUND_VERIFIED
+                               and official_resolution.status == OFFICIAL_MATCHED_UNVERIFIED):
+            linked = official_resolution.description_result
+            if fetched is not None and linked is not None and conflicting_requisitions(linked, fetched):
+                return   # another opening: its text never describes the linked posting
+            # The same ownership boundary as any other resolution's text; a later
+            # stage never gains the privilege to replace a user's own paste.
+            if found.status in links and fetched is not None and apply_or_stage(
+                    fetched, resolution=found, validation=found.identity_validation):
+                updated, stored_status, stored_error = True, "enriched", None
+            return
+        official_resolution = found
+        if found.status not in links or fetched is None:
+            return
+        # A matched description is retained under the ordinary improvement rule
+        # only; it never gets the verified-official replacement privilege.
+        result, identity_validation = fetched, found.identity_validation
+        stored_status, stored_error = result.status, result.error_message
+        applied = apply_or_stage(fetched, trusted_official=verified_official_description(
+            found, identity_validation), resolution=found, validation=identity_validation)
+        updated = updated or applied
+        if not applied:
+            stored_status = "not_improved"
             stored_error = (
-                "Resolved candidate rejected: "
-                f"{identity_validation.reason}"
-            )
-        elif (is_ats_hosted_posting(result.final_url)
-              and not registry_company_agrees(job, result)):
-            # The source link reached an ATS posting whose ownership is not
-            # established: the same exact-company rule as every other recovery
-            # path applies BEFORE anything is staged. A missing company is
-            # insufficient; the alert's own company is not evidence.
-            stored_status = "resolution_rejected"
-            stored_error = ("Resolved candidate rejected: ownership unverified: "
-                            "ATS-reported company evidence missing or not an exact match")
+                "The verified official description was not longer than the existing description."
+                if found.status == OFFICIAL_FOUND_VERIFIED else
+                USER_PASTED_RETAINED if job.get("manual_description_active") else
+                "The matched posting description was not an improvement on the existing description.")
+
+    def read_source(stage: str) -> None:
+        """Request the alert URL once; its text is kept only on its own evidence."""
+        nonlocal source_result, result, identity_validation, stored_status, stored_error, updated, source_fetched
+        started = time.monotonic()
+        source_result = fetch_job_description(url=job["apply_url"], client=client)
+        source_fetched = True
+        gate = protected_alert_gate(job["apply_url"], source_result)
+        if gate or 200 <= (source_result.http_status or 0) < 300:
+            job["alert_gate"] = gate   # only an answer from the alert URL itself changes this
+        job["alert_gate_observed"] = bool(gate)
+        job["enrichment_timing"]["source_fetch_ms"] = round(1000 * (time.monotonic() - started), 1)
+        validation, status, error, applied = None, source_result.status, source_result.error_message, False
+        if source_result.status == "enriched":
+            validation = validate_enrichment_identity(job=job, result=source_result)
+            if not validation.accepted:
+                status, error = "resolution_rejected", f"Resolved candidate rejected: {validation.reason}"
+            elif is_ats_hosted_posting(source_result.final_url) and not registry_company_agrees(job, source_result):
+                # The source link reached an ATS posting whose ownership is not
+                # established: the same exact-company rule as every other recovery
+                # path applies BEFORE anything is staged. A missing company is
+                # insufficient; the alert's own company is not evidence.
+                status = "resolution_rejected"
+                error = ("Resolved candidate rejected: ownership unverified: "
+                         "ATS-reported company evidence missing or not an exact match")
+            else:
+                applied = apply_or_stage(source_result, validation=validation)
+                if not applied:
+                    status = "not_improved"
+                    error = (USER_PASTED_RETAINED if job.get("manual_description_active") else
+                             "The extracted description was not longer than the existing description.")
+        trace_stage(stage, status)
+        from src.enrichment import retrieval_diagnostics
+        retrieval_diagnostics.record(
+            job, stage="source", url=job.get("apply_url"), result=source_result,
+            method=("policy" if source_result.status == POLICY_SKIPPED else
+                    "cooldown_skip" if source_result.status == RATE_LIMIT_DEFERRED else "http_get"),
+            identity=(None if validation is None else
+                      ("accepted: " if validation.accepted else "rejected: ") + str(validation.reason)))
+        from src.workflow_diagnostics import emit_retrieval_evaluation
+        from src.workflow_observability import observe
+        observe(emit_retrieval_evaluation, job, source_result, route="source",
+                stage="validate_enrichment_identity" if validation is not None else "fetch_job_description",
+                validation=validation, reason="ownership company evidence rejected"
+                if status == "resolution_rejected" and validation is not None and validation.accepted else None)
+        if has_link():
+            # The link and its evidence stand; the alert may only add the text.
+            if applied:
+                updated, stored_status, stored_error = True, "enriched", None
+            elif status == RATE_LIMIT_DEFERRED:
+                stored_status, stored_error = status, error
+            return
+        updated = updated or applied
+        result, identity_validation, stored_status, stored_error = source_result, validation, status, error
+
+    if needs_description and source_is_company_ats and not source_reused and not source_already_read:
+        read_source("known_ats_posting")
+
+    # Employer careers site, then the company's ATS, for whatever is still open. A
+    # known careers posting already stands for the first tier; one hosted on the
+    # company's ATS stands for both.
+    def objectives_met() -> bool:
+        return has_link() and (description_complete or not needs_description)
+
+    known_searched = (known_posting is not None and job.get("previous_status") == ALERT_NOT_REQUESTED
+                      and prior_public_search_concluded(job))
+    if known_posting is not None:
+        lookup_wanted = not known_searched
+        employer_stage = None if ats_type_for_url(str(job.get("official_job_url") or "")) else ATS_STAGE
+    else:
+        lookup_wanted = lookup_allowed if (needs_description and not source_is_company_ats
+                                           or STAGE_EMPLOYER_ATS in reused_stages) else (
+            should_attempt_official_resolution(job=job, enrichment_result=source_result,
+                                               identity_validation=identity_validation))
+        employer_stage = DIRECT_STAGE
+    direct_ran = bool(lookup_wanted and employer_stage and STAGE_EMPLOYER_ATS not in reused_stages)
+    direct_deferred = direct_interrupted = False
+    search_outcome = None
+    if direct_ran:
+        job["description_objective_open"] = needs_description and not description_complete
+        found = _official_resolution_stage(job, client, search_circuit, (employer_stage,), official_deadline)
+        job.pop("description_objective_open", None)
+        outcomes = [found, getattr(found, "ats_continuation", None)]
+        trace_stage("employer_ats" if employer_stage == ATS_STAGE else "employer_careers_and_ats",
+                    getattr(found, "status", None))
+        if outcomes[1] is not None:
+            trace_stage("employer_ats", outcomes[1].status)
+        direct_deferred = getattr(found, "status", None) == OFFICIAL_SEARCH_DEFERRED and not has_link()
+        direct_interrupted = any(time_budget_deferral(outcome) for outcome in outcomes)
+        for outcome in outcomes:
+            if getattr(outcome, "status", None) in links | {OFFICIAL_AMBIGUOUS, OFFICIAL_SEARCH_DEFERRED}:
+                absorb(outcome)   # anything else is inconclusive: public search follows
+
+    # Public search. Applicable while the link or the description is incomplete.
+    # A staffing agency is never searched for, employer-only work included.
+    search_wanted = bool(lookup_wanted and not agency and not direct_deferred and not objectives_met())
+    if agency and lookup_wanted and not has_link():
+        job["search_skipped_reason"] = "staffing_agency_manual_review"
+    search_ready = agency or known_searched or (not lookup_allowed and prior_public_search_concluded(job))
+    if search_wanted:
+        search_outcome = _official_resolution_stage(job, client, search_circuit, (SEARCH_STAGE,), official_deadline)
+        trace_stage("public_search", getattr(search_outcome, "status", None))
+        if public_search_concluded(job, search_outcome):
+            search_ready = True
+        elif not paid_search_budget_deferral(getattr(search_outcome, "status", None),
+                                             getattr(search_outcome, "official_url_validation_reason", None)
+                                             ) and not public_search_providers():
+            # No provider is configured: the stage does not apply here. It is
+            # recorded, never reported as a completed search.
+            search_ready = True
+            job["search_skipped_reason"] = "public_search_not_configured"
+        absorb(search_outcome)
+
+    # The original alert URL, last.
+    if needs_description and not description_complete and not source_reused and not source_is_company_ats:
+        if search_ready:
+            read_source("original_alert")
         else:
-            updated = apply_or_stage(result)
-
-            if not updated:
-                stored_status = "not_improved"
-                stored_error = (
-                    USER_PASTED_RETAINED if job.get("manual_description_active") else
-                    "The extracted description was not longer than the "
-                    "existing description."
-                )
-
-    from src.enrichment import retrieval_diagnostics
-    if not recovered_from_employer:
+            # An unfinished search is a deferral: the alert is not a way around it.
+            job["original_alert_withheld"] = True
+            job.setdefault("search_skipped_reason", "public_search_not_completed")
+            trace_stage("original_alert", "withheld_public_search_not_completed")
+            if known_posting is None and not has_link():
+                # Nothing was requested: the stored response evidence stands.
+                result = replace(result, http_status=job.get("previous_http_status"))
+            if not has_link():
+                stored_error = "Original alert not requested: public search has not completed" + (
+                    f" ({search_outcome.official_url_validation_reason})"
+                    if getattr(search_outcome, "official_url_validation_reason", None) else "")
+            elif known_posting is None:
+                stored_status = ALERT_NOT_REQUESTED   # the link is saved; the description is still owed
+    if not source_fetched and not has_link():
+        from src.enrichment import retrieval_diagnostics
         retrieval_diagnostics.record(
             job, stage="source", url=job.get("apply_url"), result=source_result,
             method=("stored_description" if not needs_description else
-                    "reused_before_paid_search" if source_reused else
-                    "policy" if source_result.status == POLICY_SKIPPED else
-                    "cooldown_skip" if source_deferred else "http_get"),
-            identity=(None if identity_validation is None else
-                      ("accepted: " if identity_validation.accepted else "rejected: ")
-                      + str(identity_validation.reason)),
-        )
-        if needs_description and not source_reused:
-            from src.workflow_diagnostics import emit_retrieval_evaluation
-            from src.workflow_observability import observe
-            observe(emit_retrieval_evaluation, job, source_result, route="source",
-                    stage="validate_enrichment_identity" if identity_validation is not None else "fetch_job_description",
-                    validation=identity_validation, reason="ownership company evidence rejected"
-                    if (stored_status == "resolution_rejected" and identity_validation is not None
-                        and identity_validation.accepted) else None)
+                    "reused_before_paid_search" if source_reused else "not_requested"))
+    job["official_outcome_unchanged"] = official_resolution is None and not lookup_allowed
+    job["employer_stages_ran"] = direct_ran
 
     known_candidate_verification = (
         verify_known_official_candidate(
             job=job,
             source_result=source_result,
             identity_validation=identity_validation,
-        ) if official_resolution is None else None
+        ) if source_fetched and not has_link() else None
     )
 
     if known_candidate_verification is not None and known_candidate_verification.official_resolution is not None:
-        official_resolution = known_candidate_verification.official_resolution
-        result = official_resolution.description_result or result
-        identity_validation = official_resolution.identity_validation
-        stored_status = result.status
-        stored_error = result.error_message
-        updated = apply_or_stage(result, trusted_official=verified_official_description(
-            official_resolution, identity_validation), resolution=official_resolution,
-            validation=identity_validation)
+        absorb(known_candidate_verification.official_resolution)
 
-        if not updated:
-            stored_status = "not_improved"
-            stored_error = (
-                "The verified official description was not longer than "
-                "the existing description."
-            )
-
-    # Public search is the last stage. After the employer stages it runs only
-    # while the description is still missing, and never for staffing agencies.
-    direct_completed = employer_stage_ran or STAGE_EMPLOYER_ATS in reused_stages
-    search_skipped = direct_completed and (updated or agency)
-    if search_skipped and official_resolution is None:
-        job["search_skipped_reason"] = (
-            "staffing_agency_manual_review" if agency and not updated else "description_recovered_from_email")
-    if source_deferred and not search_skipped and official_resolution is None:
-        search_skipped = True
-        job["search_skipped_reason"] = "linkedin_rate_limit_cooldown"
-    later_stages = (SEARCH_STAGE,) if direct_completed else (DIRECT_STAGE, SEARCH_STAGE)
-    if source_protected and SEARCH_STAGE in later_stages:
-        later_stages = tuple(stage for stage in later_stages if stage != SEARCH_STAGE)
-        if not search_skipped and official_resolution is None:
-            # Recorded whenever search is dropped; employer/ATS discovery may still run.
-            job["search_skipped_reason"] = "protected_application_destination"
-            search_skipped = not later_stages
-    if (
-        official_resolution is None
-        and not search_skipped
-        and
-        should_attempt_official_resolution(
-            job=job,
-            enrichment_result=source_result,
-            identity_validation=identity_validation,
-        )
-    ):
-        official_resolution = _official_resolution_stage(
-            job, client, search_circuit, later_stages, official_deadline)
-
-        if (
-            official_resolution.status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}
-            and official_resolution.description_result is not None
-        ):
-            # A matched description is retained under the ordinary improvement
-            # rule only; it never gets the verified-official replacement
-            # privilege (verified_official_description requires FOUND_VERIFIED).
-            result = official_resolution.description_result
-            identity_validation = official_resolution.identity_validation
-            stored_status = result.status
-            stored_error = result.error_message
-            updated = apply_or_stage(result, trusted_official=verified_official_description(
-                official_resolution, identity_validation), resolution=official_resolution,
-                validation=identity_validation)
-
-            if not updated:
-                stored_status = "not_improved"
-                stored_error = (
-                    "The verified official description was not longer than "
-                    "the existing description."
-                    if official_resolution.status == OFFICIAL_FOUND_VERIFIED else
-                    USER_PASTED_RETAINED if job.get("manual_description_active") else
-                    "The matched posting description was not an improvement on the existing description."
-                )
-
-    if official_resolution is not None and paid_search_budget_deferral(
-            getattr(official_resolution, "status", None),
-            getattr(official_resolution, "official_url_validation_reason", None)):
-        # Search was reached. Record only the free stages that genuinely
-        # COMPLETED in this execution; reused stages keep their original times.
-        source_fetched = needs_description and not recovered_from_employer and not source_reused
-        direct_ran = employer_stage_ran or DIRECT_STAGE in later_stages
+    if not search_ready and (search_wanted or (
+            direct_interrupted and not objectives_met() and public_search_providers())):
+        # Search was reached and is still owed. Record only the free stages that
+        # genuinely COMPLETED in this execution; reused stages keep their times.
         # Employer discovery that ran out of its page allowance or deadline
-        # stopped early; a source request refused (cooldown, policy) or never
-        # answered (transport error) did not complete.
-        direct_complete = direct_ran and not any(
+        # stopped early; an ambiguous result must be weighed again with the
+        # search evidence; a refused or unanswered source request did not complete.
+        direct_complete = (direct_ran and not direct_interrupted and not job.get("ambiguous_direct_candidates") and not any(
             event.get("reason") == "public_request_budget_exhausted"
-            for event in job.get("employer_discovery_trace", []))
+            for event in job.get("employer_discovery_trace", [])))
         source_complete = (source_fetched and source_result.http_status is not None
                            and source_result.status not in {POLICY_SKIPPED, RATE_LIMIT_DEFERRED})
         job["paid_search_stages_completed"] = frozenset(
             stage for stage, done in ((STAGE_EMPLOYER_ATS, direct_complete), (STAGE_SOURCE, source_complete))
             if done)
+        # An outage, a refused request or a spent time limit is owed work exactly
+        # like an exhausted request budget, whichever objective is waiting.
+        unfinished = search_outcome if search_outcome is not None else official_resolution
+        reason = str(getattr(unfinished, "official_url_validation_reason", None) or "")
+        budget = paid_search_budget_deferral(getattr(unfinished, "status", None), reason)
+        job["public_search_owed"] = True
+        job["public_search_interruption"] = "budget" if budget else "interrupted"
+        if not job["original_alert_withheld"] and not source_fetched and (
+                not budget or str(stored_error or "").startswith(SEARCH_NOT_COMPLETED)):
+            stored_error = f"{SEARCH_NOT_COMPLETED} ({reason})"
         # Nothing was retrieved this time: the earlier deferral stands as written.
         job["paid_search_redeferred"] = bool(reused_stages) and not (source_fetched or direct_ran)
+    job.pop("ambiguous_direct_candidates", None)
 
     return EnrichmentProcessingResult(
         result=result,

@@ -47,7 +47,7 @@ from src.ui.job_recommendation_service import (
     prepare_resume_upload,
     process_resume_upload,
 )
-from src.ui.job_links import MANUAL_LOOKUP_REQUIRED, select_job_open_target
+from src.ui.job_links import select_job_open_target
 from src.ui.job_pipeline_state import derive_job_pipeline_state, with_scoring_queue_membership
 from src.ui.job_visibility import (
     REVIEW_BUCKET_LOW_FIT,
@@ -485,7 +485,7 @@ def render_job_listing(job: dict, similar_role=None) -> None:
                 if open_target.url:
                     st.link_button(open_target.label, open_target.url, width="stretch")
                 else:
-                    st.caption(MANUAL_LOOKUP_REQUIRED)
+                    st.caption(open_target.label)
             if application_status == "new":
                 with apply_action:
                     st.button(
