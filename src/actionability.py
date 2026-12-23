@@ -157,8 +157,10 @@ def check_job(job, client, config=None, now=None):
     def result(status,reason,**evidence):
         return Result(status,reason,now.isoformat(),key,url,config.context,evidence)
     if not key: return result('UNKNOWN','Trusted exact official posting key unavailable')
+    from src.enrichment.host_pauses import HostPausedSkip
     from src.enrichment.retrieval_policy import RetrievalPolicySkip
     try: response=client.get(url)
+    except HostPausedSkip: raise            # not a network failure: refresh() leaves the job for a later run
     except RetrievalPolicySkip as skip:
         # Not a network failure and not closure: the exact URL (or a redirect hop)
         # is a protected application/sign-in destination that is never fetched.
@@ -438,6 +440,7 @@ def _check_site_pages(job, connection, client, config, now, metrics):
 def refresh(jobs,connection,client,config=None,now=None):
     """Recheck recommended New jobs, each at most once per TTL, and closed jobs with a newer alert."""
     from src import closed_jobs
+    from src.enrichment.host_pauses import HostPausedSkip
     config=config or settings();now=now or now_utc()
     closed_jobs.attach(connection, [copy for job in jobs for copy in (job, *job.get('job_copies', ()))])
     metrics={s:0 for s in STATUSES};metrics.update(candidates=0,checks=0,cache_hits=0,blocked=0,network=0,moved_to_needs_review=0,removed_from_recommended=0,exclusion_preserved=0,deferred=0,missing_key=0,
@@ -469,7 +472,11 @@ def refresh(jobs,connection,client,config=None,now=None):
             metrics['deferred'] += 1
             continue
         if metrics['checks']+metrics['job_site_checks']>=config.batch_size: metrics['deferred']+=1;continue
-        value=check_job(job,client,config,now);metrics['checks']+=1;metrics[value.status]+=1
+        try: value=check_job(job,client,config,now)
+        except HostPausedSkip:
+            metrics['deferred']+=1          # nothing was requested; the next run tries again
+            continue
+        metrics['checks']+=1;metrics[value.status]+=1
         # An inconclusive check (network, 429, bot page, unconfirmed identity)
         # is not evidence that a closed or geographically excluded posting has
         # changed: keep the applicable exclusion with the new check's evidence.
@@ -497,7 +504,9 @@ def refresh(jobs,connection,client,config=None,now=None):
     closed_jobs.attach(connection, [copy for job in jobs for copy in (job, *job.get('job_copies', ()))])
     return metrics
 
-def refresh_daily(jobs):
+def refresh_daily(jobs, guard=None):
+    """``guard`` carries the hosts that this run's enrichment paused (host_pauses)."""
     from src.database import get_connection
     with get_connection() as connection, create_http_client(timeout_seconds=12) as client:
+        if guard is not None: guard.install(client)
         return refresh(jobs,connection,client)

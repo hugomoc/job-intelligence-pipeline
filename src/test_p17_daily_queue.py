@@ -256,8 +256,9 @@ def test_host_deferral_then_other_source_save_failure_and_manual_limit(offline, 
 
 def test_global_guard_and_durable_resume(offline, monkeypatch):
     offline.extend(job(str(n)) for n in range(9))
+    hosts = iter(range(9))                               # five different hosts, one per job
     def limited(client, **kw):
-        client.get("https://offline.invalid/example")
+        client.get(f"https://host{next(hosts)}.offline.invalid/example")
         return fake_result("blocked")
     monkeypatch.setattr(enrich_jobs, "process_enrichment_job", limited)
     monkeypatch.setattr(enrich_jobs, "save_enrichment_attempt", lambda **kw: None)

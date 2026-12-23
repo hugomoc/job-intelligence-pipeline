@@ -34,6 +34,7 @@ from src.enrichment.job_description import (
     fetch_job_description,
     is_unsafe_linkedin_posting_redirect,
 )
+from src.enrichment.host_pauses import RateLimitGuard, guard_of, host_of
 from src.enrichment.rate_limit_cooldown import RATE_LIMIT_DEFERRED
 from src.enrichment.job_identity import (
     JobIdentityValidation,
@@ -2646,6 +2647,11 @@ def process_enrichment_batch(
         if emit:
             emit(message)
 
+    guard = rate_limit_guard if isinstance(rate_limit_guard, RateLimitGuard) else None
+    if guard is not None:
+        guard.install(client)
+    paused_logged = set()
+    cooldown_deferrals = 0
     handled_skips = {}
     for index, job in enumerate(jobs, start=1):
         if (
@@ -2808,6 +2814,10 @@ def process_enrichment_batch(
             updated_count += updated
             if source_cooldown and not updated:
                 stored_status = RATE_LIMIT_DEFERRED   # reported as the deferral it is
+            host_paused = bool(job.get("paused_hosts"))
+            if host_paused:
+                log("Deferred, not failed: waiting for rate-limited host(s) " + ", ".join(job["paused_hosts"]))
+            cooldown_deferrals += source_cooldown and not updated and not host_paused
             interruption = job.get("public_search_interruption")
             search_interrupted = bool(job.get("original_alert_withheld") or interruption == "interrupted") and not updated
             totals[stored_status] = totals.get(stored_status, 0) + 1
@@ -2816,14 +2826,14 @@ def process_enrichment_batch(
                 bool(official) and paid_search_budget_deferral(
                     getattr(official, "status", None), getattr(official, "official_url_validation_reason", None)))
             bucket = ("paid_search_deferred" if deferred_by_budget else
-                      "rate_limit_deferred" if source_cooldown else
+                      "rate_limit_deferred" if source_cooldown or host_paused else
                       "genuine_failures" if stored_status in FAILED_STATUSES and not search_interrupted else
                       "other_outcomes")
             accounting[bucket] += 1
             if coverage:
                 if deferred_by_budget:
                     disposition = "pending_paid_search"
-                elif source_cooldown and not updated:
+                elif host_paused or source_cooldown and not updated:
                     disposition = "host_cooldown"
                 elif search_interrupted or (official and official.status == OFFICIAL_SEARCH_DEFERRED):
                     disposition = "provider_deferred"
@@ -2852,8 +2862,13 @@ def process_enrichment_batch(
         processed_count += 1
         processed_record_keys.append(job["record_key"])
 
+        for row in guard.report() if guard is not None else ():
+            if row["host"] not in paused_logged:
+                paused_logged.add(row["host"])
+                log(f"HTTP 429 from {row['host']} ({row['platform']}): {row['pause']}; other hosts continue")
         if rate_limit_guard is not None and rate_limit_guard.stopped:
-            log("Stopping enrichment after excessive rate limiting; completed attempts are saved.")
+            log("Stopping enrichment after excessive rate limiting: different hosts answered HTTP 429 "
+                "close together; completed attempts are saved.")
             break
 
         if (
@@ -2865,7 +2880,14 @@ def process_enrichment_batch(
     cooldown = getattr(client, "linkedin_cooldown", None)
     if cooldown is not None and (cooldown.rate_limited or cooldown.skipped):
         log(cooldown.summary() + f"; jobs deferred without a failed attempt: "
-            f"{totals.get(RATE_LIMIT_DEFERRED, 0)}")
+            f"{cooldown_deferrals}")
+    if guard is not None:
+        from src.workflow_diagnostics import emit_rate_limited_host
+        from src.workflow_observability import observe
+        for line in guard.lines():
+            log(line)
+        for row in guard.report():
+            observe(emit_rate_limited_host, row)
     for source, counts in sorted(source_outcomes.items()):
         log(f"Source recovery outcomes for {source} "
             f"| processed {counts['jobs_processed']} "
@@ -4041,6 +4063,19 @@ def _official_resolution_stage(job, client, search_circuit, stages, deadline):
     return reconcile_resolution_with_registry(job, resolution)
 
 
+def _deferred_for_hosts(job, pauses, trace_stage) -> EnrichmentProcessingResult:
+    """Nothing was established and a paused host is still needed: nothing is saved, so
+    the job keeps its stored state, attempt count and eligibility for a later run."""
+    hosts = job["paused_hosts"] = pauses.needed()
+    pauses.defer(job["record_key"], hosts)
+    trace_stage("paused_hosts", ", ".join(hosts))
+    error = "Deferred, no failed attempt: rate-limited host paused: " + ", ".join(hosts)
+    return EnrichmentProcessingResult(
+        result=replace(existing_description_result(job), status=RATE_LIMIT_DEFERRED, error_message=error),
+        stored_status=RATE_LIMIT_DEFERRED, stored_error=error, identity_validation=None,
+        official_resolution=None, updated=False)
+
+
 def process_enrichment_job(
     job: dict[str, Any],
     client,
@@ -4067,7 +4102,11 @@ def process_enrichment_job(
     job["opened_job_pages"] = []   # (link, result): saved by closed_jobs before anything else
     job.pop("search_skipped_reason", None)
     job["ambiguous_direct_candidates"] = ()   # opened for the search stage below
+    job["paused_hosts"] = ()   # rate-limited hosts this job still waits for
     known_posting = None
+    pauses = guard_of(client)
+    if pauses is not None:
+        pauses.begin_job()
 
     def trace_stage(stage: str, outcome) -> None:
         job["recovery_trace"].append((stage, str(outcome or "inconclusive")))
@@ -4099,6 +4138,9 @@ def process_enrichment_job(
                 or known_posting.result.page_state == "CLOSED"   # a closed job is not searched for
                 or job.get("manual_description_active")
                 or known_posting.official_resolution.status != OFFICIAL_FOUND_VERIFIED):
+            if (pauses is not None and pauses.needed() and not known_posting.updated
+                    and incomplete_description(known_posting.result)):
+                return _deferred_for_hosts(job, pauses, trace_stage)
             return known_posting
     updated = False
     description_complete = False
@@ -4262,6 +4304,15 @@ def process_enrichment_job(
                 stage="validate_enrichment_identity" if validation is not None else "fetch_job_description",
                 validation=validation, reason="ownership company evidence rejected"
                 if status == "resolution_rejected" and validation is not None and validation.accepted else None)
+        if (pauses is not None and status == "blocked" and source_result.http_status == 429
+                and host_of(source_result.final_url) in pauses.needed()):
+            # The answer that paused the host is no more a failed attempt than the
+            # requests it refuses from now on. LinkedIn keeps its own rule.
+            status = RATE_LIMIT_DEFERRED
+            source_result = replace(source_result, status=status)
+        if status == RATE_LIMIT_DEFERRED and pauses is not None:
+            job["paused_hosts"] = pauses.needed()
+            pauses.defer(job["record_key"], job["paused_hosts"])
         if has_link():
             # The link and its evidence stand; the alert may only add the text.
             if applied:
@@ -4310,11 +4361,21 @@ def process_enrichment_job(
             if getattr(outcome, "status", None) in links | {OFFICIAL_AMBIGUOUS, OFFICIAL_SEARCH_DEFERRED}:
                 absorb(outcome)   # anything else is inconclusive: public search follows
 
+    def waiting_for_hosts() -> tuple[str, ...]:
+        """Paused hosts that leave this job's open work unfinished, not unsuccessful."""
+        unfinished = (needs_description and not description_complete) or (lookup_wanted and not has_link())
+        return pauses.needed() if pauses is not None and unfinished else ()
+
+    # A stage that could not ask a paused host is not finished: no later stage
+    # (a paid search, the alert) stands in for it.
+    paused_hosts = direct_paused = waiting_for_hosts()
+
     # Public search. Applicable while the link or the description is incomplete.
     # A staffing agency is never searched for, employer-only work included.
     # A paid search is not spent on a posting whose own page says it is closed.
     from src.closed_jobs import reading
-    search_wanted = bool(lookup_wanted and not agency and not direct_deferred and not objectives_met()
+    search_wanted = bool(lookup_wanted and not agency and not direct_deferred and not paused_hosts
+                         and not objectives_met()
                          and not (source_fetched and reading(job, source_result).state == "CLOSED"))
     if agency and lookup_wanted and not has_link():
         job["search_skipped_reason"] = "staffing_agency_manual_review"
@@ -4332,6 +4393,23 @@ def process_enrichment_job(
             search_ready = True
             job["search_skipped_reason"] = "public_search_not_configured"
         absorb(search_outcome)
+        paused_hosts = waiting_for_hosts()   # a posting that search found, for example
+    if paused_hosts:
+        search_ready = False
+        if not updated and (known_posting is not None or not has_link()):
+            job.pop("ambiguous_direct_candidates", None)
+            job["employer_stages_ran"] = direct_ran
+            return _deferred_for_hosts(job, pauses, trace_stage)
+        # What this run did establish is saved below; the rest stays owed.
+        job["paused_hosts"] = paused_hosts
+        pauses.defer(job["record_key"], paused_hosts)
+        trace_stage("paused_hosts", ", ".join(paused_hosts))
+        if not has_link():
+            official_resolution = OfficialJobResolutionResult(
+                status=OFFICIAL_SEARCH_DEFERRED, official_job_url=None, official_url_source="employer",
+                official_url_resolved_at=datetime.now(timezone.utc), official_url_confidence=None,
+                official_url_validation_reason="rate-limited host paused: " + ", ".join(paused_hosts),
+                resolved_title=None, resolved_company=None, resolved_location=None)
 
     # The original alert URL, last.
     if needs_description and not description_complete and not source_reused and not source_is_company_ats:
@@ -4377,14 +4455,14 @@ def process_enrichment_job(
     if known_candidate_verification is not None and known_candidate_verification.official_resolution is not None:
         absorb(known_candidate_verification.official_resolution)
 
-    if not search_ready and (search_wanted or (
+    if not search_ready and (search_wanted or paused_hosts or (
             direct_interrupted and not objectives_met() and public_search_providers())):
         # Search was reached and is still owed. Record only the free stages that
         # genuinely COMPLETED in this execution; reused stages keep their times.
         # Employer discovery that ran out of its page allowance or deadline
         # stopped early; an ambiguous result must be weighed again with the
         # search evidence; a refused or unanswered source request did not complete.
-        direct_complete = (direct_ran and not direct_interrupted and not job.get("ambiguous_direct_candidates") and not any(
+        direct_complete = (direct_ran and not direct_interrupted and not direct_paused and not job.get("ambiguous_direct_candidates") and not any(
             event.get("reason") == "public_request_budget_exhausted"
             for event in job.get("employer_discovery_trace", [])))
         source_complete = (source_fetched and source_result.http_status is not None

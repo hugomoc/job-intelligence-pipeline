@@ -912,7 +912,7 @@ def test_actual_ui_workflow_roots_correlate_stage_and_ledger(
 
     monkeypatch.setattr(service, "load_daily_enrichment_plan", plan)
     monkeypatch.setattr(service, "score_backlog", score)
-    monkeypatch.setattr("src.actionability.refresh_daily", lambda rows: {"checks": 0})
+    monkeypatch.setattr("src.actionability.refresh_daily", lambda rows, guard=None: {"checks": 0})
     app = AppTest.from_file("streamlit_app.py", default_timeout=30)
     app.session_state["resume_hash"] = RESUME
     app.run()
@@ -954,7 +954,7 @@ def test_actual_ui_failure_saves_outcome_and_does_not_certify_failed_publication
         runnable=0, fresh_description=0, eligible_deferred_retries=0, employer_verification_pending=0,
         recovery_record_keys=(),
     )))
-    monkeypatch.setattr("src.actionability.refresh_daily", lambda rows: {"checks": 0})
+    monkeypatch.setattr("src.actionability.refresh_daily", lambda rows, guard=None: {"checks": 0})
 
     def fail(*args, **kw):
         raise RuntimeError("synthetic local failure")

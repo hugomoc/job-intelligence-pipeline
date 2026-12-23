@@ -1794,6 +1794,26 @@ def _resolve_ats_tier(job, client, deadline, timing):
     return None
 
 
+def _mark_unrelated_leads(job, client, leads, candidates):
+    """A search result whose site does not carry the company's name is a guess at its home page.
+
+    When that site is rate-limited the answered search still stands: deferring the job would
+    pay for the same search in every run.
+    """
+    from src.enrichment.ats.base import company_slug_candidates
+    from src.enrichment.employer_careers import parent_probe_token
+    from src.enrichment.host_pauses import guard_of
+    guard = guard_of(client)
+    if guard is None:
+        return
+    company = discovery_company_name(job)
+    names = [name for name in (*company_slug_candidates(company), parent_probe_token(company)) if name]
+    postings = {hostname(candidate.url) for candidate in candidates}
+    unrelated = {host for host in map(hostname, leads)
+                 if host and host not in postings and not any(name in host for name in names)}
+    guard.optional(unrelated | {"www." + host for host in unrelated})
+
+
 def _resolve_search_stage(job, client, search_circuit, deadline, timing):
     """Public search, the leads it supplies, then the final outcome."""
     from src.enrichment.employer_careers import discover_employer_candidates, excluded_corporate_lead
@@ -1871,6 +1891,7 @@ def _resolve_search_stage(job, client, search_circuit, deadline, timing):
     from src.verified_posting_identity import employer_posting_path_id
     search_postings = [candidate for candidate in candidates
                        if not ats_type_for_url(candidate.url) and employer_posting_path_id(candidate.url)]
+    _mark_unrelated_leads(job, client, corporate_leads, candidates)
     if (corporate_leads or search_postings) and time.monotonic() < deadline:
         for lead in discover_employer_candidates(
                 job, client, deadline=deadline, corporate_leads=corporate_leads, search_postings=search_postings):
