@@ -145,6 +145,29 @@ def closed_sentence(text: str) -> str:
     return ""
 
 
+def saved_text_state(text: str | None) -> PageState:
+    """CLOSED, POSSIBLY_CLOSED or UNKNOWN for a job description saved earlier, as plain text.
+
+    The same phrase list as an opened page. Text keeps no layout, so a notice is about this job
+    near the start or alone on its own line, and only possibly inside a longer paragraph. A list
+    of other jobs, and everything after its heading, is ignored.
+    """
+    position, possibly = 0, _UNKNOWN
+    for line in (text or "").splitlines():
+        line = " ".join(line.split())
+        if _OTHER_JOBS_HEADING.search(line):
+            break
+        if sentence := closed_sentence(line):
+            if position + line.find(sentence) <= _NEAR_TITLE:
+                return PageState(CLOSED, sentence[:300], "near the start")
+            if sentence == line:
+                return PageState(CLOSED, sentence[:300], "own line")
+            if possibly is _UNKNOWN:
+                possibly = PageState(POSSIBLY_CLOSED, sentence[:300], "inside the text")
+        position += len(line) + 1
+    return possibly
+
+
 def _in_other_card(block: Tag, title: Tag | None) -> bool:
     """The text sits in a list entry or card that links to a job of its own."""
     for parent in [block, *block.parents]:

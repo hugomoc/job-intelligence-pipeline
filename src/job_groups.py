@@ -346,6 +346,7 @@ def refresh(*, now=None, force=False):
         initialize(connection)
         closed_jobs.initialize(connection)
         if not force and is_current(connection, now):
+            closed_jobs.read_saved_descriptions(connection, now)
             return None
         stored = _stored(connection)
         pairs = {(a, b): status for a, b, status in connection.execute(
@@ -371,6 +372,7 @@ def refresh(*, now=None, force=False):
         except Exception:
             connection.execute("ROLLBACK")
             raise
+        closed_jobs.read_saved_descriptions(connection, now)
         return found
 
 

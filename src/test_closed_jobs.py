@@ -12,11 +12,11 @@ import pytest
 
 from src import closed_jobs, database, enrich_jobs
 from src.actionability import Settings, refresh
-from src.enrichment.closed_notice import CLOSED, OPEN, POSSIBLY_CLOSED, UNKNOWN, PageState, closed_sentence, page_state
+from src.enrichment.closed_notice import CLOSED, OPEN, POSSIBLY_CLOSED, UNKNOWN, PageState, closed_sentence, page_state, saved_text_state
 from src.enrichment.job_description import extract_job_description_from_html, fetch_job_description
 from src.repositories import recommendation_repository as repo
 from src.test_duplicate_jobs import (  # noqa: F401 (fixtures)
-    NOW, RESUME, act, add, cards, db, isolated_db, jd, jobs_app, scoring_keys, search_keys, snapshot,
+    NOW, OLD, RESUME, act, add, cards, db, isolated_db, jd, jobs_app, scoring_keys, search_keys, snapshot, stored_groups,
 )
 from src.ui.job_copies import closed_note, matches_status
 
@@ -338,11 +338,170 @@ def test_existing_closed_employer_pages_are_taken_over_once(db):  # noqa: F811
     assert state_of("a")["job_closed"]
 
 
+# --- Descriptions saved before pages were checked ----------------------------------------
+
+NOTICE = "No longer accepting applications"
+
+
+def with_notice(key, notice=NOTICE, *, saved_days=4, text="shared", place="top", **fields):
+    """A copy alerted 5 days ago whose saved description, read ``saved_days`` ago, holds a notice."""
+    url = copy_of(key, text=text, **fields)
+    body = jd(text)
+    description = {"top": f"Data Engineer\nNorthwind Health\n{notice}\nReport this job\n{body}",
+                   "own line": f"{body}\n{notice}\nMore about the team",
+                   "inside": f"{body}\nThe team is friendly. {notice} Lunch is provided daily.",
+                   "other jobs": f"{body}\nSimilar jobs\nPayroll Accountant\n{notice}"}[place]
+    with database.get_connection() as connection:
+        connection.execute("UPDATE raw_jobs SET description = ?, description_updated_at = ? WHERE record_key = ?",
+                           [description, NOW - timedelta(days=saved_days), key])
+    return url
+
+
+@pytest.mark.parametrize("place, state, where", [
+    ("top", CLOSED, "near the start"), ("own line", CLOSED, "own line"), ("inside", POSSIBLY_CLOSED, "inside the text"),
+    ("other jobs", UNKNOWN, "")])
+def test_where_a_notice_sits_in_a_saved_description(place, state, where):
+    body = "Build data pipelines with SQL and Python. " * 20
+    text = {"top": f"Data Engineer\nThis job has closed.\n{body}", "own line": f"{body}\n  This job has closed.  \nBenefits",
+            "inside": f"{body}\nWe are a small team. This job has closed. Read on.",
+            "other jobs": f"{body}\nSimilar jobs\nPayroll Accountant\nThis job has closed."}[place]
+    found = saved_text_state(text)
+    assert (found.state, found.where) == (state, where) and bool(found.notice) == (state != UNKNOWN)
+
+
+def test_saved_descriptions_use_the_same_phrase_list():
+    for text in ("If this job is closed, see our other openings.", "This role is closed to agencies.", "", None):
+        assert saved_text_state(text).state == UNKNOWN
+
+
+def test_a_saved_notice_closes_the_job_on_the_day_it_was_saved(db):  # noqa: F811
+    with_notice("a")
+    copy_of("kept", title="Analytics Engineer", text="kept")
+    before = counts(), descriptions()
+    rows = {row["record_key"]: row for row in snapshot()}
+    assert rows["a"]["job_closed"] and rows["a"]["job_closed_at"] == NOW - timedelta(days=4)
+    assert NOTICE in closed_note(rows["a"]) and matches_status(rows["a"], "Closed") and matches_status(rows["kept"], "New")
+    assert scoring_keys() == set() and (counts(), descriptions()) == before
+
+
+def descriptions():
+    with database.get_connection() as connection:
+        return connection.execute("SELECT record_key, description, description_updated_at FROM raw_jobs ORDER BY 1").fetchall()
+
+
+def test_a_saved_notice_inside_a_paragraph_is_only_possibly_closed(db):  # noqa: F811
+    with_notice("a", "This job has closed.", place="inside")
+    (row,) = snapshot()
+    assert closed_note(row) == "Possibly closed" and matches_status(row, "New")
+
+
+def test_a_saved_notice_closes_only_its_copy_while_another_link_is_usable(db):  # noqa: F811
+    with_notice("a")
+    copy_of("b", "builtin")
+    assert not state_of("a")["job_closed"] and state_of("a")["copy_closed"] and not state_of("b")["copy_closed"]
+
+
+def test_a_saved_employer_description_closes_every_copy(db):  # noqa: F811
+    with_notice("a")
+    copy_of("b", "builtin")
+    employer_page("a")
+    with database.get_connection() as connection:
+        connection.execute("UPDATE job_enrichment_attempts SET final_url = official_job_url")
+    assert state_of("b")["job_closed"] and "employer" in state_of("b")["job_closed_note"]
+
+
+@pytest.mark.parametrize("change", [
+    "status = 'resolution_rejected'", "reused_description = true", "final_url = 'https://elsewhere.example/jobs/9'",
+    "final_url = official_job_url, description_hash = 'the text of an earlier page', official_url_status = 'OFFICIAL_NOT_FOUND'"])
+def test_a_text_of_another_page_is_not_evidence_for_the_wrong_link(db, change):  # noqa: F811
+    with_notice("a")
+    employer_page("a")
+    with database.get_connection() as connection:
+        connection.execute(f"UPDATE job_enrichment_attempts SET {change}")
+    state = state_of("a")
+    assert not state["job_closed"] and state["copy_closed"] is False
+
+
+def test_a_saved_description_of_an_unproven_link_is_skipped(db):  # noqa: F811
+    with_notice("a", source="glassdoor")
+    with database.get_connection() as connection:
+        connection.execute("UPDATE raw_jobs SET discovered_at = ? WHERE record_key = 'a'", [OLD["glassdoor"]])
+    assert stored_groups()["a"]["unproven"] and state_of("a") == closed_jobs.DEFAULTS
+
+
+def test_a_text_the_user_pasted_is_skipped(db, monkeypatch):  # noqa: F811
+    from src import description_attachment
+    with_notice("a")
+    monkeypatch.setattr(description_attachment, "active_attachment_record_keys", lambda connection: {"a"})
+    assert state_of("a") == closed_jobs.DEFAULTS
+
+
+def test_applied_wins_over_a_saved_notice(db):  # noqa: F811
+    with_notice("a")
+    act("a", "applied")
+    (row,) = snapshot()
+    assert matches_status(row, "Applied") and not matches_status(row, "Closed")
+
+
+@pytest.mark.parametrize("page, closed", [("open.html", False), ("closed_banner.html", True), ("blocked.html", False)])
+def test_an_alert_after_the_saved_description_gives_one_check_instead(db, page, closed):  # noqa: F811
+    url = with_notice("a", saved_days=6)                # alerted 5 days ago, after the description was saved
+    (row,) = snapshot()
+    assert not row["job_closed"] and matches_status(row, "New") and row["saved_check_due"]
+    _, requests = run_recheck(["a"], {url: page}, recommended=False)
+    assert requests == [url] and state_of("a")["job_closed"] is closed
+    assert run_recheck(["a"], {}, NOW + timedelta(days=3), recommended=False)[1] == []
+
+
+def test_an_alert_for_another_copy_after_the_saved_description_also_prevents_closing(db):  # noqa: F811
+    url = with_notice("a")
+    copy_of("again", url=url, days=1)
+    state = state_of("a")
+    assert not state["job_closed"] and state["saved_check_due"]
+
+
+def test_a_job_with_a_stored_page_check_keeps_it(db):  # noqa: F811
+    url = with_notice("a")
+    copy_of("b", url=url)
+    with database.get_connection() as connection:
+        closed_jobs.record_page(connection, "b", url, PageState(OPEN), now=NOW)
+    assert not state_of("a")["job_closed"]
+
+
+@pytest.mark.parametrize("employer_url, closed", [(EMPLOYER, False), ("", True)])
+def test_only_an_employer_check_that_opened_a_page_counts_as_stored(db, employer_url, closed):  # noqa: F811
+    from src.actionability import SCHEMA
+    with_notice("a")
+    with database.get_connection() as connection:
+        connection.execute(SCHEMA)
+        connection.execute("INSERT INTO job_actionability VALUES ('a', 'UNKNOWN', ?, 'inconclusive', '', ?, '', '{}')",
+                           [NOW.isoformat(), employer_url])
+    assert state_of("a")["job_closed"] is closed
+
+
+def test_saved_descriptions_are_read_only_once(db):  # noqa: F811
+    copy_of("a")
+    assert not state_of("a")["job_closed"]
+    with_notice("later", title="Analytics Engineer", text="later")
+    assert not state_of("later")["job_closed"]
+    with database.get_connection() as connection:
+        assert closed_jobs.read_saved_descriptions(connection) == {} and "" not in closed_jobs.states(connection)
+
+
+def test_not_closed_brings_a_saved_notice_back(db):  # noqa: F811
+    with_notice("a")
+    copy_of("same link", url="https://linkedin.example/jobs/a")
+    snapshot()
+    assert state_of("a")["job_closed"]
+    assert not any(state["job_closed"] for state in closed_jobs.reopen("same link").overlays.values())
+    assert all(matches_status(row, "New") for row in snapshot())
+
+
 # --- 6 and 7: the recheck ----------------------------------------------------------------
 
-def run_recheck(keys, pages, at=NOW, **options):
+def run_recheck(keys, pages, at=NOW, recommended=True, **options):
     jobs = [job for job in repo.prepare_job_display(snapshot()) if job["record_key"] in keys]
-    for job in jobs:
+    for job in jobs if recommended else ():
         job.update(has_current_complete_ai_assessment=True, ai_score=90, recommendation="apply")
     requests = []
     with web(pages, requests) as client, database.get_connection() as connection:

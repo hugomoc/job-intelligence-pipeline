@@ -8,6 +8,7 @@
 - My mark covers every copy. Applied always wins: nothing here writes a status.
 - An inconclusive check never reopens a closed job. A page that shows the job open does.
 - An alert that arrives after the closing asks for a new check.
+- Descriptions saved before pages were checked are read once, for jobs without a stored check.
 
 No record is ever deleted: undoing a mark is stored as ``WITHDRAWN``.
 """
@@ -17,6 +18,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
 
 from src.enrichment.closed_notice import CLOSED, OPEN, POSSIBLY_CLOSED, UNKNOWN, PageState
 
@@ -24,6 +26,8 @@ TABLE = "job_closures"
 MINE = ""                       # page_url of my own mark
 NOT_CLOSED = "NOT_CLOSED"       # I said the job is open although a page says otherwise
 WITHDRAWN = "WITHDRAWN"         # my mark was undone
+SAVED_NOTICE = "SAVED_NOTICE"   # a saved description has a notice, but an alert came later: check once
+SAVED_READ = "SAVED_DESCRIPTIONS_READ"      # the one row without a record: the saved descriptions were read
 RECHECK_AFTER = timedelta(hours=24)
 
 _SCHEMA = f"""CREATE TABLE IF NOT EXISTS {TABLE} (
@@ -38,7 +42,8 @@ _SCHEMA = f"""CREATE TABLE IF NOT EXISTS {TABLE} (
 )"""
 _ROW = ("record_key", "page_url", "final_url", "state", "notice", "state_at", "checked_at")
 DEFAULTS = dict(job_closed=False, job_closed_at=None, job_closed_note=None, job_possibly_closed=False,
-                copy_closed=False, copy_possibly_closed=False, closed_check_due=False, job_page_checked_at=None)
+                copy_closed=False, copy_possibly_closed=False, closed_check_due=False, saved_check_due=False,
+                job_page_checked_at=None)
 
 
 def _now() -> datetime:
@@ -124,10 +129,15 @@ def not_checked(job) -> bool:
 def _rows(connection, record_keys=None):
     if not _exists(connection, TABLE):
         return []
-    where, values = ("", []) if record_keys is None else (
+    where, values = (" WHERE record_key <> ''", []) if record_keys is None else (
         " WHERE record_key IN (SELECT unnest(?::VARCHAR[]))", [list(record_keys)])
     return [dict(zip(_ROW, row)) for row in connection.execute(f"SELECT {', '.join(_ROW)} FROM {TABLE}{where}",
                                                                values).fetchall()]
+
+
+def _columns(connection, table) -> set[str]:
+    return {row[0] for row in connection.execute("SELECT column_name FROM information_schema.columns "
+                                                 "WHERE table_schema = 'main' AND table_name = ?", [table]).fetchall()}
 
 
 def _copies(connection, record_keys) -> dict[str, list[dict]]:
@@ -135,9 +145,7 @@ def _copies(connection, record_keys) -> dict[str, list[dict]]:
     from src import job_groups
     grouped = job_groups.active(connection)
     keys = job_groups.whole_jobs(connection, record_keys)
-    attempts = {row[0] for row in connection.execute(
-        "SELECT column_name FROM information_schema.columns WHERE table_schema = 'main' "
-        "AND table_name = 'job_enrichment_attempts'").fetchall()}
+    attempts = _columns(connection, "job_enrichment_attempts")
     fields = {"official_job_url": "official_job_url", "official_url_status": "official_url_status",
               "verified_posting_key": "verified_posting_key", "verified_posting_key_source": "verified_posting_key_source",
               "verified_posting_key_trust": "verified_posting_key_trust", "resolved_candidate_url": "final_url",
@@ -174,7 +182,7 @@ def _evaluate(copies, rows, now) -> dict[str, dict]:
 
     # What each current link of the job last showed. Rows of a replaced link no longer count.
     seen: dict[str, dict] = {}
-    employer, checks = [], []
+    employer, checks, waiting = [], [], False
     strength = {CLOSED: 2, OPEN: 2, POSSIBLY_CLOSED: 1}     # an inconclusive check never replaces a conclusive one
     for copy in copies:
         unproven = link_key(copy["apply_url"]) if copy["link_unproven"] else None
@@ -184,7 +192,10 @@ def _evaluate(copies, rows, now) -> dict[str, dict]:
             row = dict(row, source=copy["source"], kind=links[copy["record_key"]][row["page_url"]][1])
             if row["kind"] == "employer":
                 employer.append(row)
-            checks.append(row["checked_at"])
+            if row["state"] == SAVED_NOTICE and row["checked_at"] == row["state_at"]:
+                waiting = True                          # the page itself was never checked
+            else:
+                checks.append(row["checked_at"])
             keys = {row["page_url"]}
             # The same posting on the same site, alerted again under another address, and the page it opens.
             for other in copies:
@@ -230,6 +241,7 @@ def _evaluate(copies, rows, now) -> dict[str, dict]:
                       + ([closed_at] if closed_at else []), default=None)
     due = bool(last_closed and alert and alert > last_closed
                and (checked is None or checked < alert or now - checked >= RECHECK_AFTER))
+    waiting = waiting and checked is None and closed_at is None     # one check of the job is enough
     states = {}
     for copy in copies:
         own = set(links[copy["record_key"]])
@@ -237,7 +249,7 @@ def _evaluate(copies, rows, now) -> dict[str, dict]:
             job_closed=closed_at is not None, job_closed_at=closed_at, job_closed_note=note,
             job_possibly_closed=bool(possibly and closed_at is None),
             copy_closed=bool(own and own <= shut), copy_possibly_closed=bool(own & maybe),
-            closed_check_due=due, job_page_checked_at=checked)
+            closed_check_due=due or waiting, saved_check_due=waiting, job_page_checked_at=checked)
     return states
 
 
@@ -325,6 +337,78 @@ def record_enrichment_pages(job, official_resolution=None) -> None:
     with get_connection() as connection:
         for url, (state, final_url) in known.items():
             record_page(connection, job["record_key"], url, state, final_url=final_url)
+
+
+# --- Descriptions saved before pages were checked ----------------------------------------
+
+def _saved_page(copy) -> str | None:
+    """The key of the copy's link that a saved description came from, or None if that is not known."""
+    from src.verified_posting_identity import description_hash
+    links, alert = usable_links(copy), link_key(copy["apply_url"])
+    page = copy["page_url"]
+    if page and copy["description_hash"] and copy["description_hash"] != description_hash(copy["description"]):
+        page = None                                     # the last attempt opened another page
+    if page and link_key(page) in links:
+        return link_key(page)
+    same_site = not page or urlsplit(page).hostname == urlsplit(str(copy["apply_url"] or "")).hostname
+    return alert if alert in links and same_site else None
+
+
+def read_saved_descriptions(connection, now=None) -> dict[str, PageState]:
+    """Once: store the closed notices that descriptions saved earlier already contain.
+
+    Only for jobs without a stored page check, and never from text that may be another job's or
+    that the user pasted. The closing is dated when the description was saved; a later alert
+    asks for one check instead. Descriptions and statuses are not changed.
+    """
+    initialize(connection)
+    if connection.execute(f"SELECT count(*) FROM {TABLE} WHERE record_key = ''").fetchone()[0]:
+        return {}
+    from src.description_attachment import active_attachment_record_keys
+    from src.enrichment.closed_notice import saved_text_state
+    attempts, raw = _columns(connection, "job_enrichment_attempts"), _columns(connection, "raw_jobs")
+    column = lambda name: f"a.{name}" if name in attempts else "NULL"       # noqa: E731
+    saved_at = "r.description_updated_at" if "description_updated_at" in raw else "NULL"
+    pasted, saved = active_attachment_record_keys(connection), {}
+    for key, text, at, *page in connection.execute(
+            f"SELECT r.record_key, r.description, {saved_at}, {column('final_url')}, {column('description_hash')} FROM raw_jobs r"
+            + (" LEFT JOIN job_enrichment_attempts a USING (record_key)" if attempts else "")
+            + " WHERE r.description <> ''"
+            + (f" AND coalesce({column('status')}, '') <> 'resolution_rejected'"
+               f" AND NOT coalesce({column('reused_description')}, false)" if attempts else "")).fetchall():
+        if key not in pasted and (state := saved_text_state(text)).state != UNKNOWN:
+            saved[key] = dict(zip(("page_url", "description_hash"), page), description=text, saved_at=_utc(at), notice=state)
+    checked = {row["record_key"] for row in _rows(connection) if row["page_url"] != MINE}
+    if _exists(connection, "job_actionability"):
+        # Without an employer link that check opened no page.
+        checked |= {key for key, in connection.execute(
+            "SELECT record_key FROM job_actionability WHERE actionability_official_url <> ''").fetchall()}
+    found, rows = {}, []
+    for copies in (_copies(connection, saved) if saved else {}).values():
+        if any(copy["record_key"] in checked for copy in copies):
+            continue
+        alert = max((_utc(copy["alert_at"]) for copy in copies if copy["alert_at"]), default=None)
+        for copy in copies:
+            entry = saved.get(copy["record_key"])
+            if entry is None or copy["link_unproven"] or not (page := _saved_page(copy | entry)):
+                continue
+            state, at = entry["notice"], entry["saved_at"]
+            if at is None or alert and alert > at:
+                state = PageState(SAVED_NOTICE, state.notice, state.where)
+            at = at or alert or now or _now()
+            found[copy["record_key"]] = state
+            rows.append((copy["record_key"], page, None, state.state, state.notice, at, at))
+    now = now or _now()
+    connection.execute("BEGIN TRANSACTION")
+    try:
+        for row in rows:
+            _write(connection, *row)
+        _write(connection, "", MINE, None, SAVED_READ, "", now, now)
+        connection.execute("COMMIT")
+    except Exception:
+        connection.execute("ROLLBACK")
+        raise
+    return found
 
 
 # --- My own mark -----------------------------------------------------------------------

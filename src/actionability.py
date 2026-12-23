@@ -442,7 +442,8 @@ def refresh(jobs,connection,client,config=None,now=None):
     closed_jobs.attach(connection, [copy for job in jobs for copy in (job, *job.get('job_copies', ()))])
     metrics={s:0 for s in STATUSES};metrics.update(candidates=0,checks=0,cache_hits=0,blocked=0,network=0,moved_to_needs_review=0,removed_from_recommended=0,exclusion_preserved=0,deferred=0,missing_key=0,
                                              job_site_checks=0,closed=0,possibly_closed=0,not_checked=0)
-    targets=[j for j in jobs if is_fit_recommended(j) or closed_jobs.is_closed(j) and j.get('closed_check_due')]
+    targets=[j for j in jobs if is_fit_recommended(j) or closed_jobs.is_closed(j) and j.get('closed_check_due')
+             or j.get('saved_check_due') and str(j.get('application_status') or 'new') == 'new']
     def priority(job):
         try: score=float(job.get('ai_score') or 0)
         except (TypeError,ValueError): score=0
