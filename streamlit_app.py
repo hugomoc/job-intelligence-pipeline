@@ -47,7 +47,7 @@ from src.ui.job_recommendation_service import (
     prepare_resume_upload,
     process_resume_upload,
 )
-from src import closed_jobs
+from src import closed_jobs, run_summary
 from src.ui.job_copies import (LINK_WARNING, applied_note, closed_note, job_sources, matches_status, render_copies, render_repeats,
     render_waiting, split_jobs)
 from src.ui.job_links import select_job_open_target
@@ -810,7 +810,7 @@ with st.sidebar:
         help="Shares the daily queue with fresh work. Seven-day cooldowns and identity checks remain enforced.",
     )
     enrichment_search_budget = st.number_input(
-        "Maximum search provider requests", min_value=0, max_value=100,
+        "Maximum search provider requests", min_value=0, max_value=400,
         value=25, step=1,
         help="Hard limit per workflow, including failed and fallback searches. ATS/page fetches are separate.",
     )
@@ -1167,6 +1167,9 @@ if enrich_descriptions_clicked or (run_daily_clicked and ingestion_succeeded):
             actionability_requested = True
             if enrichment_result.jobs_processed:
                 invalidate_data(st.session_state, "enrichment changed metadata")
+            if getattr(enrichment_result, "run_summary", None) is not None:
+                run_summary.render(st, enrichment_result.run_summary.data)
+                st.markdown("**Details**")
             st.write(f"Jobs selected: {enrichment_result.jobs_selected}")
             st.write(f"Jobs processed: {enrichment_result.jobs_processed}")
             st.write(
@@ -1380,6 +1383,8 @@ with jobs_tab:
                         with bind(observed_workflow):
                             actionability_metrics = stage("actionability")(refresh_daily)(
                                 activity_jobs, guard=getattr(enrichment_result, "rate_limit_guard", None))
+                    if getattr(enrichment_result, "run_summary", None) is not None:
+                        enrichment_result.run_summary.add_posting_checks()
                     if actionability_metrics["checks"] or actionability_metrics.get("job_site_checks"):
                         actionability_saved(st.session_state)
                         all_jobs = display_snapshot(st.session_state)
@@ -1874,6 +1879,16 @@ with pending_verification_tab:
 
 
 with operations_tab:
+    with preserve_workflow_on_error():
+        st.subheader("Run summary")
+        saved_runs = run_summary.saved_runs()
+        if saved_runs:
+            chosen_run = st.selectbox("Run", range(len(saved_runs)), key="run-summary-choice",
+                                      format_func=lambda index: run_summary.run_label(saved_runs[index]))
+            run_summary.render(st, saved_runs[chosen_run or 0])
+        else:
+            st.caption("No run has been saved yet.")
+
     if not st.session_state["show_saved_jobs"]:
         st.info("Choose Show saved jobs to load pipeline diagnostics.")
     else:

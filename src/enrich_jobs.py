@@ -34,7 +34,7 @@ from src.enrichment.job_description import (
     fetch_job_description,
     is_unsafe_linkedin_posting_redirect,
 )
-from src.enrichment.host_pauses import RateLimitGuard, guard_of, host_of
+from src.enrichment.host_pauses import RateLimitGuard, WorkDeadline, guard_of, host_of
 from src.enrichment.rate_limit_cooldown import RATE_LIMIT_DEFERRED
 from src.enrichment.job_identity import (
     JobIdentityValidation,
@@ -2792,6 +2792,8 @@ def process_enrichment_batch(
             # Do not retry the rejected result under a fetch-error disguise.
             totals["persistence_error"] += 1
             accounting["persistence_errors"] += 1
+            if guard is not None:
+                guard.put_off["persistence_error"] += 1
             if coverage:
                 coverage.record(job, "persistence_error", client.search_request_budget)
             if stored_status == "fetch_error":
@@ -2830,7 +2832,10 @@ def process_enrichment_batch(
             elif job.get("skipped_guesses"):
                 log("Not deferred: went on without rate-limited board(s) that were only a guess: "
                     + ", ".join(job["skipped_guesses"]))
-            cooldown_deferrals += source_cooldown and not updated and not host_paused
+            if source_cooldown and not updated and not host_paused:
+                cooldown_deferrals += 1
+                if guard is not None:
+                    guard.defer_linkedin(job["record_key"])
             interruption = job.get("public_search_interruption")
             search_interrupted = bool(job.get("original_alert_withheld") or interruption == "interrupted") and not updated
             totals[stored_status] = totals.get(stored_status, 0) + 1
@@ -2843,6 +2848,16 @@ def process_enrichment_batch(
                       "genuine_failures" if stored_status in FAILED_STATUSES and not search_interrupted else
                       "other_outcomes")
             accounting[bucket] += 1
+            if guard is not None:
+                guard.descriptions[source] += int(updated)
+                if has_established_link(official):
+                    from src.run_summary import board_name
+                    # An unverified match has no official link yet; its page is where it was read.
+                    page = getattr(official, "description_result", None)
+                    guard.boards[board_name(official.official_job_url or getattr(page, "final_url", None)
+                                            or getattr(page, "requested_url", None))] += 1
+                guard.put_off[{"paid_search_deferred": "pending_paid_search",
+                               "rate_limit_deferred": "host_cooldown"}.get(bucket, "")] += 1
             if coverage:
                 if deferred_by_budget:
                     disposition = "pending_paid_search"
@@ -2875,6 +2890,8 @@ def process_enrichment_batch(
                 f"updated: {'yes' if updated else 'no'}"
             )
         processed_count += 1
+        if guard is not None:
+            guard.jobs_processed += 1
         processed_record_keys.append(job["record_key"])
 
         for row in guard.report() if guard is not None else ():
@@ -4210,7 +4227,9 @@ def process_enrichment_job(
     # approved route: own listings, then the alert, then manual review (no search).
     agency = is_staffing_agency(job.get("company_name"))
     job["retrieval_order"] = "staffing_agency" if agency else "direct_employer"
-    official_deadline = time.monotonic() + OFFICIAL_RESOLUTION_BUDGET_SECONDS
+    guard = guard_of(client)
+    official_deadline = (time.monotonic() + OFFICIAL_RESOLUTION_BUDGET_SECONDS if guard is None else
+                         WorkDeadline(OFFICIAL_RESOLUTION_BUDGET_SECONDS, guard))
     apply_url = str(job.get("apply_url") or "")
     links = {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}
     lookup_allowed = job.get("needs_official_resolution") is not False

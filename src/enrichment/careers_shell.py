@@ -6,6 +6,8 @@ from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
+from src.enrichment.host_pauses import SPACING_SECONDS, guard_of
+
 _GREENHOUSE_BOARD = re.compile(
     r"https://(?:job-)?boards(\.eu)?\.greenhouse\.io/([A-Za-z0-9_-]+)/?"
 )
@@ -58,7 +60,9 @@ def _render_board(html, root_url, module, entry, pages):
     else:
         return None
 
-    stop_at = min(time.monotonic() + _RENDER_SECONDS, pages.deadline or float('inf'))
+    # The page's second script can wait for the one-second spacing between requests.
+    spacing = SPACING_SECONDS if guard_of(pages.client) is not None else 0
+    stop_at = float(min(time.monotonic() + _RENDER_SECONDS + spacing, pages.deadline or float('inf')))
     try:
         snapshot = asyncio.run(_render_shell(html, root_url, module, entry, pages, stop_at))
     except (Error, TimeoutError):

@@ -919,6 +919,9 @@ def fetch_candidate_description(
         # The page already said that this job is closed: nothing is left to render.
         return _with(result, browser_fallback="skipped: the page says the job is closed")
 
+    from src.enrichment.host_pauses import guard_of, host_of
+    if (guard := guard_of(client)) is not None:
+        guard.space(host_of(candidate.url))     # the browser asks the site that just answered
     dynamic_result = keep_page_state(fetch_dynamic_job_description(
         candidate.url
     ), result)
