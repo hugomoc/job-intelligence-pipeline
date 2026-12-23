@@ -64,7 +64,7 @@ from src.ui.job_visibility import (
     filter_jobs_by_review_filter,
 )
 from src.ui.pagination import PAGE_SIZE_OPTIONS, paginate_items
-from src.ui import bulk_remove
+from src.ui import bulk_remove, job_search
 from src.ui.pending_verification import description_evidence_label
 from src.ui.job_visibility import is_employer_verified
 from src.description_attachment import (
@@ -1419,6 +1419,8 @@ with jobs_tab:
         if job_date is not None
     ]
 
+    search_text = st.text_input("Search", key="jobs-search", placeholder="Company or title",
+                                help="Finds jobs with every word you type in the company or title, on every page.")
     filter_cols = st.columns([1.4, 1.8, 1.8, 1.3, 1.3, 1])
 
     with filter_cols[0]:
@@ -1590,10 +1592,12 @@ with jobs_tab:
         start_date = selected_dates
         end_date = selected_dates
 
-    filtered_jobs = all_jobs
+    filtered_jobs = job_search.search_jobs(all_jobs, search_text)
+    search_steps = [(None, filtered_jobs)]      # what each filter left, to say where other matches are
 
     if status_filter != "All":
         filtered_jobs = [job for job in filtered_jobs if matches_status(job, status_filter)]
+    search_steps.append(("Status", filtered_jobs))
 
     if source_filter != "All":
         filtered_jobs = [
@@ -1601,6 +1605,7 @@ with jobs_tab:
             for job in filtered_jobs
             if source_filter in job_sources(job)
         ]
+    search_steps.append(("Source", filtered_jobs))
 
     if city_filter != "All":
         filtered_jobs = [
@@ -1608,6 +1613,7 @@ with jobs_tab:
             for job in filtered_jobs
             if get_city(job.get("location")) == city_filter
         ]
+    search_steps.append(("City", filtered_jobs))
 
     if start_date and end_date:
         from src.ui.job_copies import any_copy_in_range
@@ -1618,6 +1624,7 @@ with jobs_tab:
                 any_copy_in_range(job, start_date, end_date)
             )
         ]
+    search_steps.append(("the dates", filtered_jobs))
 
     if scored_filter == "Scored":
         filtered_jobs = [
@@ -1631,6 +1638,7 @@ with jobs_tab:
             for job in filtered_jobs
             if job.get("ai_score") is None
         ]
+    search_steps.append(("AI score", filtered_jobs))
 
     if recommendation_filter == "Not scored":
         filtered_jobs = [
@@ -1644,6 +1652,7 @@ with jobs_tab:
             for job in filtered_jobs
             if STATUS_LABELS.get(effective_recommendation(job)) == recommendation_filter
         ]
+    search_steps.append(("Recommendation", filtered_jobs))
 
     if fit_priority_filter != "All":
         filtered_jobs = [
@@ -1651,6 +1660,7 @@ with jobs_tab:
             for job in filtered_jobs
             if fit_priority_label(job) == fit_priority_filter
         ]
+    search_steps.append(("Fit / priority", filtered_jobs))
 
     if description_state_filter != "All":
         filtered_jobs = [
@@ -1661,6 +1671,7 @@ with jobs_tab:
             )
             == description_state_filter
         ]
+    search_steps.append(("Description", filtered_jobs))
 
     selected_title_categories = {
         category
@@ -1673,6 +1684,7 @@ with jobs_tab:
         for job in filtered_jobs
         if matches_title_categories(job, selected_title_categories)
     ]
+    search_steps.append(("Title fit", filtered_jobs))
 
     pre_review_visibility_jobs = filtered_jobs
     review_bucket_counts = count_job_review_buckets(
@@ -1682,6 +1694,12 @@ with jobs_tab:
         pre_review_visibility_jobs,
         review_visibility_filter, evaluation=review_evaluation,
     )
+    search_steps.append(("Review view", filtered_jobs))
+    if search_text.strip():
+        elsewhere = job_search.hidden_note(
+            search_steps, job_search.search_jobs(waiting_jobs, search_text),
+            job_search.search_jobs(archived_jobs, search_text), evaluation=review_evaluation)
+        st.caption(f"{len(filtered_jobs)} found here" + (f"; {elsewhere}." if elsewhere else "; no other matches."))
 
     visible_applied_count = sum(
         1
@@ -1737,6 +1755,7 @@ with jobs_tab:
         fit_priority_filter,
         description_state_filter,
         tuple(selected_title_fits),
+        search_text.strip(),
     )
 
     if st.session_state.get(JOBS_FILTER_STATE_KEY) != pagination_filter_state:

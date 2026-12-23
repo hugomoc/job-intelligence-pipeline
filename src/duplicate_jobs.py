@@ -26,8 +26,10 @@ from src.enrichment.job_identity import (
 from src.enrichment.staffing_agencies import is_staffing_agency
 from src.job_title_filter import normalize_job_title
 from src.similar_role_history import (
-    _AUTHORITY_STATES, _COUNTRY_NAMES, _UNKNOWN, _disjoint_evidence, _group_facts, normalize_label, stated_residency,
+    _AUTHORITY_STATES, _COUNTRY_NAMES, _MODE_DECLARATION, _UNKNOWN, _disjoint_evidence, _group_facts, normalize_label,
+    stated_residency,
 )
+from src.residency_eligibility import INELIGIBLE
 
 URL, DESCRIPTION, TITLE = "url", "jd", "title"
 
@@ -35,6 +37,7 @@ URL, DESCRIPTION, TITLE = "url", "jd", "title"
 SAME_DESCRIPTION = 0.70            # equal title words: share of the shorter text found in the other
 SAME_DESCRIPTION_OTHER_TITLE = 0.90  # one title adds words to the other
 NEARLY_IDENTICAL = 0.97            # required when the titles differ in seniority or level
+SAME_REMOTE_JOB = 0.90             # one remote job posted for several US states (user decision, December 23)
 DIFFERENT_DESCRIPTION = 0.50       # below this, no third copy can join the two postings
 MINIMUM_DESCRIPTION_PHRASES = 60   # four-word phrases left after cleaning
 TITLE_WINDOW = timedelta(days=60)
@@ -466,6 +469,8 @@ class Matcher:
                         if pair not in self.removed}
         self._prepare_descriptions()
         self._similarity = {}
+        self._office = {}
+        self.remote_jobs = defaultdict(set)      # posting -> postings that are the same remote job in other states
 
     def _prepare_descriptions(self):
         """Clean only descriptions that can be compared with another posting's."""
@@ -525,6 +530,12 @@ class Matcher:
             return False
         return not any(_same_region(a, b) for a in stated(left) for b in stated(right))
 
+    def _residency_of(self, posting: Posting) -> set[str]:
+        if posting.group not in self._stated_residency:
+            self._stated_residency[posting.group] = stated_residency(
+                [copy.observation for copy in posting.copies], self.residency)
+        return self._stated_residency[posting.group]
+
     def _different_residency(self, left: Posting, right: Posting) -> bool:
         if self.residency is None:
             return False
@@ -532,12 +543,9 @@ class Matcher:
         # Texts take longest, so a posting without one that states nothing settles it first.
         for posting in sorted((left, right), key=lambda item: sum(len(copy.observation.description or "")
                                                                   for copy in item.copies)):
-            if posting.group not in self._stated_residency:
-                self._stated_residency[posting.group] = stated_residency(
-                    [copy.observation for copy in posting.copies], self.residency)
-            if not self._stated_residency[posting.group]:
+            if not self._residency_of(posting):
                 return False
-            stated.append(self._stated_residency[posting.group])
+            stated.append(self._residency_of(posting))
         return stated[0].isdisjoint(stated[1])
 
     def _described(self, posting):
@@ -637,11 +645,84 @@ class Matcher:
         return (frozenset((left.group, right.group)) in self.separated or self.different_requisitions(left, right)
                 or self._different_official_place(left, right) or self._different_residency(left, right))
 
-    def _contradict(self, left: Posting, right: Posting) -> bool:
-        """Two members that can never be in one job, even through a third copy."""
-        if self._blocked(left, right) or not self._comparable(left, right):
+    # One remote job posted for several US states
+
+    def _says_office(self, posting: Posting) -> bool:
+        """Any of its locations, titles or descriptions says hybrid or on-site."""
+        if posting.group not in self._office:
+            self._office[posting.group] = any(
+                copy.place.office or _OFFICE.search(unescape(copy.observation.title or ""))
+                or any(_OFFICE.search(match[1]) for match in _MODE_DECLARATION.finditer(copy.observation.description or ""))
+                for copy in posting.copies) or any(place(location).office for location in posting.facts.locations)
+        return self._office[posting.group]
+
+    @staticmethod
+    def _states(copies) -> set[str]:
+        return {state for copy in copies for _, state in copy.place.options if state}
+
+    def _same_company_and_title(self, a: Copy, b: Copy) -> bool:
+        """The whole title counts: one naming its state or city is an opening for that place."""
+        return (self._relation(a.company, b.company) == "same"
+                and same_title(title_words(a.observation.title), title_words(b.observation.title)))
+
+    def _different_remote_job(self, left: Posting, right: Posting) -> bool:
+        """``_blocked`` for copies in different states, where the states themselves may differ.
+
+        A copy closed to the candidate's state never joins one that is not, so it cannot hide it.
+        """
+        if (frozenset((left.group, right.group)) in self.separated or self.different_requisitions(left, right)
+                or self._says_office(left) or self._says_office(right)):
             return True
+        for posting in (left, right):
+            if any(where.countries and "us" not in where.countries for where in map(place, posting.facts.locations)):
+                return True
+        return self.residency is not None and (self._different_residency(left, right) or (
+            (INELIGIBLE in self._residency_of(left)) != (INELIGIBLE in self._residency_of(right))))
+
+    def _one_remote_job(self, left: Posting, right: Posting) -> Match | None:
+        """Both clearly remote, in different US states, with the same company, title words and text."""
+        best = None
+        for a in self._described(left):
+            for b in self._described(right):
+                states = self._states([a]), self._states([b])
+                if (not (a.place.remote and b.place.remote and all(states)) or states[0] & states[1]
+                        or (a.place.countries | b.place.countries) != {"us"}
+                        or not self._same_company_and_title(a, b)):
+                    continue
+                score = self._same_text(left, a, right, b)
+                if score >= SAME_REMOTE_JOB and (best is None or score > best[0]):
+                    best = (score, a, b, states)
+        if best is None or self._different_remote_job(left, right):
+            return None
+        score, a, b, states = best
+        where = " and ".join(", ".join(sorted(found)).upper() for found in states)
+        return Match(a.observation.key, b.observation.key, DESCRIPTION, score,
+                     f"{round(score * 100)}% of the description is the same, remote in {where}",
+                     company_pair(a.company, b.company) if a.company != b.company else None)
+
+    def _remote_through_others(self, left: Posting, right: Posting, together) -> bool:
+        """Copies in different places that belong to one remote job.
+
+        Their own texts show it, or other members of the job in those two states do.
+        """
+        if self._different_remote_job(left, right) or not self._comparable(left, right):
+            return False
+        score = self.description_score(left, right)
+        if score is not None and score < SAME_REMOTE_JOB:
+            return False
+        if score is not None and any(a.place.remote and b.place.remote and self._same_company_and_title(a, b)
+                                     for a in left.copies for b in right.copies):
+            return True
+        here, there = self._states(left.copies), self._states(right.copies)
+        members = {posting.group: self._states(posting.copies) for posting in together}
+        return any(here & members[a] and there & members[b]
+                   for a in members for b in self.remote_jobs[a] if b in members)
+
+    def _contradict(self, left: Posting, right: Posting, together=()) -> bool:
+        """Two members that can never be in one job, even through a third copy."""
         if not any(compatible_place(a.place, b.place) for a in left.copies for b in right.copies):
+            return not self._remote_through_others(left, right, together)
+        if self._blocked(left, right) or not self._comparable(left, right):
             return True
         score = self.description_score(left, right)
         return score is not None and score < DIFFERENT_DESCRIPTION
@@ -671,12 +752,17 @@ class Matcher:
     def run(self) -> Result:
         result = Result()
         candidates = list(self._pairs())
-        by_text, by_title = [], []
+        by_text, by_state, by_title = [], [], []
         for left, right in candidates:
             if not (left.phrases and right.phrases):
                 continue
             match = self.by_description(left, right)
             other_city = None if match else self.by_description(left, right, other_city=True)
+            if other_city and (remote := self._one_remote_job(left, right)):
+                self.remote_jobs[left.group].add(right.group)
+                self.remote_jobs[right.group].add(left.group)
+                by_state.append((-remote.similarity, left.group, right.group, remote))
+                continue
             if not (match or other_city) or self._blocked(left, right):
                 continue
             if match:
@@ -698,7 +784,8 @@ class Matcher:
                 return True
             if match.reason == TITLE and self._title_match_expired(members[a] + members[b]):
                 return False
-            if any(self._contradict(x, y) for x in members[a] for y in members[b]):
+            together = members[a] + members[b]
+            if any(self._contradict(x, y, together) for x in members[a] for y in members[b]):
                 return False
             if (self.postings[b].first, b) < (self.postings[a].first, a):
                 a, b = b, a
@@ -712,6 +799,9 @@ class Matcher:
                 # A description confirmed the two names. Pairs are never chained.
                 self.confirmed.add(match.companies)
                 result.company_pairs.setdefault(match.companies, match)
+        # After the text matches in one place, so none of those changes.
+        for _, left, right, match in sorted(by_state, key=lambda item: item[:3]):
+            join(left, right, match)
         for left, right in candidates:
             if (found := self.by_title(left, right)) and not self._blocked(left, right):
                 match, gap = found
