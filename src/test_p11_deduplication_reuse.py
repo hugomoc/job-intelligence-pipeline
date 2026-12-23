@@ -240,6 +240,7 @@ def test_fail_first_handled_posting_reappearance_stays_handled(isolated_db, stat
     assert not [job for job in displayed.values() if job["application_status"] == "new"]
 
 
+@pytest.mark.grouping_off
 def test_fail_first_conflicting_actions_on_an_anchored_group_stay_visible(anchored):
     repo.update_application_status("verified", "applied")
     repo.update_application_status("copy", "removed")
@@ -583,6 +584,7 @@ def test_r3_matched_only_postings_with_any_different_component_stay_separate(iso
     assert effective_actions()["arrival"] == "new" and len(cards()) == 2
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize("url", ["https://careers.junipervale.example/jobs/1990",
                                  "https://careers.junipervale.example/job?gh_jid=101"], ids=["own-site", "job-parameter"])
 def test_r3_a_matched_row_on_a_non_ats_url_establishes_no_shared_identity(isolated_db, url):
@@ -622,6 +624,7 @@ def raw_and_attempt_rows():
                 connection.execute("SELECT * FROM job_enrichment_attempts ORDER BY record_key").fetchall())
 
 
+@pytest.mark.grouping_off
 def test_fail_first_r3_one_requisition_is_one_card_and_one_status_and_stays_unverified(one_requisition):
     registry_before, rows_before = registry_rows(), raw_and_attempt_rows()
     found = groups()
@@ -640,6 +643,7 @@ def test_fail_first_r3_one_requisition_is_one_card_and_one_status_and_stays_unve
     assert stored_actions() == {"bebee-b": "removed"}
 
 
+@pytest.mark.grouping_off
 def test_fail_first_r3_one_requisition_uses_one_slot_in_every_queue(one_requisition):
     from src.ui.daily_workflow_service import load_daily_enrichment_plan
     selected, _ = load_daily_enrichment_plan(limit=None, resume_hash=RESUME)
@@ -651,6 +655,7 @@ def test_fail_first_r3_one_requisition_uses_one_slot_in_every_queue(one_requisit
     assert not ONE_POSTING & {job["record_key"] for job in screening_queue()}
 
 
+@pytest.mark.grouping_off
 def test_fail_first_r3_one_assessment_serves_the_requisition(one_requisition):
     """The two redundant assessments of the WD-40 case are refused before any provider."""
     saved = store_assessment("linkedin")

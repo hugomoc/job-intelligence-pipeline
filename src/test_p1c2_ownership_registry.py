@@ -8,6 +8,7 @@ databases, mocked HTTP and an injected clock only.
 """
 from __future__ import annotations
 
+import pytest
 import json
 import unittest
 from dataclasses import replace
@@ -192,6 +193,7 @@ class AdmissionTests(RegistryCase):
                    for e in job["employer_discovery_trace"] if e.get("reason") == "corporate_brand_confirmed"]
         self.assertEqual(reasons, ["root_not_independent"])
 
+    @pytest.mark.grouping_off
     def test_matched_and_legacy_records_cannot_seed_the_registry(self):
         def scenario():
             insert_raw_job("legacy", source="linkedin", title=TITLE, company_name=COMPANY, description=LONG_JD,
@@ -228,6 +230,7 @@ class AdmissionTests(RegistryCase):
 
 # --------------------------------------------------------------------- D3 authority
 class AuthorityTests(RegistryCase):
+    @pytest.mark.grouping_off
     def test_unexpired_entry_authorizes_without_refetching_the_chain(self):
         def scenario():
             first = self.admit_genuine()
@@ -250,6 +253,7 @@ class AuthorityTests(RegistryCase):
             self.assertNotEqual(row("wrong").get("official_url_status"), VERIFIED)
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_another_tenant_with_the_same_posting_id_gets_no_authority(self):
         def scenario():
             self.admit_genuine()
@@ -285,6 +289,7 @@ class LifecycleTests(RegistryCase):
             self.assertFalse(registry.is_authoritative(entry, T0 + timedelta(days=30)))
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_reading_and_reuse_never_extend_validity(self):
         def scenario():
             self.admit_genuine()
@@ -301,6 +306,7 @@ class LifecycleTests(RegistryCase):
                 self.assertEqual(after[field], before[field], field)
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_successful_revalidation_records_the_new_confirmation(self):
         def scenario():
             self.admit_genuine()
@@ -315,6 +321,7 @@ class LifecycleTests(RegistryCase):
             self.assertEqual(row("revalidate")["official_url_status"], VERIFIED)
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_contradiction_invalidates_the_entry(self):
         def scenario():
             self.admit_genuine()
@@ -326,6 +333,7 @@ class LifecycleTests(RegistryCase):
             self.assertNotEqual(row("contra")["official_url_status"], VERIFIED)
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_published_destination_change_is_a_contradiction(self):
         def scenario():
             self.admit_genuine()
@@ -338,6 +346,7 @@ class LifecycleTests(RegistryCase):
                              ("contradicted", "published_destination_changed"))
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_failed_revalidation_does_not_revive_or_extend(self):
         def scenario():
             self.admit_genuine()
@@ -352,6 +361,7 @@ class LifecycleTests(RegistryCase):
             self.assertNotEqual(row("down")["official_url_status"], VERIFIED)
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_policy_version_mismatch_grants_no_authority(self):
         def scenario():
             self.admit_genuine()
@@ -364,6 +374,7 @@ class LifecycleTests(RegistryCase):
             self.assertIn(ROOT, requests)
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_cache_cannot_outlive_registry_authority(self):
         def scenario():
             self.admit_genuine()                     # fresh chain: in-process cache holds this proof
@@ -380,6 +391,7 @@ class LifecycleTests(RegistryCase):
             self.assertTrue(entry_ids)
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_registry_proof_expires_mid_process_without_cache_extension(self):
         def scenario():
             self.admit_genuine()
@@ -419,6 +431,7 @@ class SaveTimeRegistryTests(RegistryCase):
                                                    description_update=update if update is not None else result,
                                                    description_update_trusted=trusted)
 
+    @pytest.mark.grouping_off
     def test_genuine_registry_claim_saves_with_the_ownership_label(self):
         def scenario():
             self.admit_genuine()
@@ -428,6 +441,7 @@ class SaveTimeRegistryTests(RegistryCase):
                              (VERIFIED, VERIFIED_KEY_SOURCE_EMPLOYER_OWNERSHIP))
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_entry_expired_or_contradicted_before_save_is_refused(self):
         def scenario():
             self.admit_genuine()
@@ -444,6 +458,7 @@ class SaveTimeRegistryTests(RegistryCase):
             self.assertEqual(description("late") + description("contra"), "")
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_fabricated_caller_metadata_cannot_authorize(self):
         def scenario():
             self.admit_genuine()
@@ -466,6 +481,7 @@ class SaveTimeRegistryTests(RegistryCase):
                 self.clock.now = T0
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_registry_cannot_authorize_another_postings_description(self):
         def scenario():
             self.admit_genuine()
@@ -480,6 +496,7 @@ class SaveTimeRegistryTests(RegistryCase):
             self.assertNotIn("P1C2-OTHER-TENANT", description("victim"))
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_registry_claim_for_another_posting_of_the_tenant_is_refused(self):
         def scenario():
             self.admit_genuine()
@@ -490,6 +507,7 @@ class SaveTimeRegistryTests(RegistryCase):
                 self.save("other-post", result, validation, resolution)
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_registry_verified_text_cannot_supersede_a_paste_unless_covered(self):
         from src import description_attachment as attach
         def scenario():
@@ -604,6 +622,7 @@ class AliasTests(RegistryCase):
         self.run_batch(key, pages, search=[GH_OTHER_TENANT])
         return row(key)
 
+    @pytest.mark.grouping_off
     def test_independently_evidenced_alias_is_accepted(self):
         def scenario():
             self.admit_with_names(legalName=self.LEGAL, alternateName=[self.TRADING])
@@ -615,6 +634,7 @@ class AliasTests(RegistryCase):
                 self.assertGreaterEqual(len(description(key).split()), 80)
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_unsupported_and_fuzzy_aliases_are_rejected(self):
         def scenario():
             self.admit_with_names(legalName=self.LEGAL)
@@ -625,6 +645,7 @@ class AliasTests(RegistryCase):
                 self.assertEqual(description(key), "", reported)
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_dissimilar_independent_alias_satisfies_identity_company_component(self):
         # Approved policy 7A (review correction): an exact, independently
         # established alias satisfies the company component of identity
@@ -638,6 +659,7 @@ class AliasTests(RegistryCase):
             self.assertIsNone(saved.get("official_job_url"))
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_alias_without_authoritative_source_entry_is_rejected(self):
         def scenario():
             self.admit_with_names(alternateName=[self.TRADING])
@@ -669,6 +691,7 @@ class AliasTests(RegistryCase):
 
 # --------------------------------------------------------------------- history and schema
 class HistoryAndSchemaTests(RegistryCase):
+    @pytest.mark.grouping_off
     def test_historical_records_remain_unchanged(self):
         def scenario():
             insert_raw_job("legacy", source="linkedin", title=TITLE, company_name=COMPANY, description=LONG_JD,
@@ -702,6 +725,7 @@ class HistoryAndSchemaTests(RegistryCase):
 
 # --------------------------------------------------------------------- request counts
 class RequestCountTests(RegistryCase):
+    @pytest.mark.grouping_off
     def test_request_counts(self):
         counts = {}
         def scenario():

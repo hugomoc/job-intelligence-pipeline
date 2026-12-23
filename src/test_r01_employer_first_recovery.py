@@ -980,6 +980,7 @@ def test_r2_combined_resolver_call_keeps_ambiguity_apart_from_search_completion(
             assert resolver.public_search_concluded(this, found) is finished
 
 
+@pytest.mark.grouping_off
 def test_r2_unfinished_search_label_names_the_reason(monkeypatch):
     with recovery(monkeypatch, [alert_job("https://www.ziprecruiter.com/km/AAsynthetic", 1),
                                 alert_job("https://www.ziprecruiter.com/km/AAsynthetic2", 2, company="Acme Analytics 2")]):
@@ -1318,6 +1319,7 @@ def two_alerts(**second):
     return [alert_job(ALERT, 1), alert_job("https://alerts.jobfeed-two.test/view/9", 2, source="glassdoor", **second)]
 
 
+@pytest.mark.grouping_off
 def test_p11_alerts_recovered_to_one_ats_posting_share_a_card_status_and_queue_slot(monkeypatch):
     """R-01 recovers both alerts employer-first; P11 then treats them as one posting."""
     world = World({**ats_pages(), ALERT: redirect(GATE)})
@@ -1334,6 +1336,7 @@ def test_p11_alerts_recovered_to_one_ats_posting_share_a_card_status_and_queue_s
     assert "alert" not in world.order and "search" not in world.order
 
 
+@pytest.mark.grouping_off
 def test_p11_a_gate_seen_by_one_copy_never_hides_the_posting_the_copies_share(monkeypatch):
     """The gated alert stays hidden, the shared safe posting is offered, and each record keeps its own gate."""
     with recovery(monkeypatch, two_alerts()):
@@ -1363,6 +1366,7 @@ def test_p11_a_contradictory_copy_keeps_its_own_card_and_gate(monkeypatch):
         assert (cards["job1"]["alert_url_gate"], cards["job2"]["alert_url_gate"]) == (None, "membership")
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize("requisition, supplied", [("REQ-999", False), ("REQ-456", True)], ids=["other", "same"])
 def test_p11_a_supplied_description_never_changes_which_posting_a_record_is(monkeypatch, requisition, supplied):
     """R-01 may read the ATS copy of a careers posting for its text; P11's identity stays the linked posting."""

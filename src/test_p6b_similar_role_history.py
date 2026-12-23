@@ -134,9 +134,9 @@ def jobs_app(monkeypatch):
     return run_app
 
 
-def cards(app):
-    nodes = list(app.tabs[0].children.values())
-    # The page's cards are drawn inside the bulk Remove list (one fragment container).
+def cards(app, tab=0):
+    nodes = list(app.tabs[tab].children.values())
+    # The Jobs tab's cards are drawn inside the bulk Remove list (one fragment container).
     job_list = [node for node in nodes if any(button.key == "bulk-remove-button" for button in getattr(node, "button", ()))]
     if job_list:
         nodes = list(job_list[0].children.values())
@@ -145,12 +145,20 @@ def cards(app):
 
 
 def card_for(app, key=None):
-    shown = cards(app)
-    if key is not None:
-        shown = [
+    def matching(shown):
+        return [
             card for card in shown if any(button.key == f"apply-{key}" for button in card.button)
             or any(link.proto.url.endswith(f"/jobs/{key}") for link in card.get("link_button"))
         ]
+    shown = cards(app)
+    if key is not None:
+        shown = matching(shown)
+        # A job without a full description is listed under "Waiting for description".
+        for view in () if shown else ("Waiting", "Archived"):
+            next(box for box in app.tabs[1].selectbox if box.key == "waiting-view").set_value(view).run()
+            shown = matching(cards(app, 1))
+            if shown:
+                break
     assert len(shown) == 1, "The intended card must be rendered before checking its notes"
     return shown[0]
 
@@ -188,6 +196,7 @@ def assert_no_history(card):
     assert_no_repost_claim(card)
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize("explicit_new", [False, True], ids=["missing-current-row", "explicit-current-reset"])
 def test_same_role_with_byte_identical_complete_text_is_context_only(isolated_db, jobs_app, explicit_new):
     prior()
@@ -204,6 +213,7 @@ def test_same_role_with_byte_identical_complete_text_is_context_only(isolated_db
     assert_history(card, 1, applied=1, matching=1, recent="2026-11-30")
 
 
+@pytest.mark.grouping_off
 def test_only_harmless_description_and_display_formatting_may_match(isolated_db, jobs_app):
     prior(description=JD.replace("\n", "\r\n\r\n").replace("C++ and SQL", "C++  and SQL"),
           title="  senior  DATA engineer ", company=f"  {COMPANY.upper()}  ",
@@ -212,6 +222,7 @@ def test_only_harmless_description_and_display_formatting_may_match(isolated_db,
     assert_history(card_for(jobs_app(), "current"), 1, applied=1, matching=1)
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize("missing,available", [(None, JD), (PARTIAL, PARTIAL), (SHORT_JD, SHORT_JD)],
                          ids=["missing-text", "identical-partial", "identical-below-100-words"])
 def test_incomplete_evidence_can_only_support_weaker_history(isolated_db, jobs_app, missing, available):
@@ -224,6 +235,7 @@ def test_incomplete_evidence_can_only_support_weaker_history(isolated_db, jobs_a
     assert "Matching stored descriptions: 1" not in notes(card)
 
 
+@pytest.mark.grouping_off
 def test_full_jd_at_the_100_word_floor_can_match(isolated_db, jobs_app):
     full_at_floor = " ".join(JD.split()[:100])
     assert len(full_at_floor.split()) == 100
@@ -233,6 +245,7 @@ def test_full_jd_at_the_100_word_floor_can_match(isolated_db, jobs_app):
     assert_history(card_for(jobs_app(), "current"), 1, applied=1, matching=1)
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize("earlier_text", [
     OTHER_JD,
     JD.replace("upstream data.", "upstream customer data."),
@@ -254,6 +267,7 @@ def test_complete_nonidentical_text_does_not_qualify(isolated_db, jobs_app, earl
     assert_no_history(card_for(jobs_app(), "current"))
 
 
+@pytest.mark.grouping_off
 def test_count_distinct_native_and_cross_source_p5_groups_and_their_own_evidence(isolated_db, jobs_app):
     prior("applied", source_id="older-native", action=ACTION - timedelta(days=4))
     prior("repeat", source_id="older-native", action=ACTION - timedelta(days=3))
@@ -271,6 +285,7 @@ def test_count_distinct_native_and_cross_source_p5_groups_and_their_own_evidence
                    matching=1, unavailable=1, recent="2026-11-30")
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize("tie", [False, True], ids=["latest-action", "equal-timestamp-tie"])
 def test_text_and_date_come_from_selected_historical_action(isolated_db, jobs_app, tie):
     prior("a-action", source_id="older", description=None)
@@ -282,6 +297,7 @@ def test_text_and_date_come_from_selected_historical_action(isolated_db, jobs_ap
     assert "Matching stored descriptions: 1" not in notes(card)
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize(("historical", "current"), [
     ({"company": "Alder Ridge Data"}, {}),
     ({"company": "Juniper Vale Analytics, LLC"}, {}),
@@ -342,6 +358,7 @@ def test_contested_native_identity_withholds_history_without_collapsing_groups(i
     assert_no_history(card_for(jobs_app(), "current"))
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize("action", [None, CURRENT, CURRENT + timedelta(microseconds=1)],
                          ids=["null", "equal-to-discovery", "after-discovery"])
 def test_unreliable_or_nonprior_action_withholds_history(isolated_db, jobs_app, action):
@@ -350,12 +367,14 @@ def test_unreliable_or_nonprior_action_withholds_history(isolated_db, jobs_app, 
     assert_no_history(card_for(jobs_app(), "current"))
 
 
+@pytest.mark.grouping_off
 def test_earlier_reliable_alert_blocks_an_action_between_alert_and_discovery(isolated_db, jobs_app):
     prior()
     record("current", alert=ACTION - timedelta(hours=1))
     assert_no_history(card_for(jobs_app(), "current"))
 
 
+@pytest.mark.grouping_off
 def test_later_alias_cannot_restart_current_discovery_clock(isolated_db, jobs_app):
     prior()
     record("first-alert", source_id="current-group", discovered=ACTION - timedelta(hours=1))
@@ -365,6 +384,7 @@ def test_later_alias_cannot_restart_current_discovery_clock(isolated_db, jobs_ap
     assert_no_history(card_for(jobs_app()))
 
 
+@pytest.mark.grouping_off
 def test_later_historical_alias_cannot_bring_an_old_posting_inside_window(isolated_db, jobs_app):
     prior("first-history", source_id="older", discovered=CURRENT - timedelta(days=181))
     prior("recent-history-alert", source_id="older", action=ACTION - timedelta(days=1))
@@ -374,6 +394,7 @@ def test_later_historical_alias_cannot_bring_an_old_posting_inside_window(isolat
     assert_no_history(card_for(jobs_app(), "current"))
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize("overage", [timedelta(0), timedelta(microseconds=1)],
                          ids=["inclusive-180-days", "one-microsecond-outside"])
 def test_history_window_uses_elapsed_utc_even_with_different_offsets(isolated_db, jobs_app, overage):
@@ -395,6 +416,7 @@ def test_no_historical_action_to_count(isolated_db, jobs_app, previous_status):
     assert_no_history(card_for(jobs_app(), "current"))
 
 
+@pytest.mark.grouping_off
 def test_historical_p5_conflict_contributes_no_agreed_action(isolated_db, jobs_app):
     prior("old-applied", source_id="old-disputed")
     prior("old-removed", source_id="old-disputed", status="removed")
@@ -409,6 +431,7 @@ def test_historical_p5_conflict_contributes_no_agreed_action(isolated_db, jobs_a
     assert_no_history(card)
 
 
+@pytest.mark.grouping_off
 def test_current_disputed_new_card_receives_no_history(isolated_db, jobs_app):
     prior()
     record("current", source_id="new-disputed", status="new", action=CURRENT)
@@ -420,6 +443,7 @@ def test_current_disputed_new_card_receives_no_history(isolated_db, jobs_app):
     assert_no_history(card)
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize("status", ["applied", "removed"])
 def test_handled_current_card_has_no_history(isolated_db, jobs_app, status):
     prior()
@@ -445,6 +469,7 @@ def test_existing_exact_association_does_not_create_a_history_match(isolated_db,
     assert stored_actions() == {"old-alias": "applied"}
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize("mode", ["qualifying-removed", "applied-with-unrelated-removal", "legacy-only"])
 def test_legacy_removal_hint_only_coalesces_with_qualifying_removed_history(isolated_db, jobs_app, mode):
     prior("old-removed", status="removed", fingerprint="shared",
@@ -467,6 +492,7 @@ def test_legacy_removal_hint_only_coalesces_with_qualifying_removed_history(isol
             assert_history(card, 1, applied=1, matching=1)
 
 
+@pytest.mark.grouping_off
 def test_session_status_update_and_explicit_refresh_clear_stale_history(isolated_db, jobs_app):
     prior(status="removed")
     record("current")
@@ -488,6 +514,7 @@ def test_session_status_update_and_explicit_refresh_clear_stale_history(isolated
     assert all(HISTORY in text for text in before), "Initial saved-jobs session did not render qualifying history"
 
 
+@pytest.mark.grouping_off
 def test_session_and_dataset_changes_cannot_leak_role_history(isolated_db, jobs_app, tmp_path, monkeypatch):
     token = ["first-dataset"]
     monkeypatch.setattr("src.ui.candidate_identity.cache_token", lambda *args: token[0])
@@ -516,6 +543,7 @@ def test_session_and_dataset_changes_cannot_leak_role_history(isolated_db, jobs_
     )
 
 
+@pytest.mark.grouping_off
 def test_counts_include_all_qualifying_groups_within_the_window(isolated_db, jobs_app):
     for index in range(27):
         prior(f"handled-{index:02}", status="applied" if index % 2 == 0 else "removed")
@@ -525,6 +553,7 @@ def test_counts_include_all_qualifying_groups_within_the_window(isolated_db, job
     assert_history(card_for(jobs_app(), "current"), 27, applied=14, removed=13, matching=27)
 
 
+@pytest.mark.grouping_off
 def test_view_preserves_p5_and_pipeline_data_on_a_qualifying_card(isolated_db, jobs_app):
     from src import candidate_assessments, employer_ownership_registry, enrich_jobs, targeted_enrichment
     from src.ai.scoring_input_fingerprint import RECEIPT_KEY, build_receipt
@@ -575,12 +604,17 @@ def test_view_preserves_p5_and_pipeline_data_on_a_qualifying_card(isolated_db, j
     assert {"older-pending", "newer-pending"} <= set(before[3])
     app = jobs_app()
     expected_keys = [row[0] for row in before[0] if row[2] == "new"]
-    shown_keys = [next(button.key.removeprefix("apply-") for button in card.button
-                       if button.key and button.key.startswith("apply-")) for card in cards(app)]
-    assert shown_keys == expected_keys
+    def shown_keys(tab):
+        return [next(button.key.removeprefix("apply-") for button in card.button
+                     if button.key and button.key.startswith("apply-")) for card in cards(app, tab)]
+    pending = ["newer-pending", "older-pending"]        # without a description: their own list, newest first
+    assert shown_keys(0) == [key for key in expected_keys if key not in pending]
+    if not shown_keys(1):
+        next(box for box in app.tabs[1].selectbox if box.key == "waiting-view").set_value("Archived").run()
+    assert shown_keys(1) == pending and set(pending) <= set(expected_keys)
     card = card_for(app, "current")
     assert 'aria-label="AI fit 91%"' in next(iter(card.get("html"))).proto.body
-    assert [tab.label for tab in app.tabs] == ["Jobs", "Pending Verification", "Operations"]
+    assert [tab.label for tab in app.tabs] == ["Jobs", "Waiting for description", "Repeats", "Pending Verification", "Operations"]
     assert [expander.label for expander in card.expander] == [
         "Scoring details", "Enrichment details", "Advanced actions",
     ]

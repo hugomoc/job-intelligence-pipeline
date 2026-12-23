@@ -1,4 +1,5 @@
 """Independent P1c-2 revised registry boundary tests; disposable DB only."""
+import pytest
 from datetime import timedelta
 import unittest
 
@@ -73,6 +74,7 @@ class RegistryObservationOrderingTests(RegistryCase):
             self.assertIn("acmedata", registry.authoritative_aliases(normalize_company_name(COMPANY)))
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_observed_root_contradiction_blocks_unexpired_root_alias(self):
         def scenario():
             self.run_batch("seed", site(**{ROOT: org_html(alternateName=["AcmeData"])}))
@@ -93,6 +95,7 @@ class RegistryObservationOrderingTests(RegistryCase):
             self.assertIsNone(registry.authoritative_entry(self.recruitment()[0]["entry_id"]))
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_registry_backed_non_ats_posting_cannot_verify_after_expiry(self):
         def scenario():
             board = "https://careers.acmeanalytics.com/en_US/careers/SearchJobs"

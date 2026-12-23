@@ -70,6 +70,7 @@ def count_association_views(monkeypatch):
     return calls
 
 
+@pytest.mark.grouping_off
 def test_batch_checks_build_membership_once_without_full_association_views(isolated_db, monkeypatch):
     for index in range(5):
         seed_alert(f"job-{index}", native=str(4000 + index), url=f"https://www.linkedin.com/jobs/view/{4000 + index}/")
@@ -83,6 +84,7 @@ def test_batch_checks_build_membership_once_without_full_association_views(isola
     assert stats()["full_builds"] == 1 and stats()["refreshes"] == 0 and stats()["reused_checks"] == 4
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize("status", ["applied", "removed"])
 def test_status_committed_during_batch_stops_later_alias_and_cross_source_members(isolated_db, monkeypatch, status):
     board = admit_board(BOARD, COMPANY)
@@ -133,6 +135,7 @@ def test_identity_correction_during_batch_consolidates_group_for_next_check(isol
         "recomputed_records"] + 1
 
 
+@pytest.mark.grouping_off
 def test_offline_verified_reuse_during_batch_consolidates_group_for_next_check(isolated_db, monkeypatch):
     seed_reuse_bridge(status="removed")
     assert effective_actions()["unresolved"] == "new"
@@ -143,6 +146,7 @@ def test_offline_verified_reuse_during_batch_consolidates_group_for_next_check(i
     assert guarded(plan("unresolved")) is True
 
 
+@pytest.mark.grouping_off
 def test_drain_rechecks_after_offline_reuse_with_rebuilt_membership(isolated_db, monkeypatch):
     seed_reuse_bridge(status="removed")
     receiver = {row["record_key"]: row for row in queue(inventory=True)}["receiver"]

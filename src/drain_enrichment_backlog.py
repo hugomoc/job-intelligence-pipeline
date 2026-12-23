@@ -172,7 +172,7 @@ def drain(client, *, batch_size=250, delay=0.5, max_jobs=None,
             processed_groups = current_enrichment_groups(processed_with_identity)
             group_candidates = {}
             for job in candidates(queue):
-                group = job.get("application_status_group") or job["record_key"]
+                group = job.get("job_group") or job.get("application_status_group") or job["record_key"]
                 if job["record_key"] not in seen and group not in processed_groups:
                     group_candidates.setdefault(group, job)
             if max_jobs is not None:

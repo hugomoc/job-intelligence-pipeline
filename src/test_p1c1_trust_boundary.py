@@ -7,6 +7,7 @@ databases and mocked HTTP only.
 """
 from __future__ import annotations
 
+import pytest
 import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -57,6 +58,7 @@ class ImmediateWriteTests(unittest.TestCase):
             self.assertNotEqual(row("j").get("official_url_status"), VERIFIED)
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_immediate_mode_still_writes_an_owned_verified_description(self):
         # Positive control: genuine persisted ownership of the same posting.
         def scenario():

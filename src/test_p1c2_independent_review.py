@@ -3,6 +3,7 @@
 These are written against the submitted test interfaces. They must be executed
 in the pinned full repository; compilation alone is not integration validation.
 """
+import pytest
 from dataclasses import replace
 from datetime import timedelta
 import unittest
@@ -38,6 +39,7 @@ class IndependentRegistryReview(RegistryCase):
                                      for e in entries))
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_registry_claim_cannot_use_chain_attestation_to_bypass_db(self):
         def scenario():
             self.admit_genuine()
@@ -57,6 +59,7 @@ class IndependentRegistryReview(RegistryCase):
             self.assertFalse(enrich_jobs.ownership_validated_for_save(job, resolution))
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_removed_alias_loses_authority_on_fresh_reconfirmation(self):
         def scenario():
             alias = "Acme Analytics (CA)"
@@ -87,6 +90,7 @@ class IndependentRegistryReview(RegistryCase):
             self.assertFalse(registry.is_authoritative(after))
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_expired_registry_record_cannot_transfer_new_ownership(self):
         def scenario():
             self.admit_genuine()

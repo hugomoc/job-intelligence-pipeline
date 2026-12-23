@@ -240,6 +240,14 @@ def _location_conflicts(left, right):
             or bool(a_city_state and b_city_state and a_city_state != b_city_state))
 
 
+def stated_residency(rows, residency) -> set[str]:
+    """What a posting's own text or official location says about where one may live."""
+    results = [evaluate_residency(row.description, row.location, residency) for row in rows]
+    results += [evaluate_residency(None, location, residency)
+                for location in {row.official_location for row in rows if row.official_location}]
+    return {result.status for result in results if result.evidence}
+
+
 @dataclass
 class LookupStats:
     lookups: int = 0

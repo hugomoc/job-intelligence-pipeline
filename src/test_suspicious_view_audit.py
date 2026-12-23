@@ -1,4 +1,5 @@
 """Offline regression coverage for audit/filter/scoring-state consistency."""
+import pytest
 import ast
 import unittest
 from datetime import date,datetime,timedelta,timezone
@@ -114,6 +115,7 @@ class AuditTests(unittest.TestCase):
             try: scenario()
             finally: database.DATA_DIR,database.DATABASE_PATH=old_dir,old_path
 
+    @pytest.mark.grouping_off
     def test_real_loader_backlog_and_labels_agree_for_new_full_jd(self):
         from src.test_recommendation_repository import with_temp_review_database,seed_job,seed_resume_profile
         from src.score_jobs_ai import initialize_ai_tables

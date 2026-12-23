@@ -5,6 +5,7 @@ preparation, review filters, card states, link selection and the whole
 streamlit_app.py under AppTest. Only metrics/backlog/network boundaries are
 mocked. Production DuckDB is never opened (fail-closed harness).
 """
+import pytest
 import copy
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -57,6 +58,7 @@ def relevant(jobs):
 
 
 class LoaderVisibilityTests(unittest.TestCase):
+    @pytest.mark.grouping_off
     def test_relevant_unverified_jobs_from_every_source_are_visible_by_default(self):
         def body():
             seed()
@@ -201,17 +203,19 @@ class WholeAppTests(unittest.TestCase):
                 self.assertFalse(app.exception, str(app.exception))
                 review = next(s for s in app.selectbox if s.label == 'Review view')
                 self.assertEqual(review.value, vis.REVIEW_FILTER_ALL_RELEVANT)
-                def cards():  # Jobs tab card titles only (other tabs have their own headings)
-                    return {h.value for h in app.tabs[0].subheader} - {'Jobs'}
-                text = ' '.join(m.value for m in app.tabs[0].markdown) + ' '.join(c.value for c in app.tabs[0].caption)
-                self.assertTrue({'Senior Data Engineer', 'Analytics Engineer', 'Data Engineer'} <= cards())
+                def cards(tab=0):  # One tab's card titles only (other tabs have their own headings)
+                    return {h.value for h in app.tabs[tab].subheader} - {'Jobs', 'Waiting for description'}
+                # Without a full description a job is listed under "Waiting for description".
+                text = ' '.join(item.value for tab in (0, 1) for item in (*app.tabs[tab].markdown, *app.tabs[tab].caption))
+                self.assertTrue({'Senior Data Engineer', 'Analytics Engineer', 'Data Engineer'} <= cards() | cards(1))
                 self.assertIn('Unverified · Needs description', text)
                 self.assertIn('Unverified · JD available', text)
-                self.assertNotIn('Registered Nurse', cards())
+                self.assertNotIn('Registered Nurse', cards() | cards(1))
                 self.assertIn('Missing (no job description stored)', text)
                 # Source filter applies to unverified jobs like any other.
                 next(s for s in app.selectbox if s.label == 'Source').set_value('glassdoor').run()
-                self.assertEqual(cards(), {'Senior Data Engineer', 'Analytics Engineer'})
+                self.assertEqual(cards(), {'Analytics Engineer'})
+                self.assertIn('Senior Data Engineer', cards(1))      # no description yet
                 # Recommended keeps its strict semantics: no unverified, unscored card.
                 review = next(s for s in app.selectbox if s.label == 'Review view')
                 review.set_value(vis.REVIEW_FILTER_RECOMMENDED).run()

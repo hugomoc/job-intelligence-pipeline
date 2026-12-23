@@ -5,15 +5,16 @@ from unittest.mock import patch
 
 import pytest
 
-from src import database
+from src import database, job_groups
 from src.repositories import recommendation_repository as repo
 from src.test_p5b_duplicate_identity import (
     GH, NOW, RESUME, alias_pair, effective_actions, isolated_db, save_proven, seed_record, stored_actions,
 )
+from src.test_duplicate_jobs import act, add, add_shared, db, jd
 from src.ui import bulk_remove
 from src.ui.jobs_snapshot import display_snapshot, jobs_snapshot
 
-assert alias_pair and isolated_db  # pytest fixtures
+assert alias_pair and isolated_db and db  # pytest fixtures
 
 
 def rows():
@@ -143,6 +144,7 @@ def test_applied_jobs_are_skipped_and_counted(isolated_db):
     assert rows()["applied"] == ("applied", NOW)
 
 
+@pytest.mark.grouping_off  # with grouping on: test_a_job_is_skipped_when_any_copy_is_applied
 def test_a_job_whose_other_copy_is_applied_is_skipped(isolated_db):
     # Disputed group: one copy Applied, one Removed earlier, so the untouched copy shows New.
     for key in ("applied-copy", "removed-copy", "untouched-copy"):
@@ -227,6 +229,135 @@ def test_a_failed_undo_changes_nothing(isolated_db):
             pytest.raises(RuntimeError):
         repo.undo_bulk_removal(batch, reviewable_jobs=[])
     assert rows() == before
+
+
+# The whole job: every copy from every source, also outside the ticked record's P11 group
+
+
+def one_job():
+    """Four copies of one job, two of them one P11 group, and an unrelated job."""
+    add("plain", days=9)
+    add("described", source="builtin", text=jd("whole job"), days=5)
+    add("alert", source="ziprecruiter", days=2)
+    add("same-id", source="ziprecruiter", days=1)
+    add("unrelated", company="Alder & Flint", text=jd("unrelated"))
+    with database.get_connection() as connection:
+        connection.execute("UPDATE raw_jobs SET source_job_id = 'alert', apply_url = 'https://ziprecruiter.example/jobs/alert'"
+                           " WHERE record_key = 'same-id'")
+
+
+COPIES = {"plain", "described", "alert", "same-id"}
+ON_PAGE = COPIES - {"alert"}  # the page loads one row for the two alerts with one job ID
+
+
+def page_state():
+    state = {}
+    jobs_snapshot(state, RESUME, lambda **kwargs: snapshot())
+    return state
+
+
+def shown_status(jobs):
+    return {job["record_key"]: (job["application_status"], job["application_status_record_key"],
+                                job["application_status_updated_at"], job["application_status_conflict"]) for job in jobs}
+
+
+def application_dates():
+    with database.get_connection() as connection:
+        return dict(connection.execute("SELECT record_key, applied_at FROM job_groups").fetchall())
+
+
+def test_bulk_remove_updates_every_copy_on_the_page(db):
+    one_job()
+    state = page_state()
+    groups = {job["record_key"]: job["application_status_group"] for job in state["jobs_snapshot"]}
+    assert set(groups) == ON_PAGE | {"unrelated"}
+    assert len({groups[key] for key in ON_PAGE}) == 3  # the job spans several P11 groups
+    batch = repo.remove_application_statuses(["described"], reviewable_jobs=state["jobs_snapshot"])
+    bulk_remove.apply_status_change(state, batch.change, "removed")
+    assert stored_actions() == {"described": "removed"}  # one action, shared when read
+    patched = shown_status(state["jobs_snapshot"])
+    assert {key for key, shown in patched.items() if shown[0] == "removed"} == ON_PAGE
+    assert effective_actions() == {**dict.fromkeys(COPIES, "removed"), "unrelated": "new"}
+    assert patched == shown_status(snapshot())  # the same as after a reload
+    cards = {card["record_key"]: card for card in display_snapshot(state)}
+    assert set(cards) == {"described", "unrelated"} and cards["unrelated"]["application_status"] == "new"
+    assert {copy["application_status"] for copy in cards["described"]["job_copies"]} == {"removed"}
+
+
+@pytest.mark.parametrize("applied", ["plain", "same-id"])
+def test_a_job_is_skipped_when_any_copy_is_applied(db, applied):
+    one_job()
+    act(applied, "applied", days=4)
+    act("alert", "removed", days=1)  # a later Remove of another copy does not hide the application
+    jobs = snapshot()
+    before = rows()
+    for reviewable in (jobs, []):  # decided by the saved records, not by what the page holds
+        batch = repo.remove_application_statuses(["described", "unrelated"], reviewable_jobs=reviewable)
+        assert batch.skipped_applied == ("described",) and batch.removed == ("unrelated",)
+        repo.undo_bulk_removal(batch, reviewable_jobs=reviewable)
+        assert rows() == before
+
+
+def test_an_application_on_another_card_with_the_same_job_id_does_not_block_removal(db):
+    add_shared("mine", "glassdoor", "77")
+    add_shared("other", "glassdoor", "77", company="Alder & Flint", title="Tableau Developer")
+    act("other", "applied", days=1)
+    state = page_state()
+    batch = repo.remove_application_statuses(["mine"], reviewable_jobs=state["jobs_snapshot"])
+    bulk_remove.apply_status_change(state, batch.change, "removed")
+    assert batch.removed == ("mine",) and batch.skipped_applied == ()
+    assert {key: shown[0] for key, shown in shown_status(state["jobs_snapshot"]).items()} == {
+        "mine": "removed", "other": "applied"}
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+def test_undo_restores_the_whole_jobs_display(db, earlier):
+    one_job()
+    if earlier:  # removed long ago, then set back to New through another copy
+        act("described", "removed", days=9)
+        act("alert", "new", days=2)
+    state = page_state()
+    before, saved = shown_status(state["jobs_snapshot"]), rows()
+    assert {shown[0] for shown in before.values()} == {"new"}
+    batch = repo.remove_application_statuses(["described"], reviewable_jobs=state["jobs_snapshot"])
+    bulk_remove.apply_status_change(state, batch.change, "removed")
+    assert {display["application_status"] for display in display_snapshot(state)} == {"removed", "new"}
+    undo = repo.undo_bulk_removal(batch, reviewable_jobs=state["jobs_snapshot"])
+    bulk_remove.apply_status_change(state, undo.change, "new")
+    assert undo.restored == ("described",) and rows() == saved
+    assert shown_status(state["jobs_snapshot"]) == before == shown_status(snapshot())
+    assert {display["application_status"] for display in display_snapshot(state)} == {"new"}
+
+
+def test_undo_restores_the_application_dates(db):
+    one_job()
+    snapshot()
+    repo.update_application_status("plain", "applied")
+    repo.update_application_status("plain", "removed")  # keeps the application's date
+    repo.update_application_status("described", "new")  # the latest action: the job shows New again
+    with database.get_connection() as connection:
+        connection.execute("UPDATE job_groups SET applied_at = ? WHERE record_key = 'described'", [NOW])
+    before, saved = application_dates(), rows()
+    assert before["plain"] and before["described"]
+    batch = repo.remove_application_statuses(["plain", "described"], reviewable_jobs=snapshot())
+    assert set(batch.removed) == {"plain", "described"}
+    repo.undo_bulk_removal(batch, reviewable_jobs=snapshot())
+    assert application_dates() == before and rows() == saved
+
+
+def test_the_shared_write_step_keeps_the_date_of_an_overwritten_application(db):
+    one_job()
+    act("plain", "applied", days=4)
+    act("alert", "new", days=3)
+    snapshot()
+    with database.get_connection() as connection:
+        applied_at = rows()["plain"][1]
+        repo._save_application_statuses(connection, [(key, "removed", NOW) for key in ("plain", "alert", "unrelated")])
+    assert {key: at for key, at in application_dates().items() if at} == {"plain": applied_at}
+    with database.get_connection() as connection:
+        repo._save_application_statuses(connection, [("plain", "new", NOW)])  # withdraws it
+        assert job_groups.application_dates(connection, ["plain"]) == (("plain", None),)
+    assert not any(application_dates().values())
 
 
 # Session snapshot

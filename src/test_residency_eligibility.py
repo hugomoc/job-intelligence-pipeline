@@ -1,4 +1,5 @@
 """Offline residency evidence, scoring, and saved recommendation regressions."""
+import pytest
 import json
 import os
 import unittest
@@ -149,6 +150,7 @@ class ResidencyTests(unittest.TestCase):
                                  ["eligible", "unknown"])
         with_temp_review_database(run)
 
+    @pytest.mark.grouping_off
     def test_saved_scores_and_application_history_remain_inspectable(self):
         def run():
             migrate(keys=("scored", "history"))

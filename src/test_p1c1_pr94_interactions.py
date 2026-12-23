@@ -82,6 +82,7 @@ def _seed_queue():
                            official_resolved_at=OLD, attempted_at=OLD)
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize("cap, expected_lensa", [(None, 3), (2, 2), (1, 1), (0, 0)])
 def test_queue_backfill_respects_the_lensa_cap(cap, expected_lensa):
     def scenario():
@@ -97,6 +98,7 @@ def test_queue_backfill_respects_the_lensa_cap(cap, expected_lensa):
     with_temp_database(scenario)
 
 
+@pytest.mark.grouping_off
 def test_forced_queue_is_not_capped():
     def scenario():
         _seed_queue()

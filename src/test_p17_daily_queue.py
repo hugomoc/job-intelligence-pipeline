@@ -385,6 +385,7 @@ def test_revision2_due_age_source_turns_and_cooldown():
     assert [k for k in keys(planned) if not k.isdigit()] == ["remote", "local"]
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_revision2_five_passes_with_new_arrivals(offline, monkeypatch, interrupted):
     """One request per pass. Arrivals outpace capacity even after an interruption."""

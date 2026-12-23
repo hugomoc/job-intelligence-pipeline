@@ -1,4 +1,5 @@
 """Offline regressions for forward-only scoring-input fingerprints (synthetic data, mocked providers)."""
+import pytest
 import hashlib
 import json
 import os
@@ -241,6 +242,7 @@ class ActualRequestProvenanceTests(unittest.TestCase):
         with self.assertRaises(matcher.ResumeMatcherError):
             score_gemini([RuntimeError("503 UNAVAILABLE")] * 3)
 
+    @pytest.mark.grouping_off
     def test_gemini_failure_then_openai_success_persists_the_openai_fingerprint(self):
         def run():
             migrate()
@@ -256,6 +258,7 @@ class ActualRequestProvenanceTests(unittest.TestCase):
                              independent_sha256("openai", received_openai_request(o.chat.completions.create.call_args)))
         with_temp_review_database(run)
 
+    @pytest.mark.grouping_off
     def test_failed_scoring_persists_no_receipt(self):
         def run():
             migrate()
@@ -269,6 +272,7 @@ class ActualRequestProvenanceTests(unittest.TestCase):
 
 
 class PersistenceAndImmutabilityTests(unittest.TestCase):
+    @pytest.mark.grouping_off
     def test_automatic_assessment_stores_and_reloads_its_receipt_and_is_never_retrofitted(self):
         def run():
             migrate()
@@ -297,6 +301,7 @@ class PersistenceAndImmutabilityTests(unittest.TestCase):
             self.assertEqual(stored_rows(), rows)
         with_temp_review_database(run)
 
+    @pytest.mark.grouping_off
     def test_later_description_change_leaves_the_saved_receipt_unchanged(self):
         def run():
             migrate()

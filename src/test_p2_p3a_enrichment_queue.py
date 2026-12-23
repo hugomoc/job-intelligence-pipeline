@@ -104,6 +104,7 @@ def test_fingerprint_cannot_suppress_different_requisitions(isolated_db):
     assert set(keys(queue())) == {"req-a", "req-b"}
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize("status", ["applied", "removed"])
 def test_automatic_queue_and_drain_exclude_handled_before_reuse(isolated_db, monkeypatch, status):
     seed_alert("handled")
@@ -134,6 +135,7 @@ def test_automatic_official_retry_guard_and_existing_force(isolated_db):
     assert preserve_state() == before
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize("url,title", [
     ("https://job-boards.greenhouse.io/different/jobs/1234", None),
     ("https://sg3email.lensa.com/ls/click", None),
@@ -147,6 +149,7 @@ def test_unresolved_locator_or_requisition_allows_normal_validation(isolated_db,
     assert keys(queue()) == ["changed"]
 
 
+@pytest.mark.grouping_off
 def test_dispute_keeps_untouched_alias_runnable(isolated_db):
     for key in ("applied", "removed", "untouched"):
         seed_alert(key)
@@ -208,6 +211,7 @@ def test_drain_rechecks_current_status_before_processing(isolated_db):
     assert preserve_state() == before
 
 
+@pytest.mark.grouping_off
 def test_scoring_and_screening_still_have_independent_new_candidate(isolated_db):
     for key in ("handled", "eligible"):
         seed_record(key)
@@ -274,6 +278,7 @@ def test_cli_force_preserves_explicit_dispatch(isolated_db, monkeypatch):
     assert worker.call_args.kwargs["job"]["record_key"] == "selected"
 
 
+@pytest.mark.grouping_off
 def test_identity_validation_remains_eligible_on_official_retry(isolated_db):
     seed_alert("selected")
     set_retry("selected")
@@ -283,6 +288,7 @@ def test_identity_validation_remains_eligible_on_official_retry(isolated_db):
     assert keys(backlog.load_queue(retry_official_search=True)) == ["selected"]
 
 
+@pytest.mark.grouping_off
 def test_fresh_dispute_releases_untouched_alias_for_normal_dispatch(isolated_db, monkeypatch):
     for key in ("a", "b", "untouched"):
         seed_alert(key)
@@ -297,6 +303,7 @@ def test_fresh_dispute_releases_untouched_alias_for_normal_dispatch(isolated_db,
     assert worker.call_args.kwargs["job"]["record_key"] == "untouched"
 
 
+@pytest.mark.grouping_off
 def test_official_retry_drain_counts_observations_and_exact_groups_separately(isolated_db):
     seed_alert("first")
     seed_alert("alias")
@@ -338,6 +345,7 @@ def assert_reused_from(key, donor):
         """, [key]).fetchone() == (donor, "FOUND_VERIFIED", "employer_ownership_verified")
 
 
+@pytest.mark.grouping_off
 def test_offline_reuse_splits_newly_contested_queue_and_clears_borrowed_score(isolated_db):
     from src.test_p5b_duplicate_identity import (
         assessment_rows, physical_jobs, save_legacy_score, store_assessment,
@@ -379,6 +387,7 @@ def seed_reuse_bridge(*, status="new"):
         repo.update_application_status("donor", status)
 
 
+@pytest.mark.grouping_off
 def test_offline_reuse_reapplies_handled_guard_to_newly_linked_observation(isolated_db):
     seed_reuse_bridge(status="removed")
     assert effective_actions()["unresolved"] == "new"
@@ -395,6 +404,7 @@ def test_offline_reuse_reapplies_handled_guard_to_newly_linked_observation(isola
         assert connection.execute("SELECT count(*) FROM raw_jobs").fetchone() == (3,)
 
 
+@pytest.mark.grouping_off
 def test_offline_reuse_preserves_representative_for_unchanged_exact_group(isolated_db):
     seed_reuse_bridge()
     seed_alert("same-group-alias", native="bridge")
@@ -404,6 +414,7 @@ def test_offline_reuse_preserves_representative_for_unchanged_exact_group(isolat
     assert selected[0]["record_key"] in {"unresolved", "same-group-alias"}
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize("split", [False, True])
 def test_drain_reconciles_processed_posting_with_current_p5_group(isolated_db, split):
     if split:
@@ -441,6 +452,7 @@ def test_drain_reconciles_processed_posting_with_current_p5_group(isolated_db, s
     assert report["processed"] == len(calls)
 
 
+@pytest.mark.grouping_off
 def test_targeted_cli_guards_each_probe_once_and_each_worker_twice(isolated_db, tmp_path, monkeypatch):
     from contextlib import nullcontext
     from types import SimpleNamespace

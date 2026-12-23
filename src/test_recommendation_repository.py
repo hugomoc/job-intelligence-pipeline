@@ -1,3 +1,4 @@
+import pytest
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1008,6 +1009,7 @@ def test_load_all_jobs_attaches_ai_score_for_lowercase_mart_url_key() -> None:
             database.DATABASE_PATH = old_database_path
 
 
+@pytest.mark.grouping_off
 def test_fuzzy_duplicate_without_verified_key_does_not_share_status() -> None:
     def scenario() -> None:
         seed_resume_profile()
@@ -1297,6 +1299,7 @@ def test_verified_posting_does_not_project_legacy_score_even_with_same_descripti
     with_temp_review_database(scenario)
 
 
+@pytest.mark.grouping_off
 def test_untrusted_verified_key_does_not_share_status() -> None:
     def scenario() -> None:
         seed_resume_profile()
@@ -1355,6 +1358,7 @@ def test_untrusted_verified_key_does_not_share_status() -> None:
     with_temp_review_database(scenario)
 
 
+@pytest.mark.grouping_off
 def test_untrusted_verified_key_does_not_reuse_ai_score() -> None:
     def scenario() -> None:
         seed_resume_profile()
@@ -2508,6 +2512,7 @@ def test_display_resume_hash_falls_back_to_latest_cached_profile() -> None:
             database.DATABASE_PATH = old_database_path
 
 
+@pytest.mark.grouping_off
 def test_legacy_exclusions_hold_scoring_until_current_normalization() -> None:
     """A policy bump must not silently admit excluded jobs into scoring."""
     from src.score_jobs_ai import initialize_ai_tables

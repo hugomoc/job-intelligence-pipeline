@@ -247,6 +247,7 @@ def test_unsupported_shared_platform_cannot_supply_cross_source_scope():
     assert {job["record_key"] for job in repo.prepare_job_display(jobs)} == {"a", "b"}
 
 
+@pytest.mark.grouping_off
 def test_native_source_id_with_missing_ats_proof_still_shares_effective_status(isolated_db):
     seed_record("old", source_id="10001")
     seed_record("copy", source_id="10001")
@@ -339,6 +340,7 @@ def test_unambiguous_source_group_bridges_to_the_supported_official_identity(iso
         assert assessments.completed_record_keys(connection, RESUME) == {"unverified-sibling", "b", "c"}
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize(("second_status", "delay"), [
     pytest.param("removed", timedelta(minutes=1), id="later-removal"),
     pytest.param("removed", timedelta(0), id="equal-timestamps"),
@@ -366,6 +368,7 @@ def test_conflict_does_not_pick_a_group_status_or_hide_explicit_actions(alias_pa
     )
 
 
+@pytest.mark.grouping_off
 def test_conflicting_explicit_actions_remain_accessible_in_recommendation_view(alias_pair):
     repo.update_application_status("first", "applied")
     repo.update_application_status("alias", "removed")

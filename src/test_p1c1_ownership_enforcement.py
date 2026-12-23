@@ -9,6 +9,7 @@ claim to reproduce the live hiringOrganization fields.
 """
 from __future__ import annotations
 
+import pytest
 import json
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -359,6 +360,7 @@ class PriorityTests(unittest.TestCase):
         selected, _ = plan([complete_matched("due", when=NOW - timedelta(days=8))])
         self.assertEqual([j["record_key"] for j in selected], ["due"])
 
+    @pytest.mark.grouping_off
     def test_load_jobs_to_enrich_backfills_complete_matched_jobs_last(self):
         def scenario():
             old = datetime.now(timezone.utc) - timedelta(days=30)
