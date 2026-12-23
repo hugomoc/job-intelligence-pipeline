@@ -74,6 +74,10 @@ class PostingMembership:
         Returns [] when the record does not exist. The connection should hold one read snapshot
         (a transaction) across this call and the caller's status read.
         """
+        return self.group_members(connection, [record_key])
+
+    def group_members(self, connection, record_keys):
+        """Association rows of every member of the records' P5 status groups, each member once."""
         with self._lock:
             fingerprint = association_input_fingerprint(connection)
             if fingerprint != self.fingerprint:
@@ -81,8 +85,8 @@ class PostingMembership:
                 self.fingerprint = fingerprint
             else:
                 self.stats["reused_checks"] += 1
-            group = self._group_of.get(record_key)
-            return [] if group is None else [self._rows[key] for key in self._members[group]]
+            groups = dict.fromkeys(self._group_of[key] for key in record_keys if key in self._group_of)
+            return [self._rows[key] for group in groups for key in self._members[group]]
 
     def association_rows(self):
         return list(self._rows.values())

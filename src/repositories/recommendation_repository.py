@@ -376,6 +376,13 @@ def extract_posting_platform_identity(normalized_url: str) -> str:
     return ""
 
 
+# Sources whose links identify no job. A JobLookup link's ``uid`` is the alert account
+# (the same on every job) and its page name is built from the title and city, so two
+# employers can share one. Each record is its own posting: stored IDs and the link are
+# never read for identity, for old and new records alike.
+RECORD_ONLY_IDENTITY_SOURCES = frozenset({"joblookup"})
+
+
 def build_posting_identity(
     source: Any,
     source_job_id: Any,
@@ -385,6 +392,14 @@ def build_posting_identity(
 ) -> PostingIdentity:
     """Build the safest available identity for propagating user job status."""
     normalized_source = normalize_source_name(source)
+    if normalized_source in RECORD_ONLY_IDENTITY_SOURCES:
+        return PostingIdentity(
+            identity=f"{normalized_source}|record:{record_key or ''}",
+            confidence="low",
+            identity_type="record_key",
+            resolved_url="",
+            is_redirect=False,
+        )
     normalized_source_job_id = normalize_duplicate_text(source_job_id)
 
     if normalized_source_job_id:
@@ -540,10 +555,12 @@ def _source_url_locations(url, *, depth=0):
 def association_source_identity(source, source_job_id, apply_url, record_key):
     """Use a native ID or a single supported specific locator within the source."""
     source = normalize_source_name(source)
+    fallback = f"{source}|record:{record_key}"
+    if source in RECORD_ONLY_IDENTITY_SOURCES:
+        return fallback
     native_id = normalize_duplicate_text(source_job_id)
     if native_id:
         return f"{source}|{native_id}"
-    fallback = f"{source}|record:{record_key}"
     try:
         locations = _source_url_locations(str(apply_url or "").strip())
         if len(locations) == 1:
@@ -2706,18 +2723,24 @@ def _register_effective_application_status(connection, *, include_posting_contex
         job_groups.overlay_status_view(connection, view, target_view)
 
 
+def _action_group_sql(connection, alias):
+    """The rows one action reaches: the whole job, or the P11 status group without one."""
+    from src import job_groups
+    group = f"{alias}.application_status_group"
+    return f"coalesce({alias}.job_group, {group})" if job_groups.active(connection) else group
+
+
 def _effective_status_rows(connection, record_keys=None, *, changed_record_key=None):
     if changed_record_key is not None:
-        from src import job_groups
-        group = ("coalesce({0}.job_group, {0}.application_status_group)" if job_groups.active(connection)
-                 else "{0}.application_status_group")
+        # One changed record, or several from a bulk save: every row of their whole jobs.
+        changed = [changed_record_key] if isinstance(changed_record_key, str) else list(changed_record_key)
         sql = f"""
             WITH effective AS MATERIALIZED (SELECT * FROM effective_application_status)
-            SELECT e.* FROM effective e
-            JOIN effective target ON {group.format("e")} = {group.format("target")}
-            WHERE target.record_key = ?
+            SELECT DISTINCT e.* FROM effective e
+            JOIN effective target ON {_action_group_sql(connection, "e")} = {_action_group_sql(connection, "target")}
+            WHERE target.record_key IN (SELECT unnest(?))
         """
-        args = [changed_record_key]
+        args = [changed]
     elif record_keys is not None:
         sql = "SELECT * FROM effective_application_status WHERE record_key IN (SELECT unnest(?))"
         args = [list(record_keys)]
@@ -2729,8 +2752,8 @@ def _effective_status_rows(connection, record_keys=None, *, changed_record_key=N
     return [dict(zip(fields, row)) for row in cursor.fetchall()]
 
 
-def _status_snapshot_change(connection, record_key, exact_key, jobs):
-    affected = _effective_status_rows(connection, changed_record_key=record_key)
+def _status_snapshot_change(connection, record_keys, exact_key, jobs):
+    affected = _effective_status_rows(connection, changed_record_key=record_keys)
     local_keys = tuple(sorted({row["local_key"] for row in affected}))
     scopes = tuple(sorted({row["group_scope"] for row in affected if row["group_scope"]}))
     by_record = {row["record_key"]: row for row in affected}
@@ -2743,9 +2766,29 @@ def _status_snapshot_change(connection, record_key, exact_key, jobs):
             overlays.append({key: value for key, value in row.items() if key not in ("local_key", "group_scope")})
     conflicted = was_conflicted or any(row["application_status_conflict"] for row in affected)
     return ApplicationStatusChange(
-        (record_key,), exact_key, scopes, tuple(overlays), local_keys,
+        tuple(record_keys), exact_key, scopes, tuple(overlays), local_keys,
         recheck_scoring_backlog=conflicted,
         refresh_snapshot=conflicted and len(affected) != len(local_keys),
+    )
+
+
+def _save_application_statuses(connection, rows):
+    """The one write step for recorded actions: single saves, bulk Remove and its Undo.
+
+    ``rows`` are (record_key, status, updated_at). A rule about writing actions belongs here,
+    so that it applies to every save.
+    """
+    if not rows:
+        return
+    from src import job_groups
+    job_groups.note_overwritten_applications(connection, rows)
+    connection.executemany(
+        """
+        INSERT INTO application_status (record_key, status, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT (record_key) DO UPDATE SET
+            status = excluded.status, updated_at = excluded.updated_at
+        """, [list(row) for row in rows],
     )
 
 
@@ -2757,7 +2800,6 @@ def update_application_status(
     """Write the selected action and return effective read-time overlays."""
     if status not in {"new", "applied", "removed"}:
         raise ValueError("Application status must be new, applied or removed.")
-    from src import job_groups
     initialize_database()
     updated_at = datetime.now(timezone.utc)
     with get_connection() as connection:
@@ -2771,23 +2813,176 @@ def update_application_status(
             if target is None:
                 change = ApplicationStatusChange((), None)
             else:
-                job_groups.note_overwritten_application(connection, record_key, status)
-                connection.execute(
-                    """
-                    INSERT INTO application_status (record_key, status, updated_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT (record_key) DO UPDATE SET
-                        status = excluded.status, updated_at = excluded.updated_at
-                    """, [record_key, status, updated_at],
-                )
+                _save_application_statuses(connection, [(record_key, status, updated_at)])
                 change = (ApplicationStatusChange((record_key,), target[0])
                           if reviewable_jobs is None else
-                          _status_snapshot_change(connection, record_key, target[0], reviewable_jobs))
+                          _status_snapshot_change(connection, (record_key,), target[0], reviewable_jobs))
             connection.execute("COMMIT")
         except Exception:
             connection.execute("ROLLBACK")
             raise
     return change
+
+
+@dataclass(frozen=True)
+class BulkRemoval:
+    """One bulk Remove: what was saved, what was skipped, and what Undo restores."""
+    removed: tuple[str, ...]
+    skipped_applied: tuple[str, ...]
+    already_removed: tuple[str, ...]
+    not_found: tuple[str, ...]
+    updated_at: datetime | None
+    # (record_key, status, updated_at) stored before this batch; status None means no saved status.
+    previous: tuple[tuple[str, str | None, datetime | None], ...]
+    change: ApplicationStatusChange
+    # (record_key, applied_at) before this batch: when the record was applied to, if it ever was.
+    application_dates: tuple[tuple[str, datetime | None], ...] = ()
+
+
+@dataclass(frozen=True)
+class BulkUndo:
+    restored: tuple[str, ...]
+    changed_since: tuple[str, ...]
+    change: ApplicationStatusChange
+
+
+def _register_group_status(connection, record_keys):
+    """Register effective_application_status over the records' whole jobs only.
+
+    That is the P5 status group of every copy in their job groups. Same rules as the full view,
+    evaluated on just those groups' members, as the enrichment dispatch guard does: every row the status SQL reads for a record belongs to its group, so the
+    result for these members equals the full-table result. Membership comes from the process's
+    cached graph (``PostingMembership``), revalidated against the current inputs on every use, so
+    the graph is not rebuilt per save. Actions and records are read live, including this
+    transaction's writes. Call inside the transaction that reads and writes the statuses.
+    """
+    from src import job_groups
+    from src.enrich_jobs import dispatch_membership  # imports this module
+
+    members = dispatch_membership().group_members(connection, job_groups.whole_jobs(connection, record_keys))
+    connection.execute("""
+        CREATE OR REPLACE TEMP TABLE bulk_status_associations (
+            record_key VARCHAR, canonical_key VARCHAR, source_key VARCHAR, local_key VARCHAR,
+            sharing_scope VARCHAR, conflicting_posting_identity BOOLEAN, canonical_join_safe BOOLEAN)
+    """)
+    if members:
+        connection.executemany("INSERT INTO bulk_status_associations VALUES (?, ?, ?, ?, ?, ?, ?)",
+                               [list(row) for row in members])
+    for name, table in (("bulk_status_raw_jobs", "raw_jobs"), ("bulk_status_actions", "application_status")):
+        connection.execute(f"CREATE OR REPLACE TEMP VIEW {name} AS SELECT * FROM {table}"
+                           " WHERE record_key IN (SELECT record_key FROM bulk_status_associations)")
+    _register_effective_application_status(
+        connection, associations="bulk_status_associations", application_status="bulk_status_actions",
+        raw_jobs="bulk_status_raw_jobs")
+
+
+def _applied_on_same_card(record_keys, jobs):
+    """Records whose card (any collapsed copy in the session snapshot) shows Applied."""
+    if not jobs:
+        return set()
+    card = {job["record_key"]: ui_duplicate_key(job) for job in jobs}
+    applied_cards = {card[job["record_key"]] for job in jobs if job.get("application_status") == "applied"}
+    return {key for key in record_keys if card.get(key) in applied_cards}
+
+
+def remove_application_statuses(
+    record_keys: list[str],
+    reviewable_jobs: list[dict[str, Any]] | None = None,
+) -> BulkRemoval:
+    """Mark many records Removed in one transaction: all or nothing.
+
+    Grouping is read once, for all records. Each record follows the single Remove rules (its own action, shared
+    through the whole job), except that Applied is never overwritten: a record is skipped
+    when it, any copy in its job group, or any copy on its card is Applied. Records
+    already Removed are left untouched, so their time and Undo stay as they were.
+    """
+    keys = list(dict.fromkeys(key for key in record_keys if key))
+    from src import job_groups
+    empty = ApplicationStatusChange((), None)
+    if not keys:
+        return BulkRemoval((), (), (), (), None, (), empty)
+    initialize_database()
+    updated_at = datetime.now(timezone.utc)
+    on_applied_card = _applied_on_same_card(keys, reviewable_jobs)
+    with get_connection() as connection:
+        connection.execute("BEGIN TRANSACTION")
+        try:
+            _register_group_status(connection, keys)
+            group = _action_group_sql(connection, "e")
+            rows = connection.execute(f"""
+                WITH effective AS MATERIALIZED (SELECT * FROM effective_application_status),
+                applied_groups AS (
+                    SELECT DISTINCT {group} AS applied_group FROM effective e
+                    JOIN application_status s USING(record_key) WHERE s.status = 'applied'
+                )
+                SELECT e.record_key, e.application_status, s.status, s.updated_at,
+                       {group} IN (SELECT applied_group FROM applied_groups)
+                FROM effective e LEFT JOIN application_status s USING(record_key)
+                WHERE e.record_key IN (SELECT unnest(?))
+            """, [keys]).fetchall()
+            found = {row[0]: row[1:] for row in rows}
+            removed, skipped, already, previous = [], [], [], []
+            for key in keys:
+                if key not in found:
+                    continue
+                effective, stored, stored_at, group_applied = found[key]
+                if effective == "applied" or stored == "applied" or group_applied or key in on_applied_card:
+                    skipped.append(key)
+                elif effective == "removed":
+                    already.append(key)
+                else:
+                    removed.append(key)
+                    previous.append((key, stored, stored_at))
+            application_dates = job_groups.application_dates(connection, removed)
+            _save_application_statuses(connection, [(key, "removed", updated_at) for key in removed])
+            change = (_status_snapshot_change(connection, tuple(removed), None, reviewable_jobs or [])
+                      if removed else empty)
+            connection.execute("COMMIT")
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise
+    return BulkRemoval(tuple(removed), tuple(skipped), tuple(already),
+                       tuple(key for key in keys if key not in found),
+                       updated_at if removed else None, tuple(previous), change, application_dates)
+
+
+def undo_bulk_removal(
+    batch: BulkRemoval,
+    reviewable_jobs: list[dict[str, Any]] | None = None,
+) -> BulkUndo:
+    """Restore exactly what one bulk Remove replaced, in one transaction.
+
+    Only records still holding that batch's own Removed action are restored; a record changed
+    again afterwards is left as it is. A record that had no saved status gets none again.
+    """
+    from src import job_groups
+    empty = ApplicationStatusChange((), None)
+    if not batch.removed or batch.updated_at is None:
+        return BulkUndo((), (), empty)
+    initialize_database()
+    with get_connection() as connection:
+        connection.execute("BEGIN TRANSACTION")
+        try:
+            _register_group_status(connection, batch.removed)
+            current = dict(connection.execute(
+                "SELECT record_key, status = 'removed' AND updated_at = ? FROM application_status"
+                " WHERE record_key IN (SELECT unnest(?))", [batch.updated_at, list(batch.removed)]).fetchall())
+            restore = [row for row in batch.previous if current.get(row[0])]
+            restored = tuple(row[0] for row in restore)
+            _save_application_statuses(connection, [row for row in restore if row[1] is not None])
+            cleared = [row[0] for row in restore if row[1] is None]
+            if cleared:
+                connection.execute("DELETE FROM application_status WHERE record_key IN (SELECT unnest(?))",
+                                   [cleared])
+            job_groups.restore_application_dates(
+                connection, [row for row in batch.application_dates if row[0] in restored])
+            change = (_status_snapshot_change(connection, restored, None, reviewable_jobs or [])
+                      if restored else empty)
+            connection.execute("COMMIT")
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise
+    return BulkUndo(restored, tuple(key for key in batch.removed if key not in restored), change)
 
 
 def automatic_statuses(connection, record_keys=None):

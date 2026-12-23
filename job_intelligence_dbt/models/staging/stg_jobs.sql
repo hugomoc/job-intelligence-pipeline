@@ -35,6 +35,10 @@ jobs_with_exact_identity as (
     select
         *,
         case
+            -- JobLookup links identify no job: the uid is the alert account and the
+            -- page name is built from the title and city. Each record stands alone.
+            when trim(normalized_source) = 'joblookup'
+                then normalized_source || '|record:' || record_key
             when nullif(source_job_id, '') is not null
                 then normalized_source || '|' || lower(trim(source_job_id))
             when nullif(linkedin_job_id, '') is not null

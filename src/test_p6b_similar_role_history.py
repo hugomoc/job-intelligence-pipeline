@@ -135,7 +135,12 @@ def jobs_app(monkeypatch):
 
 
 def cards(app, tab=0):
-    return [node for node in app.tabs[tab].children.values()
+    nodes = list(app.tabs[tab].children.values())
+    # The Jobs tab's cards are drawn inside the bulk Remove list (one fragment container).
+    job_list = [node for node in nodes if any(button.key == "bulk-remove-button" for button in getattr(node, "button", ()))]
+    if job_list:
+        nodes = list(job_list[0].children.values())
+    return [node for node in nodes
             if hasattr(node, "subheader") and node.subheader and node.get("html")]
 
 

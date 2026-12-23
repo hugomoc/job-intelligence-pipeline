@@ -424,19 +424,49 @@ def mark_link_proven(record_keys) -> int:
     return len(lifted)
 
 
-def note_overwritten_application(connection, record_key: str, status: str) -> None:
-    """Keep the date of an application whose recorded action becomes Removed.
+def note_overwritten_applications(connection, rows) -> None:
+    """Keep the date of each application whose recorded action becomes Removed.
 
-    Called before the write. Setting the record back to New withdraws the application.
+    ``rows`` are the (record_key, status, updated_at) about to be written. Setting a record
+    back to New withdraws its application.
     """
     if not active(connection):
         return
-    if status == "removed":
+    if removed := [row[0] for row in rows if row[1] == "removed"]:
         connection.execute("""
             UPDATE job_groups SET applied_at = s.updated_at FROM application_status s
-            WHERE s.record_key = job_groups.record_key AND s.status = 'applied' AND s.record_key = ?""", [record_key])
-    elif status == "new":
-        connection.execute("UPDATE job_groups SET applied_at = NULL WHERE record_key = ?", [record_key])
+            WHERE s.record_key = job_groups.record_key AND s.status = 'applied'
+              AND s.record_key IN (SELECT unnest(?::VARCHAR[]))""", [removed])
+    if renewed := [row[0] for row in rows if row[1] == "new"]:
+        connection.execute("UPDATE job_groups SET applied_at = NULL WHERE record_key IN (SELECT unnest(?::VARCHAR[]))",
+                           [renewed])
+
+
+def application_dates(connection, record_keys) -> tuple:
+    """(record_key, applied_at) as stored now, for an Undo to put back."""
+    if not record_keys or not active(connection):
+        return ()
+    return tuple(connection.execute(
+        "SELECT record_key, applied_at FROM job_groups WHERE record_key IN (SELECT unnest(?::VARCHAR[]))",
+        [list(record_keys)]).fetchall())
+
+
+def restore_application_dates(connection, dates) -> None:
+    if dates and active(connection):
+        connection.executemany("UPDATE job_groups SET applied_at = ? WHERE record_key = ?",
+                               [[applied_at, key] for key, applied_at in dates])
+
+
+def whole_jobs(connection, record_keys) -> list[str]:
+    """The records and every other copy in their job groups."""
+    keys = list(dict.fromkeys(record_keys))
+    if not keys or not active(connection):
+        return keys
+    copies = [key for key, in connection.execute("""
+        SELECT record_key FROM job_groups WHERE job_group IN (
+            SELECT job_group FROM job_groups WHERE record_key IN (SELECT unnest(?::VARCHAR[])))
+        ORDER BY record_key""", [keys]).fetchall()]
+    return list(dict.fromkeys(keys + copies))
 
 
 # --- Reading ---------------------------------------------------------------------------

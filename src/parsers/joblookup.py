@@ -2,7 +2,7 @@
 
 import re
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 from bs4 import BeautifulSoup, Tag
 
@@ -81,17 +81,6 @@ def extract_job_links(
     return job_links
 
 
-def extract_source_job_id(url: str) -> str | None:
-    parsed = urlparse(url)
-    query = parse_qs(parsed.query)
-
-    if query.get("uid"):
-        return query["uid"][0]
-
-    slug = parsed.path.rstrip("/").split("/")[-1]
-    return slug or None
-
-
 def parse_primary_card(card: Tag) -> dict[str, Any] | None:
     titles = card.select("a.a[href] > .a__text")
     if len(titles) != 1:
@@ -129,8 +118,8 @@ def parse_primary_card(card: Tag) -> dict[str, Any] | None:
 
     return {
         "source": "joblookup",
-        # The digest repeats its alert-level uid across different postings.
-        # The exact card dispatch URL still supplies the existing record key.
+        # No job ID: the link's uid is the alert account, and its page name is built
+        # from the title and city. The exact card link still supplies the record key.
         "source_job_id": None,
         "title": title,
         "company_name": companies[0],
@@ -202,7 +191,7 @@ def parse_joblookup_email(
     return [
         {
             "source": "joblookup",
-            "source_job_id": extract_source_job_id(job_links[0]),
+            "source_job_id": None,  # see parse_primary_card
             "title": title,
             "company_name": "Unknown company",
             "location": location,
