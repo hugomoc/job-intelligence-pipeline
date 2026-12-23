@@ -2320,6 +2320,8 @@ def load_all_jobs(
     from src.actionability import attach_cached
     with (nullcontext(snapshot) if snapshot is not None else get_connection()) as connection:
         attach_cached(jobs, connection)
+        from src import closed_jobs
+        closed_jobs.attach(connection, jobs)
     from src.description_attachment import annotate_description_attachments
     with (nullcontext(snapshot) if snapshot is not None else get_connection()) as connection:
         annotate_description_attachments(connection, jobs)
@@ -2473,7 +2475,7 @@ def verified_display_representative_rank(job: dict[str, Any]) -> tuple:
 
 def job_copy_rank(job: dict[str, Any]) -> tuple:
     """The copy that represents a job: its full description, then its saved score."""
-    return (job.get("description_state") != "FULL_JD", bool(job.get("link_unproven")), not has_current_complete_ai_score(job),
+    return (job.get("description_state") != "FULL_JD", bool(job.get("copy_closed")), bool(job.get("link_unproven")), not has_current_complete_ai_score(job),
             *verified_display_representative_rank(job))
 
 
@@ -3568,7 +3570,7 @@ def reviewable_job_metrics(reviewable_jobs: list[dict[str, Any]]) -> dict[str, A
         "new_jobs": sum(
             1
             for job in reviewable_jobs
-            if job.get("application_status", "new") == "new"
+            if job.get("application_status", "new") == "new" and not job.get("job_closed")
         ),
         "applied_jobs": sum(
             1

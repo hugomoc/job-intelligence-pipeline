@@ -130,6 +130,7 @@ class VerifiedDisplayTests(unittest.TestCase):
         import ast
         from pathlib import Path
         from unittest.mock import Mock
+        from src.ui.job_copies import matches_status
         old = posting('august', source='welcometothejungle', source_job_id=None,
             exact_posting_key='welcometothejungle|record:august',
             apply_url='https://u9255466.ct.sendgrid.net/ls/click?upn=august',
@@ -154,7 +155,7 @@ class VerifiedDisplayTests(unittest.TestCase):
                 and ast.unparse(node.test) == "status_filter != 'All'")
             for selection, expected in [('New', {'october'}), ('Removed', {'august'}),
                                          ('All', {'august', 'october'})]:
-                namespace = dict(status_filter=selection, filtered_jobs=cards)
+                namespace = dict(status_filter=selection, filtered_jobs=cards, matches_status=matches_status)
                 exec(compile(ast.Module(body=[status_filter], type_ignores=[]),
                     'streamlit_app.py', 'exec'), namespace)
                 self.assertEqual({j['record_key'] for j in namespace['filtered_jobs']}, expected)

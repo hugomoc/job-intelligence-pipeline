@@ -95,6 +95,19 @@ def apply_status_change(state, change, status):
     return change
 
 
+def apply_closed_change(state, change):
+    """Patch the session snapshot with a saved Closed / Not closed click, for every copy of the job."""
+    from src.actionability import settings, now_utc
+    config, now = settings(), now_utc()
+    for job in state.get('jobs_snapshot', []):
+        if job['record_key'] in change.overlays:
+            job.update(change.overlays[job['record_key']])
+            job['job_review_bucket'] = classify_job_review_bucket(job, actionability_config=config, now=now)
+    state['jobs_snapshot_version'] = state.get('jobs_snapshot_version', 0) + 1
+    state.pop('scoring_backlog_snapshot', None)     # the job left or joined the jobs to score
+    return change
+
+
 def actionability_saved(state):
     """refresh_daily already patched rows from persisted results: bump revision.
 

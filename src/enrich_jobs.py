@@ -1957,6 +1957,10 @@ def skip_automatic_enrichment_dispatch(job, skips):
         # Another copy of the same job may have been applied to or removed meanwhile.
         with get_connection() as connection:
             status = job_groups.handled(connection, job["record_key"])
+            if not status:
+                from src import closed_jobs
+                status = "closed" if closed_jobs.states(connection, [job["record_key"]]).get(
+                    job["record_key"], closed_jobs.DEFAULTS)["job_closed"] else None
     if status:
         _note_handled_skip(skips, current, status)
     elif skips is not None:
@@ -3215,6 +3219,8 @@ def save_enrichment_attempt(
     description_update: JobDescriptionResult | None = None,
     description_update_trusted: bool = False,
 ) -> EnrichmentSaveOutcome | None:
+    from src import closed_jobs
+    closed_jobs.record_enrichment_pages(job, official_resolution)
     final_status = status or result.status
     alert_withheld = bool(job.get("original_alert_withheld"))
     if official_resolution is None and (
@@ -3930,6 +3936,7 @@ def fetch_verified_official_description(
             OfficialJobCandidate(url=url, label="", source="verified_official_direct"),
             client, require_full_jd=True,
         )
+        job.setdefault("opened_job_pages", []).append((url, result))
         if result.status == "enriched":
             validation = validate_enrichment_identity(job, result)
             # Same specific posting: key AND tenant scope. iCIMS/Greenhouse keys
@@ -4057,6 +4064,7 @@ def process_enrichment_job(
     job["alert_gate"] = observed_alert_gate(job)   # earlier evidence stands until the alert is read again
     job["alert_gate_observed"] = False
     job["recovery_trace"] = []
+    job["opened_job_pages"] = []   # (link, result): saved by closed_jobs before anything else
     job.pop("search_skipped_reason", None)
     job["ambiguous_direct_candidates"] = ()   # opened for the search stage below
     known_posting = None
@@ -4088,6 +4096,7 @@ def process_enrichment_job(
         )
         trace_stage("known_verified_posting", known_posting.stored_status)
         if (known_posting.updated or not incomplete_description(known_posting.result)
+                or known_posting.result.page_state == "CLOSED"   # a closed job is not searched for
                 or job.get("manual_description_active")
                 or known_posting.official_resolution.status != OFFICIAL_FOUND_VERIFIED):
             return known_posting
@@ -4214,6 +4223,7 @@ def process_enrichment_job(
         started = time.monotonic()
         source_result = fetch_job_description(url=job["apply_url"], client=client)
         source_fetched = True
+        job["opened_job_pages"].append((job["apply_url"], source_result))
         gate = protected_alert_gate(job["apply_url"], source_result)
         if gate or 200 <= (source_result.http_status or 0) < 300:
             job["alert_gate"] = gate   # only an answer from the alert URL itself changes this
@@ -4302,7 +4312,10 @@ def process_enrichment_job(
 
     # Public search. Applicable while the link or the description is incomplete.
     # A staffing agency is never searched for, employer-only work included.
-    search_wanted = bool(lookup_wanted and not agency and not direct_deferred and not objectives_met())
+    # A paid search is not spent on a posting whose own page says it is closed.
+    from src.closed_jobs import reading
+    search_wanted = bool(lookup_wanted and not agency and not direct_deferred and not objectives_met()
+                         and not (source_fetched and reading(job, source_result).state == "CLOSED"))
     if agency and lookup_wanted and not has_link():
         job["search_skipped_reason"] = "staffing_agency_manual_review"
     search_ready = agency or known_searched or (not lookup_allowed and prior_public_search_concluded(job))

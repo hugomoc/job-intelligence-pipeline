@@ -881,7 +881,8 @@ def fetch_candidate_description(
         incomplete = (result.word_count < MINIMUM_FULL_DESCRIPTION_WORDS
                       or not description_has_quality_signals(result.description))
     from dataclasses import replace as _with
-    result = _ats_posting_detail_fallback(candidate, client, result, incomplete)
+    from src.enrichment.job_description import keep_page_state
+    result = keep_page_state(_ats_posting_detail_fallback(candidate, client, result, incomplete), result)
     if result.status == "enriched" and require_full_jd:
         incomplete = incomplete_description(result)
     elif result.status == "enriched":
@@ -893,9 +894,13 @@ def fetch_candidate_description(
                   }.get(result.status, f"skipped: fetch status {result.status}")
         return _with(result, browser_fallback=reason)
 
-    dynamic_result = fetch_dynamic_job_description(
+    if result.page_state == "CLOSED":
+        # The page already said that this job is closed: nothing is left to render.
+        return _with(result, browser_fallback="skipped: the page says the job is closed")
+
+    dynamic_result = keep_page_state(fetch_dynamic_job_description(
         candidate.url
-    )
+    ), result)
 
     if dynamic_result is None:
         return _with(result, browser_fallback="attempted: browser unavailable or failed")
@@ -909,7 +914,8 @@ def fetch_candidate_description(
     if dynamic_result.word_count > result.word_count:
         return _with(dynamic_result, browser_fallback="attempted: rendered page used (no full description)")
 
-    return _with(result, browser_fallback=f"attempted: rendered result not better ({dynamic_result.status})")
+    return _with(keep_page_state(result, dynamic_result),
+                 browser_fallback=f"attempted: rendered result not better ({dynamic_result.status})")
 
 
 def candidate_order_key(

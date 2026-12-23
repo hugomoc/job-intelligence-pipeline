@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from src.closed_jobs import is_closed, not_checked
 from src.ui.date_filters import matches_date_range, pacific_date
 
 STATUS_LABELS = {"applied": "Applied", "removed": "Removed"}
@@ -24,6 +25,25 @@ def split_jobs(jobs):
     others = sorted((job for job in jobs if job.get("description_state") != "FULL_JD"), key=latest_alert, reverse=True)
     return (main, [job for job in others if not job.get("job_archived")],
             [job for job in others if job.get("job_archived")])
+
+
+def matches_status(job, selected) -> bool:
+    """The Status filter. A closed job that is still New is listed under Closed only."""
+    status = job.get("application_status", "new")
+    if selected == "All":
+        return True
+    if selected == "Closed":
+        return is_closed(job)
+    return status == selected.casefold() and not (status == "new" and is_closed(job))
+
+
+def closed_note(job) -> str | None:
+    """Closed, Possibly closed or Not checked, from the pages opened for this job."""
+    if job.get("job_closed"):
+        return f"{job.get('job_closed_note') or 'Closed'} ({pacific_date(job['job_closed_at'])})"
+    if job.get("job_possibly_closed"):
+        return "Possibly closed"
+    return "Not checked: its links are protected and are never opened automatically" if not_checked(job) else None
 
 
 def with_copies(job):
@@ -60,7 +80,9 @@ def render_copies(st, job) -> None:
             target = select_job_open_target(copy)
             text = " · ".join(str(value) for value in (
                 copy.get("source"), copy.get("company_name"), copy.get("title"), copy.get("location"),
-                pacific_date(copy.get("sent_at")), LINK_WARNING if copy.get("link_unproven") else None) if value)
+                pacific_date(copy.get("sent_at")), LINK_WARNING if copy.get("link_unproven") else None,
+                "Closed on this site" if copy.get("copy_closed") else
+                "Possibly closed" if copy.get("copy_possibly_closed") else None) if value)
             details, link = st.columns([5, 1])
             details.caption(text)
             if target.url:
@@ -75,12 +97,11 @@ def render_waiting(st, waiting, archived, render_job, page_sizes, paginate, earl
                "alert is more than 45 days old: it is no longer searched, and a new alert brings it back.")
     columns = st.columns([1.2, 1.2, 1, 1, 3])
     view = columns[0].selectbox("Show", ["Waiting", "Archived"], key="waiting-view")
-    status = columns[1].selectbox("Status", ["New", "Applied", "Removed", "All"], key="waiting-status")
+    status = columns[1].selectbox("Status", ["New", "Applied", "Removed", "Closed", "All"], key="waiting-status")
     size = columns[2].selectbox("Jobs per page", list(page_sizes), key="waiting-page-size")
     low_fit = columns[4].checkbox("Include low fit", key="waiting-low-fit")
     jobs = archived if view == "Archived" else waiting
-    if status != "All":
-        jobs = [job for job in jobs if job.get("application_status", "new") == status.casefold()]
+    jobs = [job for job in jobs if matches_status(job, status)]
     found = len(jobs)
     if not low_fit:
         jobs = relevant(jobs)       # only the list being shown: this runs on every click

@@ -47,7 +47,8 @@ from src.ui.job_recommendation_service import (
     prepare_resume_upload,
     process_resume_upload,
 )
-from src.ui.job_copies import (LINK_WARNING, applied_note, job_sources, render_copies, render_repeats,
+from src import closed_jobs
+from src.ui.job_copies import (LINK_WARNING, applied_note, closed_note, job_sources, matches_status, render_copies, render_repeats,
     render_waiting, split_jobs)
 from src.ui.job_links import select_job_open_target
 from src.ui.job_pipeline_state import derive_job_pipeline_state, with_scoring_queue_membership
@@ -76,7 +77,7 @@ from src.description_attachment import (
 
 from src.ui.jobs_snapshot import (
     invalidate_data, jobs_snapshot, display_snapshot, scoring_snapshot,
-    patch_status, actionability_saved, operation_snapshot, similar_role_summaries,
+    patch_status, apply_closed_change, actionability_saved, operation_snapshot, similar_role_summaries,
 )
 
 
@@ -93,6 +94,32 @@ def change_application_status(record_key, status):
         # potentially stale status in the view. No network check is requested.
         invalidate_data(st.session_state, "status persistence error")
         st.session_state["status_change_error"] = "Could not update application status. Please retry."
+
+
+def change_closed(work, *args, title=None):
+    """Closed, Not closed and Undo: one save for the whole job, then the view is patched."""
+    st.session_state.pop("closed_result", None)
+    try:
+        change = apply_closed_change(st.session_state, work(*args))
+    except Exception:
+        invalidate_data(st.session_state, "closed mark persistence error")
+        st.session_state["status_change_error"] = "Could not save the closed mark. Please retry."
+        return
+    if title:
+        st.session_state["closed_result"] = {"title": title, "change": change}
+
+
+def show_closed_result():
+    result = st.session_state.get("closed_result")
+    if not result:
+        return
+    message, undo = st.columns([5, 1], vertical_alignment="center")
+    if not result["change"].saved:
+        message.info(f"{result['title']} stays Applied. It was not marked closed.")
+        return
+    message.success(f"{result['title']} marked closed. It moved to the Closed filter.")
+    undo.button("Undo", key="closed-undo", on_click=change_closed,
+                args=(closed_jobs.undo_mark, result["change"]), width="stretch")
 
 
 def separate_copy(record_key):
@@ -512,7 +539,7 @@ def render_job_listing(job: dict, similar_role=None, select=None) -> None:
 
         open_target = select_job_open_target(job)
         with actions:
-            open_action, apply_action, remove_action = st.columns(3, gap="small")
+            open_action, apply_action, remove_action, closed_action = st.columns(4, gap="small")
             with open_action:
                 if open_target.url:
                     st.link_button(open_target.label, open_target.url, width="stretch")
@@ -531,6 +558,15 @@ def render_job_listing(job: dict, similar_role=None, select=None) -> None:
                         on_click=change_application_status,
                         args=(record_key, "removed"), width="stretch",
                     )
+                with closed_action:
+                    if job.get("job_closed"):
+                        st.button("Not closed", key=f"reopen-{record_key}", on_click=change_closed,
+                                  args=(closed_jobs.reopen, record_key), width="stretch",
+                                  help="Bring this job back to the New list.")
+                    else:
+                        st.button("Closed", key=f"closed-{record_key}", on_click=change_closed,
+                                  args=(closed_jobs.mark_closed, record_key), kwargs={"title": job["title"]},
+                                  width="stretch", help="Mark every copy of this job as closed.")
 
         metadata = []
         if job.get("posted_age_text"):
@@ -584,6 +620,8 @@ def render_job_listing(job: dict, similar_role=None, select=None) -> None:
         elif job.get("application_status_scope") == "same_job":
             notes.append(f"{APPLICATION_STATUS_LABELS.get(application_status, application_status)} on another copy "
                          f"of this job ({job.get('application_status_source') or 'another source'})")
+        if closed := closed_note(job):
+            notes.append(closed)
         if applied := applied_note(job):
             notes.append(applied)
         if job.get("has_current_complete_ai_assessment"):
@@ -738,6 +776,7 @@ st.title("Job Intelligence")
 
 if st.session_state.get("status_change_error"):
     st.error(st.session_state.pop("status_change_error"))
+show_closed_result()
 
 if "show_saved_jobs" not in st.session_state:
     st.session_state["show_saved_jobs"] = False
@@ -1340,7 +1379,7 @@ with jobs_tab:
                             [job for job in all_jobs if job["record_key"] in recovery_activity_keys])
                         with bind(observed_workflow):
                             actionability_metrics = stage("actionability")(refresh_daily)(activity_jobs)
-                    if actionability_metrics["checks"]:
+                    if actionability_metrics["checks"] or actionability_metrics.get("job_site_checks"):
                         actionability_saved(st.session_state)
                         all_jobs = display_snapshot(st.session_state)
                     st.caption("Current posting checks: " + "; ".join(
@@ -1384,6 +1423,7 @@ with jobs_tab:
                 "New",
                 "Applied",
                 "Removed",
+                "Closed",
             ],
             index=1,
         )
@@ -1547,12 +1587,7 @@ with jobs_tab:
     filtered_jobs = all_jobs
 
     if status_filter != "All":
-        selected_status = status_filter.casefold()
-        filtered_jobs = [
-            job
-            for job in filtered_jobs
-            if job.get("application_status", "new") == selected_status
-        ]
+        filtered_jobs = [job for job in filtered_jobs if matches_status(job, status_filter)]
 
     if source_filter != "All":
         filtered_jobs = [
@@ -1650,8 +1685,9 @@ with jobs_tab:
     visible_new_count = sum(
         1
         for job in all_jobs
-        if job.get("application_status", "new") == "new"
+        if matches_status(job, "New")
     )
+    visible_closed_count = sum(matches_status(job, "Closed") for job in all_jobs)
     visible_removed_count = sum(
         1
         for job in all_jobs
@@ -1783,7 +1819,7 @@ with jobs_tab:
         f"Needs enrichment: {needs_enrichment_count}. "
         f"Full JD: {full_jd_count}. Partial JD: {partial_jd_count}. "
         f"New: {visible_new_count}. Applied: {visible_applied_count}. "
-        f"Removed: {visible_removed_count}. "
+        f"Removed: {visible_removed_count}. Closed: {visible_closed_count}. "
         f"Title-classified as filtered out: {title_filtered_count}"
     )
 

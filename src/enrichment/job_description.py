@@ -124,6 +124,28 @@ class JobDescriptionResult:
     # Already-retrieved company evidence disagrees (JobPosting nodes, embedded
     # posting data or API detail). Such a result has no usable ATS company.
     company_evidence_conflict: bool = False
+    # What the opened page says about the job being closed (closed_notice.page_state).
+    page_state: str = ""
+    page_notice: str = ""
+
+
+def with_page_state(result, html_text, *, now=None):
+    """Every page opened for a job is scanned here, before its result is saved or scored."""
+    from dataclasses import replace
+    from src.enrichment.closed_notice import page_state
+    found = page_state(html_text, requested_url=result.requested_url, final_url=result.final_url,
+                       http_status=result.http_status, job_title=result.resolved_title, now=now)
+    return replace(result, page_state=found.state, page_notice=found.notice)
+
+
+def keep_page_state(result, earlier):
+    """``result`` replaced ``earlier`` for the same posting: a closed notice seen on either page stands."""
+    from dataclasses import replace
+    from src.enrichment.closed_notice import CLOSED, POSSIBLY_CLOSED, UNKNOWN
+    strength = {CLOSED: 3, "OPEN": 2, POSSIBLY_CLOSED: 1}
+    if result is None or strength.get(earlier.page_state, 0) <= strength.get(result.page_state, 0):
+        return result
+    return replace(result, page_state=earlier.page_state or UNKNOWN, page_notice=earlier.page_notice)
 
 
 def policy_skipped_result(url: str, destination: str, kind: str | None = None) -> JobDescriptionResult:
@@ -828,7 +850,12 @@ def extract_job_description_from_html(
     html_text: str,
     extraction_method_prefix: str | None = None,
 ) -> JobDescriptionResult:
-    """Turn already-fetched HTML into a normalized description result."""
+    """Turn already-fetched HTML into a normalized description result with its page state."""
+    result = _extract_job_description(requested_url, final_url, http_status, html_text, extraction_method_prefix)
+    return with_page_state(result, html_text)
+
+
+def _extract_job_description(requested_url, final_url, http_status, html_text, extraction_method_prefix):
     soup = BeautifulSoup(
         html_text,
         "html.parser",
@@ -1097,7 +1124,7 @@ def fetch_job_description(
     http_status = response.status_code
 
     if is_unsafe_linkedin_posting_redirect(url, final_url):
-        return JobDescriptionResult(
+        return with_page_state(JobDescriptionResult(
             requested_url=url,
             final_url=final_url,
             status="no_description",
@@ -1109,7 +1136,7 @@ def fetch_job_description(
                 "Original LinkedIn posting redirected to a generic, expired, "
                 "or different job page; do not reuse that page as its JD."
             ),
-        )
+        ), response.text)
 
     if http_status in {
         401,
@@ -1133,7 +1160,7 @@ def fetch_job_description(
         )
 
     if http_status >= 400:
-        return JobDescriptionResult(
+        return with_page_state(JobDescriptionResult(
             requested_url=url,
             final_url=final_url,
             status="fetch_error",
@@ -1144,7 +1171,7 @@ def fetch_job_description(
             error_message=(
                 f"HTTP status {http_status}."
             ),
-        )
+        ), response.text)
 
     content_type = response.headers.get(
         "content-type",
