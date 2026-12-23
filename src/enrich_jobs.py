@@ -1151,10 +1151,12 @@ def load_verified_reuse_candidates(
             for description in cursor.description
         ]
         rows = cursor.fetchall()
+        unproven = job_groups.unproven_records(connection)   # their descriptions are never shared
 
     rows_as_dicts = [
         dict(zip(columns, row))
         for row in rows
+        if row[0] not in unproven
     ]
 
     trusted_candidates: list[dict[str, Any]] = []
@@ -1947,11 +1949,14 @@ def skip_automatic_enrichment_dispatch(job, skips):
         return True
     current["requires_trusted_posting_key"] = job.get("requires_trusted_posting_key")
     status = automatic_enrichment_exclusion(current)
+    if status and job.get("link_unproven") is not None:
+        with get_connection() as connection:
+            if job_groups.action_of_another_card(connection, job["record_key"], current["application_status_record_key"]):
+                status = None
     if not status:
         # Another copy of the same job may have been applied to or removed meanwhile.
         with get_connection() as connection:
-            if job_groups.handled(connection, job["record_key"]):
-                return True
+            status = job_groups.handled(connection, job["record_key"])
     if status:
         _note_handled_skip(skips, current, status)
     elif skips is not None:
@@ -1963,7 +1968,8 @@ def _with_pending_filter(connection, sql):
     """P16: the targeted prefilter keeps records that owe a paid search."""
     pending = ("OR raw_jobs.record_key IN (SELECT record_key FROM pending_paid_search)"
                if pending_paid_search_table_exists(connection) else "")
-    return sql.replace("/*P16_PENDING*/", pending)
+    return sql.replace("/*P16_PENDING*/", pending).replace(
+        "/*ROW_KEY*/", job_groups.row_key_sql(connection, "r.record_key", "p.local_key"))
 
 
 def _load_enrichment_rows(resume_hash, targeted_retry_only):
@@ -1973,7 +1979,7 @@ def _load_enrichment_rows(resume_hash, targeted_retry_only):
     """
     WITH all_jobs AS (
         -- Score joins stay local to the same scoped source identity.
-        SELECT r.record_key, r.description_updated_at, p.local_key AS posting_status_key
+        SELECT r.record_key, r.description_updated_at, /*ROW_KEY*/ AS posting_status_key
         FROM raw_jobs r JOIN posting_associations p USING(record_key)
     ),
     jobs AS (
@@ -4154,7 +4160,8 @@ def process_enrichment_job(
     # The alert URL itself is a specific posting on the company's ATS: a known
     # posting, read in the ATS tier. Never a second request for a posting the
     # verified refetch above already asked for.
-    source_is_company_ats = bool(ats_type_for_url(apply_url)) and looks_like_individual_posting_url(apply_url)
+    source_is_company_ats = (bool(ats_type_for_url(apply_url)) and looks_like_individual_posting_url(apply_url)
+                             and not job.get("link_unproven"))
     source_already_read = known_posting is not None and source_is_company_ats and same_specific_posting(
         apply_url, str(job.get("official_job_url") or ""))
     source_fetched = False
@@ -4315,7 +4322,13 @@ def process_enrichment_job(
 
     # The original alert URL, last.
     if needs_description and not description_complete and not source_reused and not source_is_company_ats:
-        if search_ready:
+        if job.get("link_unproven") and search_ready:
+            # The stored link may open a different job, so nothing is read from it.
+            trace_stage("original_alert", "skipped_unproven_link")
+            if known_posting is None and not has_link():
+                stored_status = "no_description"
+                stored_error = "Original alert not requested: its link may open a different job"
+        elif search_ready:
             read_source("original_alert")
         else:
             # An unfinished search is a deferral: the alert is not a way around it.

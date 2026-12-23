@@ -47,7 +47,7 @@ from src.ui.job_recommendation_service import (
     prepare_resume_upload,
     process_resume_upload,
 )
-from src.ui.job_copies import (applied_note, job_sources, render_copies, render_repeats,
+from src.ui.job_copies import (LINK_WARNING, applied_note, job_sources, render_copies, render_repeats,
     render_waiting, split_jobs)
 from src.ui.job_links import select_job_open_target
 from src.ui.job_pipeline_state import derive_job_pipeline_state, with_scoring_queue_membership
@@ -55,6 +55,7 @@ from src.ui.job_visibility import (
     REVIEW_BUCKET_LOW_FIT,
     REVIEW_BUCKET_NEEDS_REVIEW,
     REVIEW_BUCKET_RECOMMENDED,
+    REVIEW_FILTER_ALL_RELEVANT,
     REVIEW_FILTER_OPTIONS,
     JOB_STATE_UNVERIFIED_SCORED,
     count_job_review_buckets,
@@ -114,7 +115,7 @@ def repeats_snapshot():
         from src.database import get_connection
         with get_connection() as connection:
             cached = {"version": version, "jobs": job_groups.repeats(connection),
-                      "pairs": job_groups.company_pairs(connection), "excluded": job_groups.excluded_records(connection)}
+                      "pairs": job_groups.company_pairs(connection), "unproven": job_groups.unproven_links(connection)}
         st.session_state["repeats_snapshot"] = cached
     return cached
 
@@ -587,6 +588,8 @@ def render_job_listing(job: dict, similar_role=None) -> None:
                 "LOCATION_MISMATCH": "Location mismatch", "UNKNOWN": "Current status unknown"}[current_actionability])
         if open_target.note:
             notes.append(open_target.note)
+        if job.get("link_unproven"):
+            notes.append(LINK_WARNING)
         if card_state == JOB_STATE_UNVERIFIED_SCORED:
             notes.append("Unverified posting: the fit assessment stands, but the employer "
                          "link and current activity are not confirmed")
@@ -1793,7 +1796,9 @@ with waiting_tab:
     if not st.session_state["show_saved_jobs"]:
         st.info("Choose Show saved jobs to load jobs without a description.")
     else:
-        render_waiting(st, waiting_jobs, archived_jobs, render_job_listing, PAGE_SIZE_OPTIONS, paginate_items)
+        render_waiting(st, waiting_jobs, archived_jobs, render_job_listing, PAGE_SIZE_OPTIONS, paginate_items,
+                       lambda jobs: similar_role_summaries(st.session_state, jobs),
+                       lambda jobs: filter_jobs_by_review_filter(jobs, REVIEW_FILTER_ALL_RELEVANT))
 
 with repeats_tab:
     st.subheader("Repeats")
@@ -1803,7 +1808,7 @@ with repeats_tab:
         repeated = repeats_snapshot()
         render_repeats(st, repeated["jobs"], repeated["pairs"],
                        {job["record_key"]: job for job in st.session_state.get("jobs_snapshot", [])},
-                       repeated["excluded"], separate_copy, remove_company_pair)
+                       repeated["unproven"], separate_copy, remove_company_pair)
 
 with pending_verification_tab:
     st.subheader("Pending Verification")

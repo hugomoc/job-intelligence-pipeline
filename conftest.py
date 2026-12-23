@@ -37,6 +37,8 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", "grouping_off: checks the layers under duplicate job grouping, one record per job")
     if config.getoption("ignore_manual_only"):
         tree = ast.parse((REPO_ROOT / "scripts/run_ci_tests.py").read_text())
         manual_only = next(
@@ -66,6 +68,25 @@ def pytest_configure(config):
             os.environ["JOB_INTELLIGENCE_DB_PATH"] = previous
 
     config.add_cleanup(restore_database_path)
+
+
+@pytest.fixture(autouse=True)
+def _grouping_date(monkeypatch):
+    """Many fixtures use fixed December 2026 dates. Grouping judges their age on this day, so
+    they never become archived or expired as the real date moves on."""
+    from datetime import datetime, timezone
+    from src import job_groups
+    monkeypatch.setattr(job_groups, "_now", lambda: datetime(2026, 12, 22, 20, tzinfo=timezone.utc))
+
+
+@pytest.fixture(autouse=True)
+def _grouping_off_where_marked(request, monkeypatch):
+    """The only way to run without duplicate job grouping. It replaces two functions for one
+    marked test. The product has no setting, variable or argument that does this."""
+    if request.node.get_closest_marker("grouping_off"):
+        from src import job_groups
+        monkeypatch.setattr(job_groups, "active", lambda connection: False)
+        monkeypatch.setattr(job_groups, "refresh", lambda *args, **kwargs: None)
 
 
 def _localhost(host):

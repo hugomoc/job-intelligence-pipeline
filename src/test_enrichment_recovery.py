@@ -1,4 +1,5 @@
 """Offline regressions for bounded daily discovery and actionability recovery."""
+import pytest
 import json
 import os
 from datetime import datetime, timedelta, timezone
@@ -364,6 +365,7 @@ def test_recent_hidden_visibility_history_cooldown_and_unknown_dates():
     assert stats['recent_personal_history_preserved'] == 2 and stats['unknown_discovery_excluded'] == 1
 
 
+@pytest.mark.grouping_off
 def test_scoped_repository_queries_keep_status_graph_and_empty_means_no_work():
     from src.test_recommendation_repository import with_temp_review_database
     from src.test_scoring_queue_guards import seed_linked

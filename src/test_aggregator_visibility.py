@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -308,6 +309,7 @@ def test_unresolved_lensa_is_stored_enrichment_eligible_and_visible_unverified()
     with_temp_database(scenario)
 
 
+@pytest.mark.grouping_off
 def test_lensa_non_verified_statuses_are_visible_but_unverified() -> None:
     def scenario() -> None:
         for status in (
@@ -370,6 +372,7 @@ def test_verified_lensa_with_lensa_official_url_is_visible_but_not_verified() ->
     with_temp_database(scenario)
 
 
+@pytest.mark.grouping_off
 def test_direct_jobs_remain_visible() -> None:
     def scenario() -> None:
         seed_job(
@@ -391,6 +394,7 @@ def test_direct_jobs_remain_visible() -> None:
     with_temp_database(scenario)
 
 
+@pytest.mark.grouping_off
 def test_visibility_counts_pagination_and_scoring_eligibility_for_unresolved_aggregators() -> None:
     def scenario() -> None:
         for index in range(10):

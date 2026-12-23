@@ -328,8 +328,11 @@ def _blocked_reason(connection, record_key, description, active, resume_hash) ->
         attempt = connection.execute(
             "SELECT status FROM job_enrichment_attempts WHERE record_key = ?",
             [record_key]).fetchone() if _table_exists(connection, "job_enrichment_attempts") else None
+        from src import job_groups
         from src.repositories.recommendation_repository import description_state
-        state = description_state({"description": description, "enrichment_status": attempt[0] if attempt else None,
+        state = description_state({"description": description,
+                                   "description_withheld": record_key in job_groups.withheld_descriptions(connection),
+                                   "enrichment_status": attempt[0] if attempt else None,
                                    "raw_description_word_count": len(str(description or "").split())})
         if state not in FORM_DESCRIPTION_STATES:
             return "This job already has a complete description."

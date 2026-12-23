@@ -415,6 +415,7 @@ def test_10_pending_search_is_visible_without_an_official_status():
         != "PAID_SEARCH_PENDING"
 
 
+@pytest.mark.grouping_off
 def test_10_dashboard_loader_attaches_pending_state():
     from src.repositories import recommendation_repository as repository
     from src.test_recommendation_repository import seed_review_job, with_temp_review_database

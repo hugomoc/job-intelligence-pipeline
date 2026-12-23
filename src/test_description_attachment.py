@@ -4,6 +4,7 @@ Disposable DuckDB databases, fake providers, network blocked. Covers the approve
 policies: Option B for historical resolution_rejected attempts, the V1 form
 visibility, verified-official precedence and per-record rule refresh.
 """
+import pytest
 import io
 from dataclasses import replace
 import json
@@ -294,6 +295,7 @@ class Persistence(unittest.TestCase):
 
 
 class OptionBAndScoring(unittest.TestCase):
+    @pytest.mark.grouping_off
     def test_rejected_job_scoreable_only_while_hash_matches_and_evidence_is_kept(self):
         def screening_description(key):
             rows = [j for j in repo.load_unscreened_job_eligibility_candidates(NEW, 100) if j["record_key"] == key]

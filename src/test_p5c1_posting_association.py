@@ -187,6 +187,7 @@ def test_legacy_specific_posting_activity_stays_available_on_own_record(alias_pa
     assert result.status == "ACTIVE"
 
 
+@pytest.mark.grouping_off
 def test_unqualified_official_locs_never_share_status_through_missing_scope(alias_pair):
     with database.get_connection() as connection:
         connection.execute("""

@@ -1,4 +1,5 @@
 """Independent review probes. Synthetic fixtures and disposable DBs only."""
+import pytest
 from dataclasses import replace
 from datetime import datetime, timezone
 from unittest.mock import patch
@@ -42,6 +43,7 @@ def test_same_record_preservation_requires_actual_stored_verification():
         assert description("unverified") == ""
     with_temp_database(scenario)
 
+@pytest.mark.grouping_off
 def test_valid_verification_cannot_authorize_different_staged_ats_description():
     # An actual previously owned row can authorize that posting only. The
     # separate pending description must not inherit that proof by batch status.
@@ -155,6 +157,7 @@ def test_real_legacy_same_posting_can_be_preserved_without_upgrading():
         assert after["verified_posting_key_verified_at"] == before["verified_posting_key_verified_at"]
     with_temp_database(scenario)
 
+@pytest.mark.grouping_off
 def test_owned_same_posting_staged_description_can_be_saved():
     def scenario():
         insert_raw_job("owner", source="linkedin", company_name=COMPANY, title=TITLE,

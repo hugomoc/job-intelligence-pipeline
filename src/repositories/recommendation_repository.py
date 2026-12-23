@@ -1562,6 +1562,10 @@ def description_state(job: dict[str, Any]) -> str:
     if enrichment_rejection_applies(job):
         return "ENRICHMENT_REJECTED"
 
+    if job.get("description_withheld") and not job.get("manual_description_active"):
+        # Read from a link that may open a different job, and it does not name this company.
+        return "NEEDS_ENRICHMENT"
+
     words = current_description_word_count(job)
 
     if words >= MINIMUM_FULL_DESCRIPTION_WORDS and has_quality_description(job):
@@ -1675,15 +1679,14 @@ def _register_posting_groups(connection, *, jobs=True):
         connection.execute(f"""
             CREATE OR REPLACE TEMP VIEW posting_group_details AS
             SELECT p.record_key, coalesce('job:' || g.job_group, p.exact_group) AS posting_group, p.exact_group,
-                   coalesce(g.has_description AND NOT g.excluded, false) AS shares_screening,
-                   coalesce(NOT g.excluded, false) AS accepts_screening
+                   coalesce(g.has_description AND NOT g.link_unproven, false) AS shares_screening
             FROM ({exact}) p LEFT JOIN job_groups g USING(record_key)
         """)
     else:
         connection.execute(f"""
             CREATE OR REPLACE TEMP VIEW posting_group_details AS
             SELECT record_key, exact_group AS posting_group, exact_group,
-                   false AS shares_screening, false AS accepts_screening FROM ({exact})
+                   false AS shares_screening FROM ({exact})
         """)
     connection.execute("""
         CREATE OR REPLACE TEMP VIEW posting_groups AS SELECT record_key, posting_group FROM posting_group_details
@@ -1719,7 +1722,7 @@ def _register_eligibility_associations(connection):
             JOIN posting_group_details target USING(posting_group)
             WHERE d.shareable AND target.record_key <> d.record_key
               -- Another posting of the same job shares only a decision made on a description.
-              AND (target.exact_group = d.exact_group OR (d.shares_screening AND target.accepts_screening))
+              AND (target.exact_group = d.exact_group OR d.shares_screening)
         )
         SELECT record_key, resume_hash, prompt_version, decision
         FROM applicable
@@ -1838,7 +1841,8 @@ def _gated_alert_urls(connection) -> dict[str, str]:
 
 
 # Which job a stored posting belongs to (src/job_groups.py), for display only.
-JOB_COPY_FIELDS = ("job_group", "job_card", "job_latest_alert_at", "job_archived", "job_applied_at", "job_applied_source")
+JOB_COPY_FIELDS = ("job_group", "job_card", "job_latest_alert_at", "job_archived", "job_applied_at", "job_applied_source",
+                   "link_unproven", "description_withheld")
 
 
 def _admitted_by_description(jobs, admitted):
@@ -1881,7 +1885,7 @@ def load_all_jobs(
                     coalesce(nullif(job_fingerprint, ''), raw_jobs.record_key) AS duplicate_fingerprint,
                     posting_associations.local_key AS exact_posting_key,
                     canonical_key AS canonical_job_key,
-                    posting_associations.local_key AS posting_status_key,
+                    {row_key} AS posting_status_key,
                     sharing_scope,
                     conflicting_posting_identity,
                     canonical_join_safe,
@@ -2265,6 +2269,7 @@ def load_all_jobs(
                 jobs.company_name
             """.format(
                 excluded_job_sources=EXCLUDED_JOB_SOURCES_SQL,
+                row_key=job_groups.row_key_sql(connection, "raw_jobs.record_key", "posting_associations.local_key"),
                 application_job_fields="".join(f"application.{field}, " for field in job_fields),
                 job_fields="".join(f"jobs.{field}, " for field in job_fields),
             ),
@@ -2451,7 +2456,7 @@ def verified_display_representative_rank(job: dict[str, Any]) -> tuple:
 
 def job_copy_rank(job: dict[str, Any]) -> tuple:
     """The copy that represents a job: its full description, then its saved score."""
-    return (job.get("description_state") != "FULL_JD", not has_current_complete_ai_score(job),
+    return (job.get("description_state") != "FULL_JD", bool(job.get("link_unproven")), not has_current_complete_ai_score(job),
             *verified_display_representative_rank(job))
 
 
@@ -2855,7 +2860,7 @@ def _one_eligible_per_posting_group(candidates, eligible, blocked_groups):
         # A trusted source may be eligible with a stub; complete evidence goes first.
         words = len((job.get("description") or "").split())
         complete = description_state({**job, "raw_description_word_count": words}) == "FULL_JD"
-        preference = (not complete, job["group_order"])
+        preference = (not complete, bool(job.get("link_unproven")), job["group_order"])
         if group not in best or preference < best[group][0]:
             best[group] = (preference, job)
     chosen = {job["record_key"] for _, job in best.values()}
@@ -2892,7 +2897,7 @@ def load_candidate_jobs(
                     coalesce(nullif(job_fingerprint, ''), raw_jobs.record_key) AS duplicate_fingerprint,
                     local_key AS exact_posting_key,
                     canonical_key AS canonical_job_key,
-                    local_key AS posting_status_key,
+                    {row_key} AS posting_status_key,
                     -- P11: one candidate per confirmed P5 posting group.
                     posting_groups.posting_group
                 FROM raw_jobs JOIN posting_associations USING(record_key)
@@ -3097,6 +3102,7 @@ def load_candidate_jobs(
                 record_key
             """.format(
                 recovery_scope=("AND jobs.record_key IN (SELECT unnest(?))" if record_keys is not None else ""),
+                row_key=job_groups.row_key_sql(connection, "raw_jobs.record_key"),
                 excluded_job_sources=EXCLUDED_JOB_SOURCES_SQL,
             ),
             [
@@ -3113,7 +3119,7 @@ def load_candidate_jobs(
         )
 
         columns = [description[0] for description in cursor.description]
-        candidates = [dict(zip(columns, row)) for row in cursor.fetchall()]
+        candidates = job_groups.usable(connection, [dict(zip(columns, row)) for row in cursor.fetchall()])
         aliases = _posting_group_aliases(connection, candidates)
 
     candidate_residency = configured_residency()
@@ -3229,7 +3235,7 @@ def load_unscreened_job_eligibility_candidates(
                     coalesce(nullif(job_fingerprint, ''), raw_jobs.record_key) AS duplicate_fingerprint,
                     local_key AS exact_posting_key,
                     canonical_key AS canonical_job_key,
-                    local_key AS posting_status_key,
+                    {row_key} AS posting_status_key,
                     -- P11: one candidate per confirmed P5 posting group.
                     posting_groups.posting_group
                 FROM raw_jobs JOIN posting_associations USING(record_key)
@@ -3336,6 +3342,7 @@ def load_unscreened_job_eligibility_candidates(
                 record_key
             """.format(
                 recovery_scope=("AND jobs.record_key IN (SELECT unnest(?))" if record_keys is not None else ""),
+                row_key=job_groups.row_key_sql(connection, "raw_jobs.record_key"),
                 excluded_job_sources=EXCLUDED_JOB_SOURCES_SQL,
             ),
             [
@@ -3346,7 +3353,7 @@ def load_unscreened_job_eligibility_candidates(
         )
 
         columns = [description[0] for description in cursor.description]
-        candidates = [dict(zip(columns, row)) for row in cursor.fetchall()]
+        candidates = job_groups.usable(connection, [dict(zip(columns, row)) for row in cursor.fetchall()])
         aliases = _posting_group_aliases(connection, candidates)
 
     # Assessment eligibility (not UI visibility): trusted sources, or an

@@ -140,6 +140,11 @@ def _identity_inputs(connection, record_keys=None):
         columns = [d[0] for d in cursor.description]
         attempts = {row[0]: dict(zip(columns, row)) for row in cursor.fetchall()}
         contested, withheld, isolated = _excluded_scopes(connection, select, present)
+    from src import job_groups
+    if cards := job_groups.separate_cards(connection):
+        # Another job's card that only shares the job ID never shares an assessment.
+        isolated = frozenset(isolated) | cards
+        attempts = {key: attempt for key, attempt in attempts.items() if key not in cards}
     return raw, attempts, contested, withheld, isolated
 
 
@@ -488,7 +493,7 @@ def _has_completed(connection, candidate, record_key, identity):
     if identity in active or 'record:' + record_key in active:
         return True
     from src import job_groups
-    copies = [key for key in job_groups.job_copies(connection, record_key) if key != record_key]
+    copies = [key for key in job_groups.assessed_by(connection, record_key) if key != record_key]
     if not copies:
         return False
     if any('record:' + key in active for key in copies):

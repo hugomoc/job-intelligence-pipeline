@@ -997,6 +997,7 @@ def test_actual_ui_failure_saves_outcome_and_does_not_certify_failed_publication
             assert recovered["stage_coverage"]["scoring"] == "not_reached"
 
 
+@pytest.mark.grouping_off
 def test_fresh_default_projection_matches_streamlit_and_completed_run_date(root, isolated_db, monkeypatch):
     from src import actionability
     from src.scoring_run_repository import start_scoring_run

@@ -1,4 +1,5 @@
 """Offline actionability and unchanged fit/identity boundaries."""
+import pytest
 import json,unittest
 from datetime import datetime,timedelta,timezone
 import duckdb,httpx
@@ -116,6 +117,7 @@ class SafetyReview(unittest.TestCase):
   db=duckdb.connect(':memory:');register_exact_posting_identity_function(db)
   self.assertFalse(db.execute('select posting_key_can_be_trusted(?)',[key]).fetchone()[0])
   self.assertTrue(db.execute("select posting_key_can_be_trusted('greenhouse:123')").fetchone()[0]);db.close()
+ @pytest.mark.grouping_off
  def test_legacy_builtin_key_cannot_share_personal_status(self):
   from src.test_aggregator_visibility import with_temp_database, seed_job, seed_enrichment_attempt
   from src import database

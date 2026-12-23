@@ -37,6 +37,7 @@ def set_action_times(first, second):
         )
 
 
+@pytest.mark.grouping_off
 def test_compatible_actions_retain_owners_and_keep_missing_rows_missing(alias_pair):
     save_proven("untouched", GH, alias_pair, source="lensa")
     repo.update_application_status("first", "applied")
@@ -51,6 +52,7 @@ def test_compatible_actions_retain_owners_and_keep_missing_rows_missing(alias_pa
     assert len(repo.prepare_job_display(list(rows.values()))) == 1
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize(("first_status", "second_status"), [
     ("applied", "removed"),
     ("removed", "applied"),
@@ -99,6 +101,7 @@ def test_missing_status_row_is_not_a_reset(isolated_db):
     assert row["application_status_record_key"] is None
 
 
+@pytest.mark.grouping_off
 def test_unambiguous_bridge_includes_actions_from_source_siblings_without_proof(isolated_db):
     board = admit_board(GH.rsplit("/jobs/", 1)[0], COMPANY)
     save_proven("anchor", GH, board, source_id="bridge")
@@ -128,6 +131,7 @@ def test_unambiguous_bridge_includes_actions_from_source_siblings_without_proof(
         ).fetchone() is None
 
 
+@pytest.mark.grouping_off
 def test_snapshot_reveals_hidden_conflicting_actions_and_deliberate_updates(isolated_db):
     seed_native_group("a", "b", "untouched")
     state = {"jobs_snapshot": snapshot(), "jobs_snapshot_resume_hash": RESUME}
@@ -150,6 +154,7 @@ def test_snapshot_reveals_hidden_conflicting_actions_and_deliberate_updates(isol
     assert display_snapshot(state)[0]["application_status_conflict"] is False
 
 
+@pytest.mark.grouping_off
 def test_disputed_action_does_not_suppress_untouched_scoring_or_screening(isolated_db):
     seed_native_group("a", "b", "untouched")
     with database.get_connection() as c:
@@ -167,6 +172,7 @@ def test_disputed_action_does_not_suppress_untouched_scoring_or_screening(isolat
     assert {job["record_key"] for job in screening} == {"untouched"}
 
 
+@pytest.mark.grouping_off
 def test_disputed_action_does_not_exclude_untouched_from_daily_enrichment(isolated_db):
     for key in ("a", "b", "untouched"):
         seed_record(key, source_id="same-posting", description="")
@@ -185,6 +191,7 @@ def test_disputed_action_does_not_exclude_untouched_from_daily_enrichment(isolat
     assert summary["recovery_record_keys"] == ("untouched",)
 
 
+@pytest.mark.grouping_off
 def test_jobs_status_filters_show_each_disputed_action_and_warning(isolated_db):
     from datetime import datetime, timezone
     from streamlit.testing.v1 import AppTest
@@ -237,6 +244,7 @@ def _status_provenance(job):
     ))
 
 
+@pytest.mark.grouping_off
 def test_own_action_keeps_null_time_despite_dated_agreeing_action(alias_pair):
     _seed_status_actions(("first", "applied", None), ("alias", "applied", NOW))
     rows = {row["record_key"]: row for row in snapshot()}
@@ -255,6 +263,7 @@ def test_untouched_alias_inherits_selected_actions_null_time(alias_pair):
     assert stored_actions() == {"first": "removed", "alias": "removed"}
 
 
+@pytest.mark.grouping_off
 def test_conflict_preserves_missing_times_and_no_untouched_provenance(alias_pair):
     save_proven("untouched", GH, alias_pair, source="lensa")
     _seed_status_actions(("first", "applied", None), ("alias", "removed", None))
@@ -267,6 +276,7 @@ def test_conflict_preserves_missing_times_and_no_untouched_provenance(alias_pair
     }
 
 
+@pytest.mark.grouping_off
 def test_session_overlay_and_fresh_read_keep_the_same_null_provenance(alias_pair):
     _seed_status_actions(("first", "applied", None))
     state = {"jobs_snapshot": snapshot(), "jobs_snapshot_resume_hash": RESUME}

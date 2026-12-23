@@ -1,4 +1,5 @@
 """Offline candidate identity, immutable migration, score-once and UI regressions."""
+import pytest
 import copy
 import json
 import unittest
@@ -309,6 +310,7 @@ class CandidateTests(unittest.TestCase):
             self.assertEqual(repo.load_candidate_jobs(NEW,'different-model',10,0,prompt_version='future-prompt',reuse_any_model=True),[])
         with_temp_review_database(run)
 
+    @pytest.mark.grouping_off
     def test_new_job_scores_once_with_latest_resume_and_retains_original_scores(self):
         from src import score_backlog as backlog
         def run():

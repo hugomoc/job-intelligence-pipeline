@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1102,6 +1103,7 @@ def test_failed_official_resolution_cooldown_applies_to_linkedin() -> None:
     with_temp_database(scenario)
 
 
+@pytest.mark.grouping_off
 def test_same_duplicate_from_multiple_sources_is_selected_once() -> None:
     def scenario() -> None:
         insert_raw_job(
@@ -1459,6 +1461,7 @@ def test_fuzzy_historical_duplicate_does_not_reuse_before_verification() -> None
     with_temp_database(scenario)
 
 
+@pytest.mark.grouping_off
 def test_ambiguous_fuzzy_candidates_do_not_reuse_description() -> None:
     def scenario() -> None:
         full_description = " ".join(
@@ -1883,6 +1886,7 @@ def test_source_redirect_to_same_key_verifies_known_candidate(_search) -> None:
     with_temp_database(scenario)
 
 
+@pytest.mark.grouping_off
 @patch.object(official_job_resolver, "search_candidates", return_value=[])  # R-01: search completes first
 def test_source_redirect_to_different_key_overrides_fuzzy_candidate(_search) -> None:
     def scenario() -> None:
@@ -2110,6 +2114,7 @@ def test_direct_ats_source_apply_url_is_authoritative() -> None:
         {"source": "greenhouse", "apply_url": "https://boards.greenhouse.io/example/jobs/111"}) == ""
 
 
+@pytest.mark.grouping_off
 def test_legacy_untrusted_key_does_not_seed_offline_reuse() -> None:
     def scenario() -> None:
         verified_key = "greenhouse:123"

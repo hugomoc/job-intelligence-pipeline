@@ -6,6 +6,7 @@ and mocked HTTP. No live employer, ATS, search or AI requests.
 """
 from __future__ import annotations
 
+import pytest
 import json
 import unittest
 from dataclasses import replace
@@ -161,9 +162,11 @@ class SaveTimeAttestationTests(unittest.TestCase):
             enrich_jobs.reuse_verified_description(job=job, candidate=candidate, validation=validation)
         self.assertNotEqual(row("j").get("official_url_status"), VERIFIED)
 
+    @pytest.mark.grouping_off
     def test_persisted_record_referencing_a_legacy_record(self):
         with_temp_database(lambda: self.reuse_from("legacy"))
 
+    @pytest.mark.grouping_off
     def test_persisted_record_referencing_a_matched_record(self):
         with_temp_database(lambda: self.reuse_from("matched", official_status=MATCHED))
 
@@ -172,6 +175,7 @@ class SaveTimeAttestationTests(unittest.TestCase):
             self.reuse_from("other-employer", company_name="Other Employer", resolved_company="Other Employer")
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_persisted_record_referencing_a_different_tenant(self):
         def scenario():
             insert_raw_job("other-tenant", source="linkedin", title=TITLE, company_name=COMPANY,
@@ -224,6 +228,7 @@ class SaveTimeAttestationTests(unittest.TestCase):
             self.assertEqual(after["verified_posting_key_verified_at"], before["verified_posting_key_verified_at"])
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_genuine_chain_and_legitimate_persisted_reuse_still_succeed(self):
         def scenario():
             job = loaded("owner")
@@ -276,6 +281,7 @@ class CrossTenantCollisionTests(unittest.TestCase):
     def test_identical_greenhouse_ids_on_different_tenants_do_not_share_reuse(self):
         self.assert_no_reuse(GH, GH_OTHER_TENANT)
 
+    @pytest.mark.grouping_off
     def test_same_posting_alias_still_reuses(self):
         def scenario():
             self.owned("owner", GH)

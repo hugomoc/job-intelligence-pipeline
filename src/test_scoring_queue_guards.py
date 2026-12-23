@@ -1,4 +1,5 @@
 """Offline regression coverage for the October 20 scoring queue audit."""
+import pytest
 from contextlib import contextmanager, redirect_stdout
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -171,6 +172,7 @@ class AliasGuards(unittest.TestCase):
 
 
 class StatusGuards(unittest.TestCase):
+    @pytest.mark.grouping_off
     def test_applied_removed_inheritance_and_exact_new_precedence_match_display(self):
         for state in ['applied','removed']:
             def run():
@@ -203,6 +205,7 @@ class StatusGuards(unittest.TestCase):
                 self.assertEqual(repo.automatic_statuses(c)['untrusted'],'new')
         with_temp_review_database(run)
 
+    @pytest.mark.grouping_off
     def test_equal_queue_ranks_are_ordered_by_record_key(self):
         def run():
             initialize_ai_tables()
@@ -424,6 +427,7 @@ class BatchLimitAndDrainCap(unittest.TestCase):
             with patch.dict('os.environ',{svc.ALL_UNSCORED_MAX_ATTEMPTS_ENV:bad}):
                 self.assertEqual(svc.all_unscored_max_attempts(),30)
 
+    @pytest.mark.grouping_off
     def test_initial_zero_then_enrichment_makes_jobs_eligible(self):
         def run():
             candidate_with_jobs(0)
@@ -438,6 +442,7 @@ class BatchLimitAndDrainCap(unittest.TestCase):
             self.assertEqual(len(fakes.saved),4)
         with_temp_review_database(run)
 
+    @pytest.mark.grouping_off
     def test_initial_nonzero_then_more_jobs_uses_final_queue(self):
         def run():
             candidate_with_jobs(2)
@@ -458,6 +463,7 @@ class BatchLimitAndDrainCap(unittest.TestCase):
             self.assertIn('no screening or scoring provider requests',' '.join(result.log_lines))
         with_temp_review_database(run)
 
+    @pytest.mark.grouping_off
     def test_exactly_thirty_and_more_than_thirty_stop_at_cap(self):
         for total,remaining in ((30,0),(45,15)):
             with self.subTest(total=total):
@@ -477,6 +483,7 @@ class BatchLimitAndDrainCap(unittest.TestCase):
                     self.assertEqual('The backlog is not fully drained' in log, bool(remaining))
                 with_temp_review_database(run)
 
+    @pytest.mark.grouping_off
     def test_numeric_selections_are_not_reinterpreted_as_the_cap(self):
         for limit in (20,50,100):
             with self.subTest(limit=limit):
@@ -490,6 +497,7 @@ class BatchLimitAndDrainCap(unittest.TestCase):
                     self.assertIn(f'Scoring limit: {limit} (explicit selection)','\n'.join(result.log_lines))
                 with_temp_review_database(run)
 
+    @pytest.mark.grouping_off
     def test_existing_queue_protections_still_apply(self):
         def run():
             initialize_ai_tables();profile(OLD);profile(NEW)
@@ -506,6 +514,7 @@ class BatchLimitAndDrainCap(unittest.TestCase):
             self.assertEqual(sorted(fakes.saved),['fresh-0','fresh-1'])
         with_temp_review_database(run)
 
+    @pytest.mark.grouping_off
     def test_current_and_legacy_exclusions_keep_behavior_and_decisions_are_not_rewritten(self):
         def run():
             candidate_with_jobs(4)
@@ -527,6 +536,7 @@ class BatchLimitAndDrainCap(unittest.TestCase):
             self.assertEqual(result.remaining_eligible,0)
         with_temp_review_database(run)
 
+    @pytest.mark.grouping_off
     def test_enabled_screening_keeps_existing_order_for_legacy_exclusions(self):
         def run():
             candidate_with_jobs(4)
@@ -553,6 +563,7 @@ class BatchLimitAndDrainCap(unittest.TestCase):
             self.assertNotEqual(stored_key, keys['job-1'])
         with_temp_review_database(run)
 
+    @pytest.mark.grouping_off
     def test_gemini_daily_quota_switches_to_openai_and_openai_quota_stops(self):
         def run():
             candidate_with_jobs(35)
@@ -680,6 +691,7 @@ class ScreeningSafetyGuard(unittest.TestCase):
             self.assertEqual((s.screened,s.attempts,s.configured_limit,s.disabled),(0,0,0,True))
         self.assertIn('Eligibility screening: disabled by SCREENING_MAX_PER_RUN=0',out.getvalue())
 
+    @pytest.mark.grouping_off
     def test_every_batch_option_defaults_to_zero_screening_and_still_scores(self):
         for selection,attempts in self.OPTIONS:
             with self.subTest(selection=selection):
@@ -697,6 +709,7 @@ class ScreeningSafetyGuard(unittest.TestCase):
                     self.assertIn('Eligibility screening: disabled by SCREENING_MAX_PER_RUN=0','\n'.join(result.log_lines))
                 with_temp_review_database(run)
 
+    @pytest.mark.grouping_off
     def test_every_batch_option_respects_positive_cap(self):
         for selection,attempts in self.OPTIONS:
             with self.subTest(selection=selection):
@@ -713,6 +726,7 @@ class ScreeningSafetyGuard(unittest.TestCase):
                                   'new decisions saved 3','\n'.join(result.log_lines))
                 with_temp_review_database(run)
 
+    @pytest.mark.grouping_off
     def test_direct_score_backlog_defaults_to_zero_and_caps_positive(self):
         def run():
             candidate_with_jobs(12)
@@ -730,6 +744,7 @@ class ScreeningSafetyGuard(unittest.TestCase):
                 direct_backlog(ProviderFakes(),10)
         with_temp_review_database(run)
 
+    @pytest.mark.grouping_off
     def test_uploaded_resume_scoring_defaults_to_zero_and_caps_positive(self):
         def run():
             candidate_with_jobs(8)
@@ -746,6 +761,7 @@ class ScreeningSafetyGuard(unittest.TestCase):
             self.assertLessEqual(summary.candidate_count,5)              # scoring limit unchanged
         with_temp_review_database(run)
 
+    @pytest.mark.grouping_off
     def test_shared_budget_caps_total_across_multiple_screening_calls(self):
         def run():
             candidate_with_jobs(10)
@@ -764,6 +780,7 @@ class ScreeningSafetyGuard(unittest.TestCase):
             self.assertEqual(fakes.screened,2)
         with_temp_review_database(run)
 
+    @pytest.mark.grouping_off
     def test_screening_fallback_still_works_within_the_cap(self):
         def run():
             candidate_with_jobs(6)

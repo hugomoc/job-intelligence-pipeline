@@ -11,7 +11,7 @@ from src.similar_role_history import PostingObservation
 from src.test_p5b_duplicate_identity import RESUME, isolated_db  # noqa: F401 (fixture)
 from src.test_p6b_similar_role_history import jobs_app  # noqa: F401 (fixture)
 
-NOW = datetime(2026, 12, 22, 20, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 22, 20, tzinfo=timezone.utc)       # the day conftest.py gives the grouping
 BI = "Expert Business Intelligence Analyst"
 
 
@@ -46,7 +46,7 @@ def run(*jobs, **options):
             NOW - timedelta(days=item["acted"]) if item["acted"] is not None else None, item["scope"])
         groups.setdefault(item["group"], []).append(rules.Copy(
             observation, rules.company_key(item["company"]), rules.title_words(item["title"], item["location"]),
-            rules.place(item["location"]), seen, item["text"] or ""))
+            rules.place(item["location"], item["title"]), seen, item["text"] or ""))
     postings = [rules.make_posting(group, copies, any(copy.observation.contested for copy in copies))
                 for group, copies in groups.items()]
     return rules.Matcher(postings, now=NOW, **options).run()
@@ -211,6 +211,43 @@ def test_title_only_match_needs_the_same_city_and_sixty_days():
     assert not same(job("a", location="Portland, OR"), job("b", location="Portland, ME"))
 
 
+@pytest.mark.parametrize("left, right, expected", [
+    # (location, title suffix) on each side; the same company, title words and dates.
+    (("United States", ""), ("United States", ""), True),
+    (("United States", ""), ("USA", ""), True),
+    (("Canada", ""), ("United States", ""), False),
+    (("Remote", ""), ("United States", ""), True),
+    (("United States (Remote)", ""), ("United States", ""), True),
+    (("United States", " (Remote)"), ("Remote", ""), True),
+    (("", " - Remote"), ("United States", ""), True),
+    (("Remote", ""), ("Canada", ""), False),
+    (("United States", ""), ("San Diego, CA", ""), False),
+    (("United States (Remote)", ""), ("San Diego, CA (Remote)", ""), False),
+    (("United States", ""), ("California", ""), False),
+    (("San Diego, CA", " (Hybrid)"), ("Remote", ""), False),
+    (("United States", " (Hybrid)"), ("Remote", ""), False),
+    (("San Diego, CA", " (Remote)"), ("San Diego, CA", ""), True),
+    (("San Diego, CA", " (Remote)"), ("San Diego, CA (Hybrid)", ""), False),
+    (("", ""), ("United States", ""), False),
+    (("Remote", " (Remote/Hybrid)"), ("Remote", " (Remote/Hybrid)"), True),
+    (("Remote", " (Hybrid)"), ("Remote", ""), True),
+])
+def test_places_without_a_city(left, right, expected):
+    title = "Senior Data Platform Engineer"
+    a, b = (job(key, location=location, title=title + suffix) for key, (location, suffix) in zip("ab", (left, right)))
+    assert same(a, b) is expected and same(dict(b, key="a", group="a"), dict(a, key="b", group="b")) is expected
+
+
+def test_remote_in_a_job_name_is_not_a_work_arrangement():
+    from src.duplicate_jobs import place
+    assert not place("United States", "Remote Sensing Scientist").remote
+    assert place("United States", "Data Engineer, Remote").remote and place("San Diego, CA", "Data Engineer (Hybrid)").office
+    # The location comes first, and a title that offers both says nothing.
+    assert place("Remote", "Data Engineer (Hybrid)").remote
+    both = place("United States", "Data Engineer (Remote or Hybrid)")
+    assert not both.remote and not both.office
+
+
 def test_same_description_in_another_city_is_only_measured():
     text = jd("cities")
     result = run(job("a", location="Austin, TX", text=text), job("b", location="Boston, MA", text=text))
@@ -252,13 +289,11 @@ def add(key, company="Juniper Vale", title="Senior Data Engineer", location="San
 def act(key, status, days=0):
     with database.get_connection() as connection:
         connection.execute("INSERT OR REPLACE INTO application_status VALUES (?, ?, ?)",
-                           [key, status, datetime.now(timezone.utc) - timedelta(days=days)])
+                           [key, status, NOW - timedelta(days=days)])
 
 
 @pytest.fixture
 def db(isolated_db, monkeypatch):  # noqa: F811
-    global NOW
-    monkeypatch.setitem(globals(), "NOW", datetime.now(timezone.utc))
     with database.get_connection() as connection:
         connection.execute("ALTER TABLE raw_jobs ADD COLUMN IF NOT EXISTS description_updated_at TIMESTAMPTZ")
 
@@ -287,7 +322,7 @@ def test_one_card_lists_every_source_and_shows_the_description(db):
     assert list(shown) == ["b"] and {copy["source"] for copy in shown["b"]["job_copies"]} == {"linkedin", "ziprecruiter"}
 
 
-def test_my_latest_action_reaches_every_copy_including_future_ones(db):
+def test_my_action_reaches_every_copy_including_future_ones(db):
     add("a", days=9)
     add("b", source="builtin", days=5)
     act("a", "removed", days=3)
@@ -301,7 +336,30 @@ def test_my_latest_action_reaches_every_copy_including_future_ones(db):
             "a": "removed", "b": "applied"}
 
 
-def test_an_application_stays_visible_after_the_job_is_removed(db):
+@pytest.mark.parametrize("group", ["another posting", "same job ID"])
+def test_applied_wins_over_a_later_removal_of_any_copy(db, group):
+    from src import job_groups
+    add("a", days=9)
+    add("b", source="linkedin" if group == "same job ID" else "builtin", days=5)
+    if group == "same job ID":
+        with database.get_connection() as connection:
+            connection.execute("UPDATE raw_jobs SET source_job_id = 'a', apply_url = 'https://linkedin.example/jobs/a' WHERE record_key = 'b'")
+    act("a", "applied", days=4)
+    act("b", "removed", days=1)
+    assert set(statuses().values()) == {"applied"}
+    (card,) = cards().values()
+    assert card["application_status"] == "applied" and card["job_applied_at"]
+    with database.get_connection() as connection:
+        assert job_groups.handled(connection, "b")
+    add("later", source="ziprecruiter", days=0)
+    assert statuses()["later"] == "applied"
+    repo.update_application_status("b", "new")          # another copy never undoes it either
+    assert set(statuses().values()) == {"applied"}
+    repo.update_application_status("a", "removed")      # only the Applied record itself does
+    assert set(statuses().values()) == {"removed"}
+
+
+def test_an_application_stays_visible_after_its_own_record_is_removed(db):
     add("a", days=9)
     add("b", source="builtin", days=5)
     snapshot()
@@ -341,27 +399,188 @@ def test_a_new_description_is_rechecked(db):
     assert set(cards()) == {"a", "b"}
 
 
-@pytest.mark.parametrize("source, before, after", [
-    ("glassdoor", datetime(2026, 12, 15, 19, 48, tzinfo=timezone.utc), datetime(2026, 12, 15, 19, 49, tzinfo=timezone.utc)),
-    ("jobright", datetime(2026, 12, 8, 18, 50, tzinfo=timezone.utc), datetime(2026, 12, 8, 18, 51, tzinfo=timezone.utc)),
-])
-def test_records_from_the_old_parsers_are_left_out_until_corrected(db, source, before, after):
-    from src import job_groups
-    text = jd("old parser")
-    add("a", "Northwind Health", text=text, found=before)
-    add("old", "Northwind Health", text=text, source=source, found=before)
-    add("other", "Northwind", text=text, source=source, found=before)
-    add("new", "Northwind Health", text=text, source=source, found=after)
-    act("old", "removed")
-    assert statuses() == {"a": "new", "old": "removed", "other": "new", "new": "new"}
+OLD = {"glassdoor": datetime(2026, 12, 15, 19, 48, tzinfo=timezone.utc), "jobright": datetime(2026, 12, 8, 18, 50, tzinfo=timezone.utc)}
+FIXED = {"glassdoor": datetime(2026, 12, 15, 19, 49, tzinfo=timezone.utc), "jobright": datetime(2026, 12, 8, 18, 51, tzinfo=timezone.utc)}
+
+
+def add_shared(key, source, job_id, *, company="Juniper Vale", page=None, **fields):
+    """A record whose link and job ID are ``job_id``; ``page`` = (title, company) read from that link."""
+    add(key, company, source=source, **{"found": OLD[source], **fields})
     with database.get_connection() as connection:
-        assert job_groups.excluded_records(connection) == {source: 2} and not job_groups.company_pairs(connection)
-        groups = dict(connection.execute("SELECT record_key, job_group FROM job_groups").fetchall())
-    assert groups["a"] == groups["new"] and len(set(groups.values())) == 3
-    assert job_groups.mark_title_link_corrected(["old"]) == 1
-    assert statuses() == {"a": "removed", "old": "removed", "other": "new", "new": "removed"}
-    assert job_groups.mark_title_link_corrected(["other"]) == 1
-    assert set(statuses().values()) == {"removed"}
+        connection.execute("UPDATE raw_jobs SET source_job_id = ?, apply_url = ? WHERE record_key = ?",
+                           [job_id, f"https://{source}.com/jobs/info/{job_id}", key])
+        if page:
+            connection.execute("""INSERT INTO job_enrichment_attempts (record_key, source, requested_url, status,
+                description_word_count, attempt_count, last_attempted_at, final_url, resolved_candidate_title,
+                resolved_candidate_company) VALUES (?, ?, ?, 'enriched', 260, 1, now(), ?, ?, ?)""",
+                               [key, source, *[f"https://{source}.com/jobs/info/{job_id}"] * 2, *page])
+
+
+def stored_groups():
+    from src import job_groups
+    job_groups.refresh()
+    with database.get_connection() as connection:
+        return {key: {"job": job, "unproven": unproven} for key, job, unproven in connection.execute(
+            "SELECT record_key, job_group, link_unproven FROM job_groups").fetchall()}
+
+
+@pytest.mark.parametrize("source", ["glassdoor", "jobright"])
+def test_an_unproven_link_matches_only_by_its_card(db, source):
+    """Company, title words, place and date count; its description and link never do, for or against."""
+    text = jd("old parser")
+    add("a", "Northwind Health", text=text, found=OLD[source])
+    add("card", "Northwind Health", text=jd("another job"), source=source, found=OLD[source])       # same card: joins
+    add("related", "Northwind", text=text, source=source, found=OLD[source])                      # only the text agrees
+    add("elsewhere", "Northwind Health", location="Austin, TX", text=text, source=source, found=OLD[source])
+    add("fixed", "Northwind Health", text=text, source=source, found=FIXED[source])
+    groups = stored_groups()
+    assert {key for key, group in groups.items() if group["unproven"]} == {"card", "related", "elsewhere"}
+    assert {key for key, group in groups.items() if group["job"] == groups["a"]["job"]} == {"a", "card", "fixed"}
+    assert groups["related"]["job"] != groups["elsewhere"]["job"]
+    with database.get_connection() as connection:
+        from src import job_groups
+        assert not job_groups.company_pairs(connection)
+        assert job_groups.unproven_links(connection) == {source: 3}
+
+
+def test_an_unproven_link_never_separates_jobs_by_its_requisition(db):
+    add("a", source="greenhouse", days=2)
+    add("old", source="jobright", found=OLD["jobright"])
+    with database.get_connection() as connection:
+        connection.execute("UPDATE raw_jobs SET apply_url = 'https://boards.greenhouse.io/junipervale/jobs/101' WHERE record_key = 'a'")
+        connection.execute("UPDATE raw_jobs SET apply_url = 'https://boards.greenhouse.io/other/jobs/999' WHERE record_key = 'old'")
+    groups = stored_groups()
+    assert groups["a"]["job"] == groups["old"]["job"]
+
+
+def test_different_cards_with_one_job_id_are_separate_jobs_and_share_no_action(db):
+    from src import job_groups
+    add_shared("a", "glassdoor", "77")
+    add_shared("b", "glassdoor", "77", company="Alder & Flint", title="Tableau Developer")
+    add_shared("again", "glassdoor", "77", days=3)
+    act("a", "removed")
+    assert statuses() == {"a": "removed", "again": "removed", "b": "new"}
+    with database.get_connection() as connection:      # P11 itself is unchanged
+        repo._register_posting_associations(connection)
+        assert connection.execute("SELECT count(DISTINCT local_key) FROM posting_associations").fetchone()[0] == 1
+        assert not job_groups.handled(connection, "b") and job_groups.handled(connection, "again")
+    act("b", "applied")
+    assert statuses() == {"a": "removed", "again": "removed", "b": "applied"}
+    shown = cards()
+    assert len(shown) == 2 and {card["application_status"] for card in shown.values()} == {"removed", "applied"}
+
+
+def test_a_job_is_searched_although_another_card_with_its_id_was_removed(db):
+    add_shared("a", "jobright", "f00d")
+    add_shared("b", "jobright", "f00d", company="Alder & Flint", title="Data Engineer")
+    act("a", "removed")
+    assert search_keys() == {"b"}
+    (planned,) = enrich_jobs.load_jobs_to_enrich(limit=50, minimum_words=80, source=None, retry_failed=True, force=False,
+                                                 resume_hash=RESUME)
+    assert not enrich_jobs.skip_automatic_enrichment_dispatch(planned, {})
+    act("b", "removed")
+    assert enrich_jobs.skip_automatic_enrichment_dispatch(planned, {})
+
+
+def test_the_same_card_with_one_job_id_stays_one_unit(db):
+    add_shared("a", "glassdoor", "78")
+    add_shared("b", "glassdoor", "78", days=5)
+    groups = stored_groups()
+    assert groups["a"]["job"] == groups["b"]["job"]
+
+
+@pytest.mark.parametrize("how", ["link page", "fixed parser", "by hand"])
+def test_a_proven_link_gets_full_matching(db, how):
+    from src import job_groups
+    source, text = "jobright" if how == "link page" else "glassdoor", jd("proven")
+    add("a", "Northwind Health", text=text, days=2)
+    page = ("[Remote] Senior Data Engineer", "Northwind") if how == "link page" else None
+    add_shared("old", source, "beef", company="Northwind", text=text, page=page)
+    if how == "fixed parser":
+        assert stored_groups()["old"]["unproven"]
+        add_shared("twin", source, "beef", company="Northwind", found=FIXED[source])
+    if how == "by hand":
+        assert job_groups.mark_link_proven(["old"]) == 1
+    groups = stored_groups()
+    assert not groups["old"]["unproven"] and groups["old"]["job"] == groups["a"]["job"]      # by description
+
+
+@pytest.mark.parametrize("page", [("Database Developer", "Northwind"), ("Senior Data Engineer", "Alder & Flint")])
+def test_a_link_that_opens_another_job_is_never_proven(db, page):
+    add_shared("old", "jobright", "cafe", company="Northwind", page=page)
+    assert stored_groups()["old"]["unproven"]
+
+
+def test_an_id_stored_under_two_employers_proves_nothing(db):
+    add_shared("old", "jobright", "cafe", company="Northwind", page=("Senior Data Engineer", "Northwind"))
+    assert not stored_groups()["old"]["unproven"]
+    add_shared("other", "jobright", "cafe", company="Alder & Flint", title="Database Developer")
+    assert stored_groups()["old"]["unproven"]
+
+
+@pytest.mark.parametrize("title", ["93%", "4.1 \u2605", "Consumer Goods", "|"])
+def test_a_card_line_that_is_not_a_job_title_never_matches(db, title):
+    """The old JobRight parser could read the match badge or the industry as the title."""
+    for key in "ab":
+        add(key, title=title, source="jobright", found=OLD["jobright"])
+    groups = stored_groups()
+    assert groups["a"]["job"] != groups["b"]["job"]
+
+
+def test_an_unproven_description_counts_only_when_it_names_the_company_and_is_never_shared(db):
+    from src.ui.job_copies import split_jobs
+    text = jd("unproven")
+    add_shared("named", "jobright", "1a", company="Alder & Flint, LLC", text=text + "\nAlder and Flint is hiring.")
+    add_shared("other", "jobright", "1b", company="Northwind", text=text + "\nMapjects is hiring.")
+    main, waiting, archived = split_jobs(list(cards().values()))
+    assert [job["record_key"] for job in main] == ["named"] and [job["record_key"] for job in waiting] == ["other"]
+    assert not archived and waiting[0]["description_state"] == "NEEDS_ENRICHMENT"
+    assert all(job["link_unproven"] for job in main + waiting)
+    rule_matches("named", "other", "copy")
+    assert "other" in search_keys() and scoring_keys() == {"named"}
+    # Another copy of the named job still needs its own description.
+    add("copy", "Alder & Flint", source="builtin", days=1)
+    groups = stored_groups()
+    assert groups["copy"]["job"] == groups["named"]["job"]
+    assert "copy" in search_keys() and "named" not in search_keys()
+    # Once a reliable copy has one, it serves the whole job and represents it.
+    with database.get_connection() as connection:
+        connection.execute("UPDATE raw_jobs SET description = ?, description_updated_at = now() WHERE record_key = 'copy'", [jd("own")])
+    assert "copy" in cards() and "named" not in cards()
+    assert "copy" in scoring_keys() and "named" not in scoring_keys()
+
+
+def test_a_description_i_pasted_is_kept_for_an_unproven_link(db):
+    from src.description_attachment import save_attached_description
+    add_shared("old", "jobright", "2a", company="Northwind", text=jd("wrong page"))
+    assert cards()["old"]["description_state"] == "NEEDS_ENRICHMENT"
+    outcome = save_attached_description("old", jd("pasted"), resume_hash=RESUME)
+    assert outcome.status == "saved", outcome
+    assert cards()["old"]["description_state"] == "FULL_JD"
+
+
+def test_enrichment_never_opens_an_unproven_link(db, monkeypatch):
+    """It searches by company and title; the stored link is not requested as a last step."""
+    add_shared("old", "jobright", "3a", company="Northwind", text=jd("wrong page"))
+    (planned,) = enrich_jobs.load_jobs_to_enrich(limit=50, minimum_words=80, source=None, retry_failed=True, force=False,
+                                                 resume_hash=RESUME)
+    asked, opened = [], []
+    monkeypatch.setattr(enrich_jobs, "_official_resolution_stage",
+                        lambda job, client, circuit, stages, deadline: asked.append((stages, job["company_name"], job["title"])))
+    monkeypatch.setattr(enrich_jobs, "public_search_concluded", lambda *_: True)
+    monkeypatch.setattr(enrich_jobs, "fetch_job_description", lambda **options: opened.append(options["url"]))
+    result = enrich_jobs.process_enrichment_job(planned, client=None)
+    assert [item[1:] for item in asked] == [("Northwind", "Senior Data Engineer")] * 2 and not opened
+    assert result.stored_status == "no_description" and "different job" in result.stored_error
+    assert ("original_alert", "skipped_unproven_link") in planned["recovery_trace"]
+
+
+def test_the_card_warns_that_the_link_may_open_a_different_job(db, jobs_app):  # noqa: F811
+    add_shared("old", "jobright", "4a", company="Northwind", text=jd("page") + "\nNorthwind is hiring.", found=OLD["jobright"])
+    add("sure", title="Analytics Engineer", text=jd("sure"), days=2)
+    app = jobs_app()
+    warnings = [item.value for item in app.tabs[0].caption if "Link may open a different job" in item.value]
+    assert len(warnings) == 1
 
 
 def test_records_links_and_verification_are_never_changed(db):
@@ -445,6 +664,47 @@ def test_a_job_rejected_by_its_description_does_not_return_through_a_copy_withou
     assert cards() == {}
 
 
+def rule_matches(*keys):
+    with database.get_connection() as connection:
+        connection.execute("DELETE FROM job_matches")
+        connection.executemany(
+            "INSERT INTO job_matches (record_key, search_id, search_title, match_score, title_score, location_score, "
+            "keyword_score, freshness_score, matched_keywords, excluded_keywords, reasons, is_recommended, needs_review) "
+            "VALUES (?, 's', 'Data', 90, 90, 90, 90, 90, '[]', '[]', '[]', true, false)", [[key] for key in keys])
+
+
+def candidate():
+    from src import candidate_assessments as assessments
+    with database.get_connection() as connection:
+        assessments.initialize(connection)
+        found = assessments.register_candidate(connection, "Mira", "Example")
+        assessments.associate_resume(connection, found, RESUME, confirmed=True)
+    return found
+
+
+def save_score(who, key):
+    from src import candidate_assessments as assessments
+    from src.test_candidate_assessments import score
+    with database.get_connection() as connection:
+        return assessments.append_assessment(connection, who, assessments.scoring_identity(connection, key), score(key, RESUME))[1]
+
+
+def test_different_cards_with_one_job_id_never_share_a_score(db):
+    """Each keeps its own row, score and paid assessment; the stored history is untouched."""
+    who = candidate()
+    add_shared("a", "glassdoor", "79", text=jd("a card") + "\nJuniper Vale is hiring.")
+    save_score(who, "a")                                # saved before the other card arrived, under the shared ID
+    add_shared("b", "glassdoor", "79", company="Alder & Flint", title="Data Analyst", text=jd("b") + "\nAlder & Flint is hiring.")
+    rule_matches("a", "b")
+    assert scoring_keys() == {"b"}
+    rows = {row["record_key"]: row for row in snapshot()}
+    assert set(rows) == {"a", "b"}
+    assert rows["a"]["candidate_assessment_id"] and not rows["b"].get("candidate_assessment_id")
+    assert save_score(who, "b") and scoring_keys() == set()
+    rows = {row["record_key"]: row for row in snapshot()}
+    assert rows["a"]["candidate_assessment_id"] != rows["b"]["candidate_assessment_id"]
+
+
 def scoring_keys():
     return {job["record_key"] for job in repo.load_candidate_jobs(
         resume_hash=RESUME, model_name=None, limit=50, minimum_rule_score=0)}
@@ -457,22 +717,15 @@ def test_each_job_is_scored_once(db):
     for key, source in (("a", "linkedin"), ("b", "builtin")):
         add(key, text=text, source=source, days=5)
     add("other", title="Analytics Engineer", text=jd("other job"), days=5)
-    with database.get_connection() as connection:
-        connection.execute("DELETE FROM job_matches")
-        connection.executemany(
-            "INSERT INTO job_matches (record_key, search_id, search_title, match_score, title_score, location_score, "
-            "keyword_score, freshness_score, matched_keywords, excluded_keywords, reasons, is_recommended, needs_review) "
-            "VALUES (?, 's', 'Data', 90, 90, 90, 90, 90, '[]', '[]', '[]', true, false)", [["a"], ["b"], ["other"]])
-        assessments.initialize(connection)
-        candidate = assessments.register_candidate(connection, "Mira", "Example")
-        assessments.associate_resume(connection, candidate, RESUME, confirmed=True)
+    rule_matches("a", "b", "other")
+    who = candidate()
     selected = scoring_keys()
     assert "other" in selected and len(selected) == 2
     (first,) = selected - {"other"}
     with assessments.scoring_claim(RESUME, {"record_key": first}) as claimed:
         assert claimed
         with database.get_connection() as connection:
-            assessments.append_assessment(connection, candidate, assessments.scoring_identity(connection, first),
+            assessments.append_assessment(connection, who, assessments.scoring_identity(connection, first),
                                           score(first, RESUME))
     assert scoring_keys() == {"other"}
     with assessments.scoring_claim(RESUME, {"record_key": ({"a", "b"} - {first}).pop()}) as claimed:

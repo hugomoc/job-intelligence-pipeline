@@ -41,9 +41,9 @@ TITLE_WINDOW = timedelta(days=60)
 RELATED_TITLE_WORDS = 3
 SHARED_ACCOUNT_NAMES = 4           # an ATS account used by this many unrelated names is a job board
 
-# The parsers fixed in PR #102 and PR #91 paired titles with links by position, so an
-# older record can carry another job's title. Such a record is left out of matching until
-# it is corrected (``job_groups.mark_title_link_corrected``).
+# The parsers fixed in PR #102 and PR #91 read title, company and location from one card
+# but attached the link by position, so an older record can carry another job's link. Until
+# its link is proven (``job_groups._link_proven``) such a record is matched by its card only.
 MISPAIRED_BEFORE = {
     "glassdoor": datetime(2026, 12, 15, 19, 48, 38, tzinfo=timezone.utc),
     "jobright": datetime(2026, 12, 8, 18, 50, 47, tzinfo=timezone.utc),
@@ -51,7 +51,7 @@ MISPAIRED_BEFORE = {
 
 
 def possibly_mispaired(source, discovered_at) -> bool:
-    """Saved by a parser version that could pair a title with another job's link."""
+    """Saved by a parser version that could attach another job's link to a card."""
     fixed_at = MISPAIRED_BEFORE.get(str(source or "").strip().casefold())
     if fixed_at is None:
         return False
@@ -60,6 +60,14 @@ def possibly_mispaired(source, discovered_at) -> bool:
     if discovered_at.tzinfo is None:
         discovered_at = discovered_at.replace(tzinfo=timezone.utc)
     return discovered_at < fixed_at
+
+
+def names_company(description: str | None, company: str) -> bool:
+    """The text contains the company's comparison name, by whole words."""
+    def words(value):
+        return " ".join(word for word in re.findall(r"[^\W_]+", unescape(value).casefold()) if word != "and")
+    name = words(re.sub(r"\([^)]*\)", " ", company or "")) and words(company_key(re.sub(r"\([^)]*\)", " ", company or "")))
+    return bool(name) and f" {name} " in f" {words(description or '')} "
 
 
 # --- Companies -------------------------------------------------------------------------
@@ -128,6 +136,8 @@ def title_words(title: str | None, location: str | None = None) -> TitleWords:
     """Title words regardless of order, punctuation, work-arrangement labels and the
     posting's own city or state."""
     text = unicodedata.normalize("NFKC", unescape(title or "")).replace("‑", "-")
+    if not re.search(r"[^\W\d_]{2}", text):
+        return TitleWords(frozenset(), frozenset())      # a badge or separator, not a title
     text = normalize_job_title(_TITLE_LABEL.sub(" ", _TITLE_REFERENCE.sub(" ", text)))
     text = text.replace("artificial intelligence", "ai")
     words = set()
@@ -141,6 +151,15 @@ def title_words(title: str | None, location: str | None = None) -> TitleWords:
         if words - where - _LEVEL_WORDS - _ROLE_WORDS:
             words -= where
     return TitleWords(frozenset(words - _LEVEL_WORDS), frozenset(words & _LEVEL_WORDS))
+
+
+def card_title_words(source: str | None, title: str | None, location: str | None = None) -> TitleWords:
+    """Title words of a card read by an old parser. The JobRight parser could take the
+    industry line for the title, so a JobRight title counts only when it names a role."""
+    words = title_words(title, location)
+    if str(source or "").strip().casefold() == "jobright" and not words.key & _ROLE_WORDS:
+        return TitleWords(frozenset(), frozenset())
+    return words
 
 
 def same_title(left: TitleWords, right: TitleWords) -> bool:
@@ -163,6 +182,8 @@ def shares_key_words(left: TitleWords, right: TitleWords) -> bool:
 
 _MODE_NOTE = re.compile(r"\((?:[^()]*\b(?:remote|hybrid|on[- ]?site|in[- ]office)\b[^()]*|\+\s*\d+[^()]*)\)"
                         r"|\+\s*\d+(?:\s+more)?|\b(?:in office|on[- ]?site|hybrid|remote(?: only)?|within the us)\b")
+_TITLE_REMOTE = re.compile(r"\b(?:remote|work from home|wfh)\b(?!\s+(?:sens|monitor|access|support|desktop|site|operat|infra|system))", re.I)
+_OFFICE = re.compile(r"\b(?:hybrid|on[- ]?site|in[- ]office)\b", re.I)
 _AREA = re.compile(r"^greater\s+|\s+(?:metropolitan|metro)?\s*area$|\s+metropolitan$")
 
 
@@ -177,14 +198,25 @@ class Place:
     def stated(self):
         return bool(self.remote or self.options or self.countries)
 
+    @property
+    def country_only(self):
+        return bool(self.countries) and not self.options
+
 
 @lru_cache(maxsize=32768)
-def place(location: str | None) -> Place:
-    text = normalize_label(unescape(location or ""))
-    if text in _UNKNOWN:
-        return Place()
-    office = bool(re.search(r"\b(?:hybrid|on[- ]?site|in[- ]office|in office)\b", text))
-    remote = "remote" in text and not office
+def place(location: str | None, title: str | None = None) -> Place:
+    """City, state, country and work arrangement; the title may also say remote or hybrid."""
+    text, title = normalize_label(unescape(location or "")), unescape(title or "")
+    known = text not in _UNKNOWN
+    office = bool(known and _OFFICE.search(text))
+    remote = known and "remote" in text and not office
+    if not (office or remote):
+        # The title fills in what the location leaves out. One offering both says nothing.
+        office, remote = bool(_OFFICE.search(title)), bool(_TITLE_REMOTE.search(title))
+        if office and remote:
+            office = remote = False
+    if not known:
+        return Place(remote, office)
     options, countries = set(), set()
     for option in re.split(r"[;|/]", _MODE_NOTE.sub(" ", text)):
         parts = [_AREA.sub("", part.strip(" .()-")).strip() for part in option.split(",")]
@@ -208,12 +240,23 @@ def _agree(left, right):
 
 
 def same_place(left: Place, right: Place) -> bool:
-    """The same city and state, or remote on both sides without contradicting regions."""
-    if left.remote != right.remote:
+    """The same city and state, the same country when neither names a city, or both remote.
+
+    Remote also equals the United States. A place that is only a country never equals a city.
+    """
+    if left.remote and right.office or left.office and right.remote:
         return False
-    if left.remote:
+    if any(a[0] and a[0] == b[0] and _agree(a, b) for a in left.options for b in right.options):
+        return True
+    if left.country_only and right.options or right.country_only and left.options:
+        return False
+    if left.remote and right.remote:
         return compatible_place(left, right)
-    return any(a[0] and a[0] == b[0] and _agree(a, b) for a in left.options for b in right.options)
+    if left.country_only and right.country_only:
+        return bool(left.countries & right.countries)
+    remote, other = (left, right) if left.remote else (right, left)
+    return bool(remote.remote and not remote.options and not remote.countries
+                and other.country_only and "us" in other.countries)
 
 
 def _same_region(left: Place, right: Place) -> bool:
@@ -557,7 +600,9 @@ class Matcher:
         if best is None:
             return None
         _, a, b, relation, gap = best
-        where = "remote" if a.place.remote else next(iter(sorted(city for city, _ in a.place.options if city)), "")
+        cities = sorted({city for city, _ in a.place.options} & {city for city, _ in b.place.options} - {""})
+        where = (cities[0] if cities else "remote" if a.place.remote or b.place.remote
+                 else ", ".join(sorted(a.place.countries & b.place.countries)).upper())
         names = company_pair(a.company, b.company) if a.company != b.company else None
         return Match(a.observation.key, b.observation.key, TITLE, None,
                      f"same title words, {where}, alerts {gap.days} days apart", names), gap

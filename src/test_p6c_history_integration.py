@@ -20,6 +20,7 @@ from src.ui import jobs_snapshot as session
 from src.ui.pagination import PAGE_SIZE_OPTIONS
 
 
+@pytest.mark.grouping_off
 def test_read_physical_action_and_immutable_evidence_from_collapsed_alias(isolated_db, jobs_app):
     prior("action-row", source_id="same", description=None)
     prior("best-card", source_id="same", status=None, discovered=OLDER + timedelta(days=1))
@@ -30,6 +31,7 @@ def test_read_physical_action_and_immutable_evidence_from_collapsed_alias(isolat
     assert_history(card_for(jobs_app(), "current"), 1, applied=1, unavailable=1)
 
 
+@pytest.mark.grouping_off
 def test_same_native_id_string_across_actual_source_namespaces(isolated_db, jobs_app):
     prior(source="lensa", source_id="123")
     record("current", source="linkedin", source_id="123")
@@ -38,6 +40,7 @@ def test_same_native_id_string_across_actual_source_namespaces(isolated_db, jobs
     assert_history(card_for(jobs_app(), "current"), 1, applied=1, matching=1)
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize(("official_company", "official_location", "reason"), [
     ("Fictional Rival Analytics", LOCATION, "contradictory authoritative employer"),
     (COMPANY, "Candidates must live in North Carolina.", "residency"),
@@ -61,6 +64,7 @@ def test_retained_verified_conflict_vetoes_matching_display_labels(
     assert_no_history(card_for(jobs_app(), "current"))
 
 
+@pytest.mark.grouping_off
 def test_actual_read_and_index_construction_allow_read_only_connection(isolated_db, monkeypatch):
     prior()
     record("current")
@@ -95,6 +99,7 @@ def test_actual_read_and_index_construction_allow_read_only_connection(isolated_
     assert not db_file.with_suffix(".duckdb.wal").exists()
 
 
+@pytest.mark.grouping_off
 def test_status_overlay_adds_and_removes_history_without_reloading(isolated_db, monkeypatch):
     now = datetime.now(timezone.utc)
     prior("older", status=None, discovered=now - timedelta(days=2))
@@ -119,6 +124,7 @@ def test_status_overlay_adds_and_removes_history_without_reloading(isolated_db, 
     assert (loader.call_count, read_index.call_count, writer.call_count) == (1, 1, 3)
 
 
+@pytest.mark.grouping_off
 def test_pagination_and_refresh_bound_index_reads_and_description_comparisons(
     isolated_db, jobs_app, monkeypatch,
 ):
@@ -179,6 +185,7 @@ def independent_new_card(app):
     return card
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize("evidence", ["different-requisition", "conflicting-alias", "different-numeric-requirements"])
 def test_retained_description_requisitions_guard_rendered_history(isolated_db, jobs_app, evidence):
     earlier = "Requisition ID: JD-55219\nMaintain data pipelines."
@@ -200,6 +207,7 @@ def test_retained_description_requisitions_guard_rendered_history(isolated_db, j
         assert_no_history(card)
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize(("prior_location", "qualifies"), [
     ("Denver, Colorado (Hybrid)", False),
     ("San Diego, CA (Hybrid)", True),
@@ -231,6 +239,7 @@ def test_authoritative_state_names_guard_rendered_history(isolated_db, jobs_app,
         assert_no_history(card)
 
 
+@pytest.mark.grouping_off
 @pytest.mark.parametrize(("earlier", "qualifies"), [
     ("Work arrangement: Fully on-site\r\nMaintain production systems.", False),
     ("This is a fully remote role.", True),

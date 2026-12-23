@@ -1,4 +1,5 @@
 """Offline callback correctness and call-count budgets; never use production DB."""
+import pytest
 import ast
 import copy
 import unittest
@@ -273,6 +274,7 @@ class RepositoryTests(unittest.TestCase):
                     [('recent-lensa', 'removed')])
         with_temp_review_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_distinct_linkedin_ids_do_not_inherit_removal(self):
         def scenario():
             seed_resume_profile()
@@ -291,6 +293,7 @@ class RepositoryTests(unittest.TestCase):
                     "SELECT status FROM application_status WHERE record_key='new'").fetchone())
         with_temp_review_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_applied_removed_exact_and_trusted_propagation_match_fresh(self):
         def scenario():
             self.seed();state=initialize_session(repo.load_all_jobs('resume-1',for_session_snapshot=True))
@@ -311,6 +314,7 @@ class RepositoryTests(unittest.TestCase):
                 self.assertEqual(cached['other']['application_status'],'new')
                 self.assertEqual(cached['untrusted']['application_status'],'new')
         with_temp_review_database(scenario)
+    @pytest.mark.grouping_off
     def test_conflict_preserves_exact_actions_and_reconstructs_hidden_members(self):
         def scenario():
             self.seed();repo.update_application_status('shared','applied')
@@ -407,6 +411,7 @@ class RepositoryTests(unittest.TestCase):
             self.assertEqual(len(repo.prepare_job_display(rows)), 2)
         with_temp_review_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_changing_action_time_never_discards_conflicting_cards_or_rewrites_history(self):
         def scenario():
             self.seed_cross_source_opening()
@@ -438,6 +443,7 @@ class RepositoryTests(unittest.TestCase):
                 self.assertEqual(connection.execute("SELECT status FROM application_status WHERE record_key='lensa-opening'").fetchone(),('removed',))
         with_temp_review_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_third_party_key_no_cross_status(self):
         def scenario():
             self.seed()

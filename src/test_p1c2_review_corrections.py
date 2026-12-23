@@ -6,6 +6,7 @@ Positive controls accompany negative cases.
 """
 from __future__ import annotations
 
+import pytest
 import json
 from dataclasses import replace
 from datetime import timedelta
@@ -48,6 +49,7 @@ class AttestationBoundaryTests(RegistryCase):
         result, validation, resolution = save_helpers().resolution(self, provenance)
         return result, validation, replace(resolution, ownership_attestation=attestation)
 
+    @pytest.mark.grouping_off
     def test_structural_selection_claim_is_never_save_authority(self):
         def scenario():
             self.admit_genuine()
@@ -60,6 +62,7 @@ class AttestationBoundaryTests(RegistryCase):
                 self.assertFalse(enrich_jobs.ownership_validated_for_save(loaded(f"x-{label}"), resolution), label)
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_label_cannot_swap_evidence_requirements(self):
         def scenario():
             self.admit_genuine()
@@ -79,6 +82,7 @@ class AttestationBoundaryTests(RegistryCase):
                 self.assertFalse(enrich_jobs.ownership_validated_for_save(loaded(f"u-{label}"), resolution), label)
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_immediate_backlog_write_cannot_use_a_forged_registry_claim(self):
         def scenario():
             self.admit_genuine()
@@ -99,6 +103,7 @@ class AttestationBoundaryTests(RegistryCase):
             self.assertNotEqual(row("immediate")["verified_posting_key_source"], VERIFIED_KEY_SOURCE_EMPLOYER_OWNERSHIP)
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_genuine_registry_claim_still_verifies_end_to_end(self):
         def scenario():
             self.admit_genuine()
@@ -151,6 +156,7 @@ class AttestationBoundaryTests(RegistryCase):
             self.assertIsNone(saved["ownership_registry_entry_id"])
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_entry_invalidated_inside_the_write_transaction_is_refused(self):
         def scenario():
             self.admit_genuine()
@@ -192,6 +198,7 @@ class QuarantineTests(RegistryCase):
             self.assertNotIn("acme analytics", careers.CAREERS_CACHE)            # cached proof evicted
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_third_claimant_and_readmitted_original_get_no_authority(self):
         def scenario():
             self.quarantine_board()
@@ -209,6 +216,7 @@ class QuarantineTests(RegistryCase):
             self.assertEqual({e["validity_state"] for e in self.recruitment()}, {"contradicted"})
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_uncontested_scopes_and_unrelated_employers_keep_working(self):
         def scenario():
             self.quarantine_board()
@@ -224,6 +232,7 @@ class QuarantineTests(RegistryCase):
             self.assertEqual(row("other2")["official_url_status"], VERIFIED)     # positive control
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_quarantined_corporate_root_blocks_dependent_recruitment_and_aliases(self):
         def scenario():
             self.run_batch("seed", site(**{ROOT: org_html(alternateName=["AcmeData"])}))
@@ -245,6 +254,7 @@ class QuarantineTests(RegistryCase):
             self.assertNotEqual(row("after")["official_url_status"], VERIFIED)
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_historical_status_is_not_rewritten_by_quarantine(self):
         def scenario():
             self.admit_genuine("historic")
@@ -262,6 +272,7 @@ class TransferTests(RegistryCase):
         selected_jobs()          # real queue loader: offline reuse runs first
         return row(key)
 
+    @pytest.mark.grouping_off
     def test_registry_backed_record_with_current_evidence_transfers(self):
         def scenario():
             self.admit_genuine("owner")
@@ -286,6 +297,7 @@ class TransferTests(RegistryCase):
             self.assertEqual(row("owner")["official_url_status"], VERIFIED)          # history kept
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_unlinked_p1c1_record_keeps_its_verification_but_cannot_transfer(self):
         def scenario():
             insert_raw_job("p1c1", source="linkedin", title=TITLE, company_name=COMPANY, description=LONG_JD,
@@ -301,6 +313,7 @@ class TransferTests(RegistryCase):
             self.assertEqual(row("p1c1"), before)                  # own verification and provenance unchanged
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_fresh_revalidation_restores_legitimate_reuse(self):
         def scenario():
             self.admit_genuine("owner")
@@ -311,6 +324,7 @@ class TransferTests(RegistryCase):
             self.assertEqual(self.alias_alert("after")["official_url_status"], VERIFIED)
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_different_scopes_cannot_share_ownership_authority(self):
         def scenario():
             self.admit_genuine("owner")
@@ -346,6 +360,7 @@ class AliasReconciliationTests(RegistryCase):
                                [T0 + timedelta(days=1), registry.KIND_RECRUITMENT])
         self.clock.now = T0 + timedelta(days=2)
 
+    @pytest.mark.grouping_off
     def test_fresh_confirmation_reconciles_and_retains_declared_aliases(self):
         def scenario():
             self.run_batch("seed", site(**{ROOT: org_html(alternateName=["AcmeData", "Acme Analytics (CA)"])}))
@@ -355,6 +370,7 @@ class AliasReconciliationTests(RegistryCase):
             self.assertEqual(registry.authoritative_aliases("acme analytics"), {"acme analytics ca"})
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_transient_failure_is_not_alias_removal(self):
         def scenario():
             self.run_batch("seed", site(**{ROOT: org_html(alternateName=["AcmeData"])}))
@@ -408,6 +424,7 @@ class ReplayTests(RegistryCase):
             self.assertTrue(registry.authoritative_entry(acme["entry_id"]))
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_registry_derived_and_cached_evidence_is_never_readmitted(self):
         def scenario():
             self.admit_genuine()
@@ -418,6 +435,7 @@ class ReplayTests(RegistryCase):
             self.assertEqual({registry._utc(e["confirmed_at"]) for e in self.entries()}, {T0})
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_linked_page_contradiction_is_recorded_not_discarded(self):
         def scenario():
             about = ROOT + "about"
@@ -438,6 +456,7 @@ class AliasIdentityPolicyTests(RegistryCase):
                        search=[GH_OTHER_TENANT])
         return row(key)
 
+    @pytest.mark.grouping_off
     def test_substantially_different_legal_and_trading_names(self):
         def scenario():
             legal, trading = "Acme Analytics Labs Group, LLC", "AcmeData"
@@ -448,6 +467,7 @@ class AliasIdentityPolicyTests(RegistryCase):
                              {VERIFIED, MATCHED})
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_expired_alias_does_not_satisfy_identity(self):
         def scenario():
             self.run_batch("seed", site(**{ROOT: org_html(alternateName=["AcmeData"])}))
@@ -455,6 +475,7 @@ class AliasIdentityPolicyTests(RegistryCase):
             self.assertNotIn(self.matched("expired", "AcmeData").get("official_url_status"), {VERIFIED, MATCHED})
         with_temp_database(scenario)
 
+    @pytest.mark.grouping_off
     def test_alias_never_relaxes_title(self):
         def scenario():
             self.run_batch("seed", site(**{ROOT: org_html(alternateName=["AcmeData"])}))

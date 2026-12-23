@@ -1,4 +1,5 @@
 """Offline corporate/inventory/provenance and application-route regressions."""
+import pytest
 import json
 import unittest
 from dataclasses import replace
@@ -722,6 +723,7 @@ class Tests(unittest.TestCase):
         self.assertFalse(posting_urls_equivalent(a, b.replace('Careers', 'Other'), 'JR-123'))
         self.assertFalse(posting_urls_equivalent(a, a.replace('Careers', 'Other'), 'JR-123'))
 
+    @pytest.mark.grouping_off
     def test_current_employer_opportunity_is_distinct_from_unproven_aggregator_history(self):
         from src import database, enrich_jobs
         from src.repositories import recommendation_repository as repo
