@@ -1378,7 +1378,8 @@ with jobs_tab:
                         activity_jobs = (all_jobs if recovery_activity_keys is None else
                             [job for job in all_jobs if job["record_key"] in recovery_activity_keys])
                         with bind(observed_workflow):
-                            actionability_metrics = stage("actionability")(refresh_daily)(activity_jobs)
+                            actionability_metrics = stage("actionability")(refresh_daily)(
+                                activity_jobs, guard=getattr(enrichment_result, "rate_limit_guard", None))
                     if actionability_metrics["checks"] or actionability_metrics.get("job_site_checks"):
                         actionability_saved(st.session_state)
                         all_jobs = display_snapshot(st.session_state)

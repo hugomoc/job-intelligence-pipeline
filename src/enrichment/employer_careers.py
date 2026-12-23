@@ -104,6 +104,8 @@ class PublicPages:
                             self.failures.pop(next(iter(self.failures)))
                         self.failures[url] = time.monotonic() + 15
                     return None
+                if response.status_code == 429:
+                    return None   # says nothing about the page: never reused once the host may be asked again
                 if response.status_code in (301, 302, 303, 307, 308):
                     if blocked := classify_blocked_destination(urljoin(url, response.headers.get('location', ''))):
                         self.trace.append(dict(url=blocked[0], reason=_policy_reason(blocked[1])))

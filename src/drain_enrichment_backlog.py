@@ -6,7 +6,6 @@ Attempts are committed individually; a later invocation resumes from DB state.
 from __future__ import annotations
 
 import argparse
-from collections import deque
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -14,6 +13,7 @@ import time
 
 from src.database import DATABASE_PATH, get_connection
 from src.enrichment.capacity import DEFAULT_LENSA_CAP, is_lensa, lensa_slot_cap, select_with_lensa_cap
+from src.enrichment.host_pauses import RateLimitGuard
 from src.enrichment.retrieval_diagnostics import format_line
 from src.enrichment.retrieval_policy import POLICY_SKIPPED
 from src.enrich_jobs import (
@@ -27,27 +27,6 @@ from src.enrichment.official_job_resolver import (
     OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED, PublicSearchCircuit,
 )
 from src.enrichment.public_search import provider_metrics
-
-
-class RateLimitGuard:
-    """Stop after five consecutive 429s or ten in the last fifty responses."""
-    def __init__(self):
-        self.recent = deque(maxlen=50)
-        self.total = 0
-        self.consecutive = 0
-        self.stopped = False
-
-    def observe(self, response):
-        limited = response.status_code == 429
-        host = getattr(getattr(response, "request", None), "url", None)
-        if host is not None and (host.host.endswith("duckduckgo.com") or host.host in {"google.serper.dev", "api.tavily.com"}):
-            # Public-search throttling opens its own circuit, not the global one.
-            return
-        self.total += int(limited)
-        self.consecutive = self.consecutive + 1 if limited else 0
-        self.recent.append(limited)
-        if self.consecutive >= 5 or sum(self.recent) >= 10:
-            self.stopped = True
 
 
 def pending_jobs(queue):
@@ -122,6 +101,7 @@ def drain(client, *, batch_size=250, delay=0.5, max_jobs=None,
     # Other custom processors still receive a guard at this boundary.
     started = time.monotonic()
     guard = guard or RateLimitGuard()
+    guard.install(client)
     search_circuit = search_circuit or PublicSearchCircuit()
     database_loader = loader is load_queue
     if handled_skips is None:
@@ -148,11 +128,11 @@ def drain(client, *, batch_size=250, delay=0.5, max_jobs=None,
     seen = set()
     used_lensa = set(lensa_probed)
     processed_with_identity = set()
-    limited_jobs = 0
 
     def persist():
         report['elapsed_seconds'] = round(time.monotonic() - started, 2)
         report['rate_limit_responses'] = guard.total
+        report['rate_limited_hosts'] = guard.report()
         report['search_circuit'] = search_circuit.summary()
         report['automatic_handled_skips'] = handled_skip_diagnostics(handled_skips, route)
         metrics = provider_metrics(client) if client is not None else {}
@@ -203,7 +183,6 @@ def drain(client, *, batch_size=250, delay=0.5, max_jobs=None,
                         [key]).fetchone()
                 if attempted and not retry_official_search:
                     continue
-                before_429 = guard.total
                 emit(f"Processing {report['processed'] + 1}: {job['title']} | {job['company_name']} | {key}")
                 if processor is process_one:
                     processed = processor(job, client, search_circuit=search_circuit,
@@ -239,16 +218,12 @@ def drain(client, *, batch_size=250, delay=0.5, max_jobs=None,
                 statuses[status] = statuses.get(status, 0) + 1
                 report['statuses'][status] = report['statuses'].get(status, 0) + 1
                 report['last_record_key'] = key
-                is_limited = guard.total > before_429 or processed.result.http_status == 429
-                if not is_limited:
-                    is_limited = '429' in str(processed.stored_error or '')
-                limited_jobs = limited_jobs + 1 if is_limited else 0
                 emit(f"Saved: {status}; words={processed.result.word_count}; updated={processed.updated}")
                 persist()
                 if stop_on_search_unavailable and search_circuit.open:
                     report['stop_reason'] = 'public search provider circuit opened; targeted retries remain retryable'
                     break
-                if guard.stopped or limited_jobs >= 5:
+                if guard.stopped:
                     report['stop_reason'] = 'excessive rate limiting'
                     break
                 if delay:
@@ -292,6 +267,8 @@ def drain(client, *, batch_size=250, delay=0.5, max_jobs=None,
         raise
     finally:
         persist()
+    for line in guard.lines():
+        emit(line)
     emit('Final report: ' + json.dumps(report, default=str))
     return report
 
@@ -316,7 +293,6 @@ def main():
     guard = RateLimitGuard()
     search_circuit = PublicSearchCircuit()
     with create_http_client() as client:
-        client.event_hooks.setdefault('response', []).append(guard.observe)
         drain(client, batch_size=args.batch_size, delay=args.delay,
               max_jobs=args.max_jobs, checkpoint=report_path, guard=guard,
               search_circuit=search_circuit, retry_official_search=args.retry_official_search,

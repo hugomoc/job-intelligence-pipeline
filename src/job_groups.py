@@ -505,8 +505,8 @@ def register_job_states(connection) -> None:
         SELECT jobs.*, action.record_key AS action_record_key, action.posting_group AS action_posting_group,
                action.status AS action_status, action.updated_at AS action_at, action.source AS action_source,
                applied.job_applied_at, applied.job_applied_source,
-               NOT ever_acted AND NOT job_has_description
-                   AND job_latest_alert_at < TIMESTAMPTZ '{_now().isoformat()}' - INTERVAL {ARCHIVE_AFTER.days} DAY AS job_archived
+               job_latest_alert_at < TIMESTAMPTZ '{_now().isoformat()}' - INTERVAL {ARCHIVE_AFTER.days} DAY AS no_recent_alert,
+               NOT ever_acted AND NOT job_has_description AND no_recent_alert AS job_archived
         FROM jobs LEFT JOIN action USING(job_group) LEFT JOIN applied USING(job_group)
     """)
 
@@ -521,7 +521,8 @@ def overlay_status_view(connection, posting_view: str, view: str) -> None:
         CREATE OR REPLACE TEMP VIEW {view} AS
         WITH linked AS (
             SELECT p.*, g.job_group, g.posting_group, g.link_unproven, g.description_withheld,
-                   state.* EXCLUDE (job_group, postings, ever_acted, job_has_description, job_shares_description),
+                   state.* EXCLUDE (job_group, postings, ever_acted, job_has_description, job_shares_description,
+                                    no_recent_alert),
                    g.job_group IS NOT NULL AND (state.action_status IS NOT NULL
                        OR g.posting_group IS DISTINCT FROM source.posting_group
                           AND (starts_with(g.posting_group, '{_CARD}') OR starts_with(source.posting_group, '{_CARD}'))
@@ -615,7 +616,11 @@ def unproven_records(connection) -> set[str]:
 # --- Searching each job once -----------------------------------------------------------
 
 def attach_search_state(connection, jobs) -> None:
-    """Attach each row's job, its link state and whether it is handled or archived."""
+    """Attach each row's job, its link state and what holds it out of the search queues.
+
+    A job with a full description and no alert for ``ARCHIVE_AFTER`` is held like an archived
+    one, but it stays on the Jobs page and is still scored. A new alert ends either hold.
+    """
     if not jobs or not active(connection):
         return
     from src import closed_jobs
@@ -625,7 +630,8 @@ def attach_search_state(connection, jobs) -> None:
     states = {row[0]: dict(zip(names, row[1:])) for row in connection.execute(f"""
         SELECT g.record_key, g.job_group, state.postings, state.job_shares_description, g.link_unproven,
                g.description_withheld,
-               CASE WHEN state.action_status IN {_HANDLED_SQL} THEN 'handled' WHEN state.job_archived THEN 'archived' END
+               CASE WHEN state.action_status IN {_HANDLED_SQL} THEN 'handled' WHEN state.job_archived THEN 'archived'
+                    WHEN state.job_has_description AND state.no_recent_alert THEN 'no_recent_alert' END
         FROM job_groups g JOIN job_states state USING(job_group)""").fetchall()}
     units = dict(connection.execute("SELECT record_key, posting_group FROM job_groups").fetchall())
     for job in jobs:
@@ -656,9 +662,9 @@ def action_of_another_card(connection, record_key, action_key) -> bool:
 def one_search_per_job(jobs, expired=lambda job: False):
     """The rows that may still be searched, so that copies never repeat a search.
 
-    Handled, closed and archived jobs are left alone. When a copy already has the full
-    description, only that copy can still need its employer link, and nothing is left to
-    find once any copy's link is verified. An expired copy does not stop the others. A
+    Handled, closed and archived jobs, and described jobs without a recent alert, are
+    left alone. When a copy already has the full description, only that copy can still need
+    its employer link, and nothing is left to find once any copy's link is verified. An expired copy does not stop the others. A
     copy whose own link is unproven is searched only when no other copy can be.
     """
     from src.actionability import trusted_key

@@ -135,6 +135,7 @@ class EnrichmentSummary:
     unprocessed_eligible: int = 0
     queue_coverage: dict = field(default_factory=dict)
     queue_incomplete: int = 0
+    rate_limit_guard: RateLimitGuard | None = None   # the run's paused hosts, for its later activity checks
 
 
 @dataclass(frozen=True)
@@ -414,7 +415,7 @@ def run_description_enrichment(
         try:
             with create_http_client() as client:
                 client.search_request_budget = budget
-                client.event_hooks.setdefault("response", []).append(guard.observe)
+                guard.install(client)
                 # Appended after the protective request hooks, so a request they
                 # refuse (cooldown, protected destination) is never counted.
                 client.event_hooks.setdefault("request", []).append(lambda request: sent.append(1))
@@ -547,6 +548,7 @@ def run_description_enrichment(
             unprocessed_eligible=unprocessed,
             queue_coverage=report,
             queue_incomplete=int(bool(report and report["status"] != "complete")),
+            rate_limit_guard=guard,
         )
 
     except Exception as error:

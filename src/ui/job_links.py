@@ -133,7 +133,7 @@ def missing_link_state(job: dict[str, Any], now=None) -> tuple[str, str]:
     """(label, explanation) for a job without a usable link, from stored state only."""
     from datetime import timedelta
     from src.enrich_jobs import EXPIRED_HTTP_STATUSES
-    from src.enrichment.official_job_resolver import paid_search_pending
+    from src.enrichment.official_job_resolver import guessed_board_owed, paid_search_pending
     from src.enrichment.staffing_agencies import is_staffing_agency
     from src.ui.job_pipeline_state import (
         OFFICIAL_RETRY_COOLDOWN_DAYS, as_utc_datetime, is_official_retry_in_cooldown,
@@ -152,6 +152,9 @@ def missing_link_state(job: dict[str, Any], now=None) -> tuple[str, str]:
     if job.get("enrichment_http_status") in EXPIRED_HTTP_STATUSES:
         return LINK_NOT_FOUND, ("The alert's listing page is gone, which ends automatic retries; "
                                 "look up the employer's posting manually.")
+    if guessed_board_owed(job):
+        return LINK_DEFERRED_COOLDOWN, ("Public search found none; a job board that asked for a pause "
+                                        "is checked automatically in a later run.")
     if status in {"SEARCH_DEFERRED", "ERROR"}:
         return LINK_DEFERRED_SEARCH, "Public search could not finish; it is retried automatically."
     if is_staffing_agency(job.get("company_name")) and job.get("enrichment_status"):

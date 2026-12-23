@@ -85,6 +85,27 @@ def paid_search_budget_deferral(status, reason) -> bool:
             and str(reason or "").startswith(PAID_SEARCH_BUDGET_DEFERRAL))
 
 
+# A guessed job board was rate-limited, so the job went on without it (host_pauses). The
+# lookup is finished except for that board: stored as this reason, with the time of the
+# finished search, and never as "not found". The board is checked in a later run, and the
+# search is not paid for again before its ordinary retry.
+GUESSED_BOARD_OWED = "guessed job board not checked, rate-limited"
+
+
+def guessed_board_owed(job) -> bool:
+    return (str(job.get("official_url_validation_reason") or "").startswith(GUESSED_BOARD_OWED)
+            and str(job.get("official_url_status") or "").strip() not in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED})
+
+
+def with_guessed_board_owed(resolution, hosts):
+    """This finished, unsuccessful lookup, with the guessed boards that could not be asked."""
+    from dataclasses import replace
+    reason = GUESSED_BOARD_OWED + ": " + ", ".join(hosts)
+    if resolution.status == OFFICIAL_NOT_FOUND:
+        return replace(resolution, status=OFFICIAL_SEARCH_DEFERRED, official_url_validation_reason=reason)
+    return replace(resolution, official_url_validation_reason=f"{reason}; {resolution.official_url_validation_reason}")
+
+
 def _utc(value):
     from datetime import datetime, timezone
     if value is None:
@@ -1794,6 +1815,26 @@ def _resolve_ats_tier(job, client, deadline, timing):
     return None
 
 
+def _mark_unrelated_leads(job, client, leads, candidates):
+    """A search result whose site does not carry the company's name is a guess at its home page.
+
+    When that site is rate-limited the answered search still stands: deferring the job would
+    pay for the same search in every run.
+    """
+    from src.enrichment.ats.base import company_slug_candidates
+    from src.enrichment.employer_careers import parent_probe_token
+    from src.enrichment.host_pauses import guard_of
+    guard = guard_of(client)
+    if guard is None:
+        return
+    company = discovery_company_name(job)
+    names = [name for name in (*company_slug_candidates(company), parent_probe_token(company)) if name]
+    postings = {hostname(candidate.url) for candidate in candidates}
+    unrelated = {host for host in map(hostname, leads)
+                 if host and host not in postings and not any(name in host for name in names)}
+    guard.optional(unrelated | {"www." + host for host in unrelated})   # after they were asked
+
+
 def _resolve_search_stage(job, client, search_circuit, deadline, timing):
     """Public search, the leads it supplies, then the final outcome."""
     from src.enrichment.employer_careers import discover_employer_candidates, excluded_corporate_lead
@@ -1894,6 +1935,7 @@ def _resolve_search_stage(job, client, search_circuit, deadline, timing):
             if lead.url not in seen_urls:
                 candidates.append(lead)
                 seen_urls.add(lead.url)
+        _mark_unrelated_leads(job, client, corporate_leads, candidates)
     workday_homepages = [
         hit["url"] for hit in search_trace.get("organic_results", [])
         if ats_type_for_url(hit.get("url", "")) == "workday"

@@ -757,6 +757,42 @@ def test_each_job_is_searched_once_and_archived_or_handled_jobs_never(db):
     assert len(planned) == 1
 
 
+def daily_keys():
+    """The daily queue: descriptions and employer links."""
+    from src.targeted_enrichment import plan_daily_enrichment
+    planned, _ = plan_daily_enrichment(enrich_jobs.load_jobs_to_enrich(
+        limit=None, minimum_words=80, source=None, retry_failed=True, force=False, resume_hash=RESUME,
+        deduplicate=False, inventory_only=True))
+    return {job["record_key"] for job in planned}
+
+
+def test_a_full_description_without_a_recent_alert_leaves_the_search_queues(db):
+    add("old", title="Data Engineer", text=jd("old"), days=46)
+    add("recent", title="Analytics Engineer", text=jd("recent"), days=44)
+    rule_matches("old", "recent")
+    assert daily_keys() == {"recent"}                   # its employer link is still looked for
+    for route in ({}, {"never_attempted_only": True}, {"retry_official_search": True}):
+        assert "old" not in search_keys(**route)
+    # Still on the Jobs page and still scored.
+    assert {"old", "recent"} <= {card["record_key"] for card in cards().values()}
+    assert scoring_keys() == {"old", "recent"}
+
+
+def test_a_new_alert_makes_a_described_job_searchable_again(db):
+    text = jd("reposted")
+    add("old", text=text, days=60)
+    assert daily_keys() == set()
+    add("again", text=text, source="builtin", days=0)
+    assert len(cards()) == 1 and daily_keys() and daily_keys() <= {"old", "again"}
+
+
+def test_a_restored_job_with_a_description_also_waits_for_a_new_alert(db):
+    add("restored", title="Data Engineer", text=jd("restored"), days=90)
+    act("restored", "removed", days=80)
+    act("restored", "new", days=1)
+    assert daily_keys() == set()
+
+
 def test_a_description_found_for_one_copy_ends_the_search_for_the_others(db):
     add("a", text=jd("found"), days=9)
     add("b", source="builtin", days=5)

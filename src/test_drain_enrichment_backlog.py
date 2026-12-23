@@ -6,6 +6,8 @@ import json
 import unittest
 from unittest.mock import patch
 
+import httpx
+
 from src import drain_enrichment_backlog as drain
 from src import enrich_jobs, database
 from src.enrichment import official_job_resolver as resolver
@@ -171,15 +173,21 @@ class DrainTests(unittest.TestCase):
         self.assertTrue(report['queue_refresh_skipped_at_limit'])
         self.assertEqual(report['stop_reason'], 'max_jobs reached')
 
+    @staticmethod
+    def answer(host, status=429):
+        return httpx.Response(status, request=httpx.Request('GET', f'https://{host}.example/job'))
+
     def test_rate_limit_guard_consecutive_and_rolling(self):
+        # In a row, or with other answers between them: five different hosts, not five answers.
         guard = drain.RateLimitGuard()
-        for _ in range(5):
-            guard.observe(SimpleNamespace(status_code=429))
+        for number in range(5):
+            self.assertFalse(guard.stopped)
+            guard.observe(self.answer(f'host{number}'))
         self.assertTrue(guard.stopped)
         guard = drain.RateLimitGuard()
-        for _ in range(10):
-            guard.observe(SimpleNamespace(status_code=429))
-            guard.observe(SimpleNamespace(status_code=200))
+        for number in range(10):
+            guard.observe(self.answer(f'host{number % 5}'))
+            guard.observe(self.answer('fine', 200))
         self.assertTrue(guard.stopped)
         self.assertEqual(guard.total, 10)
 
@@ -192,7 +200,7 @@ class DrainTests(unittest.TestCase):
         def loader():
             return [j for j in queue if j['record_key'] not in saved]
         def processor(j, client):
-            guard.observe(SimpleNamespace(status_code=429))
+            guard.observe(self.answer('host' + j['record_key']))
             saved.append(j['record_key'])
             return result(status='blocked')
         with patch.object(drain, 'get_connection', return_value=connection):

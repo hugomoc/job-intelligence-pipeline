@@ -28,7 +28,8 @@ URL_FIELDS = frozenset({"url", "final_url", "corporate_root", "corporate_url", "
 ID_FIELDS = frozenset({"posting_id", "original_id"})
 NUMBER_FIELDS = frozenset({"rank", "confidence", "confidence_difference", "ambiguity_threshold",
                            "word_count", "http_status", "title_similarity", "company_similarity",
-                           "candidates_found", "registry_scopes"})
+                           "candidates_found", "registry_scopes",
+                           "rate_limit_responses", "requests_not_sent", "jobs_deferred", "guesses_skipped"})
 BOOL_FIELDS = frozenset({"official_eligible", "accepted"})
 DIAGNOSTIC_FIELDS = TEXT_FIELDS | URL_FIELDS | ID_FIELDS | NUMBER_FIELDS | BOOL_FIELDS
 
@@ -191,6 +192,16 @@ def emit_retrieval_evaluation(job, result, *, route, stage, validation=None,
          posting_integrity="unavailable" if exact is None else "passed" if exact else "failed",
          exact_id="not evaluated" if exact is None else "passed" if exact else "failed",
          canonical="not evaluated", employer_ownership="not evaluated", **comparisons)
+
+
+RATE_LIMITED_HOST = "Rate-limited host"
+
+
+def emit_rate_limited_host(row):
+    """One line per host that answered HTTP 429, ATS board lookups included (host_pauses)."""
+    emit({}, kind=RATE_LIMITED_HOST, url=f"https://{row['host']}", platform=row["platform"], outcome=row["pause"],
+         rate_limit_responses=row["responses"], requests_not_sent=row["requests_not_sent"],
+         jobs_deferred=row["jobs_deferred"], guesses_skipped=row["guesses_skipped"])
 
 
 def emit_employer_trace(job, event):
@@ -421,12 +432,14 @@ def consolidated_log(run, finished):
                   "observed only" if not stage_has_totals("enrichment") else
                   "incomplete" if queue.get("incomplete") else "complete")
         lines.append(line("Enrichment coverage", {"status": status, **queue}))
+    hosts = [event["detail"] for event in run.diagnostics if event["detail"].get("kind") == RATE_LIMITED_HOST]
+    lines.extend(line(RATE_LIMITED_HOST, {key: value for key, value in host.items() if key != "kind"}) for host in hosts)
     lines += ["", "Candidate identity, ownership and selection"]
     lines.extend(line(event["detail"].get("kind", "Diagnostic"), {
         "source":event["source"], "record":event["record"], **{
             key:value for key,value in event["detail"].items() if key != "kind"
         }
-    }) for event in run.diagnostics)
+    }) for event in run.diagnostics if event["detail"].get("kind") != RATE_LIMITED_HOST)
     if not run.diagnostics:
         lines.append("Candidate evidence unavailable")
     saved = scoring.get("scores_saved", backlog.get("scores_saved"))

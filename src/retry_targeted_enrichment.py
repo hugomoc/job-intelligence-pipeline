@@ -116,7 +116,7 @@ def main():
     circuit=PublicSearchCircuit()
     per_job=[]
     with create_http_client() as client:
-        client.event_hooks.setdefault('response',[]).append(guard.observe)
+        guard.install(client)
         # A one-job test already exercises the provider; avoid two extra
         # credit-consuming health probes for the same single-job validation.
         if a.max_jobs == 1:

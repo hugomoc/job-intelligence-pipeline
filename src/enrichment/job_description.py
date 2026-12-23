@@ -1060,6 +1060,7 @@ def fetch_job_description(
     from src.enrichment.retrieval_policy import (
         RetrievalPolicySkip, check_retrieval_url, protect_http_client,
     )
+    from src.enrichment.host_pauses import HostPausedSkip, paused_result
     from src.enrichment.rate_limit_cooldown import LinkedInCooldownSkip, deferred_result
 
     if not is_valid_http_url(url):
@@ -1087,6 +1088,9 @@ def fetch_job_description(
 
     except LinkedInCooldownSkip as skip:
         return deferred_result(url, skip)
+
+    except HostPausedSkip as skip:
+        return paused_result(url, skip)
 
     except RetrievalPolicySkip as skip:
         return policy_skipped_result(url, skip.destination, skip.kind)
