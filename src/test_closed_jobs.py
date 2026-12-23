@@ -504,7 +504,9 @@ def run_recheck(keys, pages, at=NOW, recommended=True, **options):
     for job in jobs if recommended else ():
         job.update(has_current_complete_ai_assessment=True, ai_score=90, recommendation="apply")
     requests = []
-    with web(pages, requests) as client, database.get_connection() as connection:
+    with (pytest.MonkeyPatch.context() as clock, web(pages, requests) as client,
+          database.get_connection() as connection):
+        clock.setattr(closed_jobs, "_now", lambda: at)      # the check's time, not today's
         metrics = refresh(jobs, connection, client, Settings(**options), at)
     return metrics, requests
 
