@@ -47,6 +47,8 @@ from src.ui.job_recommendation_service import (
     prepare_resume_upload,
     process_resume_upload,
 )
+from src.ui.job_copies import (applied_note, job_sources, render_copies, render_repeats,
+    render_waiting, split_jobs)
 from src.ui.job_links import select_job_open_target
 from src.ui.job_pipeline_state import derive_job_pipeline_state, with_scoring_queue_membership
 from src.ui.job_visibility import (
@@ -89,6 +91,32 @@ def change_application_status(record_key, status):
         # potentially stale status in the view. No network check is requested.
         invalidate_data(st.session_state, "status persistence error")
         st.session_state["status_change_error"] = "Could not update application status. Please retry."
+
+
+def separate_copy(record_key):
+    from src import job_groups
+    job_groups.separate(record_key)
+    invalidate_data(st.session_state, "copy separated from its job")
+
+
+def remove_company_pair(company_a, company_b):
+    from src import job_groups
+    job_groups.remove_company_pair(company_a, company_b)
+    invalidate_data(st.session_state, "company pair removed")
+
+
+def repeats_snapshot():
+    """The stored groups, read once per change of the jobs snapshot."""
+    version = st.session_state.get("jobs_snapshot_version", 0)
+    cached = st.session_state.get("repeats_snapshot")
+    if cached is None or cached["version"] != version:
+        from src import job_groups
+        from src.database import get_connection
+        with get_connection() as connection:
+            cached = {"version": version, "jobs": job_groups.repeats(connection),
+                      "pairs": job_groups.company_pairs(connection), "excluded": job_groups.excluded_records(connection)}
+        st.session_state["repeats_snapshot"] = cached
+    return cached
 
 
 LATEST_INGESTION_RUN_CACHE_KEY = "latest_completed_ingestion_run_cache"
@@ -464,7 +492,7 @@ def render_job_listing(job: dict, similar_role=None) -> None:
                         job.get("company_name"),
                         job.get("location"),
                         job.get("salary_text"),
-                        job.get("source"),
+                        ", ".join(job_sources(job)),
                     ]
                     if value
                 )
@@ -549,6 +577,11 @@ def render_job_listing(job: dict, similar_role=None) -> None:
                 f"Previously {application_status} via "
                 f"{job.get('application_status_source') or 'another source'}"
             )
+        elif job.get("application_status_scope") == "same_job":
+            notes.append(f"{APPLICATION_STATUS_LABELS.get(application_status, application_status)} on another copy "
+                         f"of this job ({job.get('application_status_source') or 'another source'})")
+        if applied := applied_note(job):
+            notes.append(applied)
         if job.get("has_current_complete_ai_assessment"):
             notes.append({"ACTIVE": "Active", "INACTIVE": "Inactive / posting closed",
                 "LOCATION_MISMATCH": "Location mismatch", "UNKNOWN": "Current status unknown"}[current_actionability])
@@ -574,6 +607,8 @@ def render_job_listing(job: dict, similar_role=None) -> None:
                          "description has since replaced it. Use 'Rescore this job' to update it")
         if notes:
             st.caption(" · ".join(notes))
+
+        render_copies(st, job)
 
         if job.get("ai_score") is not None:
             with st.expander("Scoring details"):
@@ -1259,9 +1294,11 @@ if check_current_postings_clicked and enrichment_result is None:
         invalidate_data(st.session_state, "employer lookup error; possible partial writes")
         st.warning("Employer lookups could not complete. Unresolved postings remain unconfirmed.")
 
-jobs_tab, pending_verification_tab, operations_tab = st.tabs(
+jobs_tab, waiting_tab, repeats_tab, pending_verification_tab, operations_tab = st.tabs(
     [
         "Jobs",
+        "Waiting for description",
+        "Repeats",
         "Pending Verification",
         "Operations",
     ]
@@ -1319,6 +1356,9 @@ with jobs_tab:
         show_workflow_recording(review_evaluation, all_jobs)
     render_run_log("Consolidated daily workflow log", st.session_state.get("last_consolidated_daily_log", ()))
 
+    # From here on the Jobs tab holds only jobs with a full description; the rest wait in their own tab.
+    saved_jobs = all_jobs
+    all_jobs, waiting_jobs, archived_jobs = split_jobs(saved_jobs)
     job_dates = [
         job_date
         for job_date in (
@@ -1349,8 +1389,9 @@ with jobs_tab:
                 "All",
                 *sorted(
                     {
-                        job["source"]
+                        source
                         for job in all_jobs
+                        for source in job_sources(job)
                     }
                 ),
             ],
@@ -1511,7 +1552,7 @@ with jobs_tab:
         filtered_jobs = [
             job
             for job in filtered_jobs
-            if job["source"] == source_filter
+            if source_filter in job_sources(job)
         ]
 
     if city_filter != "All":
@@ -1522,12 +1563,12 @@ with jobs_tab:
         ]
 
     if start_date and end_date:
-        from src.ui.date_filters import matches_date_range
+        from src.ui.job_copies import any_copy_in_range
         filtered_jobs = [
             job
             for job in filtered_jobs
             if (
-                matches_date_range(job, start_date, end_date)
+                any_copy_in_range(job, start_date, end_date)
             )
         ]
 
@@ -1622,7 +1663,7 @@ with jobs_tab:
     )
     needs_enrichment_count = sum(
         1
-        for job in all_jobs
+        for job in saved_jobs
         if job.get("description_state") == "NEEDS_ENRICHMENT"
     )
     full_jd_count = sum(
@@ -1632,7 +1673,7 @@ with jobs_tab:
     )
     partial_jd_count = sum(
         1
-        for job in all_jobs
+        for job in saved_jobs
         if job.get("description_state") == "PARTIAL_JD"
     )
 
@@ -1723,7 +1764,8 @@ with jobs_tab:
     st.caption(
         f"{page.total_items} jobs match filters. "
         f"{page_range_label}. {page_label}. "
-        f"{len(all_jobs)} total relevant jobs. "
+        f"{len(all_jobs)} jobs with a full description; {len(waiting_jobs)} waiting and "
+        f"{len(archived_jobs)} archived without one. "
         "Card states on this filter: " + (", ".join(
             f"{state} {count}" for state, count in sorted(
                 Counter(job_card_state(job) for job in filtered_jobs).items())) or "none") + ". "
@@ -1746,6 +1788,23 @@ with jobs_tab:
     for job in page.items:
         render_job_listing(job, page_history.get(job["record_key"]))
 
+with waiting_tab:
+    st.subheader("Waiting for description")
+    if not st.session_state["show_saved_jobs"]:
+        st.info("Choose Show saved jobs to load jobs without a description.")
+    else:
+        render_waiting(st, waiting_jobs, archived_jobs, render_job_listing, PAGE_SIZE_OPTIONS, paginate_items)
+
+with repeats_tab:
+    st.subheader("Repeats")
+    if not st.session_state["show_saved_jobs"]:
+        st.info("Choose Show saved jobs to load repeated jobs.")
+    else:
+        repeated = repeats_snapshot()
+        render_repeats(st, repeated["jobs"], repeated["pairs"],
+                       {job["record_key"]: job for job in st.session_state.get("jobs_snapshot", [])},
+                       repeated["excluded"], separate_copy, remove_company_pair)
+
 with pending_verification_tab:
     st.subheader("Pending Verification")
     if not st.session_state["show_saved_jobs"]:
@@ -1761,7 +1820,7 @@ with pending_verification_tab:
         if pending_cached is None or pending_cached["key"] != pending_key:
             pending_cached = {"key": pending_key, "as_of": pending_now,
                 "rows": pending_verification_rows(st.session_state.get("jobs_snapshot", []),
-                                                  all_jobs, days=int(pending_days), now=pending_now)}
+                                                  saved_jobs, days=int(pending_days), now=pending_now)}
             st.session_state["pending_verification_snapshot"] = pending_cached
         st.caption("Rolling discovery window as of " + pending_cached["as_of"].isoformat() +
                    ". Refresh saved jobs to reload persisted verification results.")
@@ -1779,7 +1838,7 @@ with operations_tab:
             load_scoring_backlog_status)
         operation_metrics = operation_snapshot(st.session_state,
             st.session_state.get("resume_hash"), int(daily_minimum_rule_score),
-            all_jobs, current_backlog, load_pipeline_operation_metrics)
+            saved_jobs, current_backlog, load_pipeline_operation_metrics)
 
         metric_cols = st.columns(4)
         metric_cols[0].metric("Raw jobs", operation_metrics["raw_jobs"])

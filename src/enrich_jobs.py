@@ -8,6 +8,7 @@ so failed/blocked pages can be retried intentionally.
 from __future__ import annotations
 
 from src.ai.resume_matcher import MATCHER_PROMPT_VERSION
+from src import job_groups
 from src.job_title_filter import classify_job_title
 from src.description_attachment import USER_PASTED_RETAINED
 
@@ -1946,6 +1947,11 @@ def skip_automatic_enrichment_dispatch(job, skips):
         return True
     current["requires_trusted_posting_key"] = job.get("requires_trusted_posting_key")
     status = automatic_enrichment_exclusion(current)
+    if not status:
+        # Another copy of the same job may have been applied to or removed meanwhile.
+        with get_connection() as connection:
+            if job_groups.handled(connection, job["record_key"]):
+                return True
     if status:
         _note_handled_skip(skips, current, status)
     elif skips is not None:
@@ -2153,6 +2159,7 @@ def _classify_enrichment_rows(jobs):
         annotate_description_attachments(connection, jobs)
         _annotate_actionability_status(connection, jobs)
         _annotate_pending_paid_search(connection, jobs)
+        job_groups.attach_search_state(connection, jobs)
 
     for job in jobs:
         current_word_count = count_words(
@@ -2214,8 +2221,10 @@ def current_enrichment_groups(record_keys):
     with get_connection() as connection:
         _register_posting_associations(connection)
         _register_effective_application_status(connection)
+        group = ("coalesce(job_group, application_status_group)" if job_groups.active(connection)
+                 else "application_status_group")
         rows = connection.execute(
-            "SELECT application_status_group FROM effective_application_status "
+            f"SELECT {group} FROM effective_application_status "
             "WHERE record_key IN (SELECT unnest(?))", [list(record_keys)],
         ).fetchall()
     return {group for group, in rows}
@@ -2250,6 +2259,7 @@ def load_jobs_to_enrich(
     # never select, before materializing their JDs/admission evaluations.
     preparation_started = time.monotonic()
     initialize_enrichment_tables()
+    job_groups.refresh()
     if load_timing is not None:
         load_timing["initialize_tables_ms"] = round(
             1000 * (time.monotonic() - preparation_started), 1
@@ -2272,6 +2282,8 @@ def load_jobs_to_enrich(
     metadata_started = time.monotonic()
     candidate_phases = {} if load_timing is not None else None
     guarded = automatic and not (force or inventory_only)
+    if automatic and not force:
+        jobs = job_groups.one_search_per_job(jobs, confirmed_expired)
     excluded = _handled_enrichment_exclusions(jobs, guarded)
     if not inventory_only:
         metadata = prepare_verified_candidate_metadata_before_queue(
@@ -2291,6 +2303,8 @@ def load_jobs_to_enrich(
                 if row["record_key"] in prepared
             ]
             _classify_enrichment_rows(jobs)
+            if automatic and not force:
+                jobs = job_groups.one_search_per_job(jobs, confirmed_expired)
             excluded = _handled_enrichment_exclusions(jobs, guarded)
             if candidate_phases is not None:
                 candidate_phases["posting_projection_refresh_ms"] = round(
@@ -2371,7 +2385,7 @@ def load_jobs_to_enrich(
     complete_matched_backfill: list[tuple[dict[str, Any], str]] = []
 
     for job in jobs:
-        exact_key = job["application_status_group"]
+        exact_key = job.get("job_group") or job["application_status_group"]
 
         if never_attempted_only and (job.get("previous_status") or int(job.get("attempt_count") or 0) > 0):
             continue

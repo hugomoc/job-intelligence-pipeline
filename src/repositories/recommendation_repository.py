@@ -1179,6 +1179,8 @@ def ui_duplicate_key(job: dict[str, Any]) -> tuple[str, ...]:
         return ("status_action", job["record_key"])
     if job.get("application_status_conflict"):
         return ("disputed_posting", job["application_status_group"])
+    if job.get("job_card"):
+        return ("job", job["job_card"])
     verified_key = trusted_display_posting_key(job)
     if verified_key:
         return ("verified_posting", verified_key)
@@ -1653,17 +1655,38 @@ def _eligibility_storage_key(record_key, local_key):
     return f"('eligibility:' || sha256({record_key}) || ':' || sha256({local_key}))"
 
 
-def _register_posting_groups(connection):
+def _register_posting_groups(connection, *, jobs=True):
     """P5 status groups (exact source posting or shared scope) over posting_associations.
 
-    Same definition as effective_application_status.application_status_group.
+    ``exact_group`` has the same definition as
+    effective_application_status.application_status_group. With stored job groups, a job's
+    copies are one ``posting_group``, so each job is screened and scored once.
+    ``posting_group_details.shares_screening``: this copy's decision may also serve the
+    job's other postings.
     """
-    connection.execute("""
-        CREATE OR REPLACE TEMP VIEW posting_groups AS
+    from src import job_groups
+    exact = """
         SELECT record_key,
                coalesce('scoped:' || max(sharing_scope) OVER (PARTITION BY local_key),
-                        'exact:' || local_key) AS posting_group
+                        'exact:' || local_key) AS exact_group
         FROM posting_associations
+    """
+    if jobs and job_groups.active(connection):
+        connection.execute(f"""
+            CREATE OR REPLACE TEMP VIEW posting_group_details AS
+            SELECT p.record_key, coalesce('job:' || g.job_group, p.exact_group) AS posting_group, p.exact_group,
+                   coalesce(g.has_description AND NOT g.excluded, false) AS shares_screening,
+                   coalesce(NOT g.excluded, false) AS accepts_screening
+            FROM ({exact}) p LEFT JOIN job_groups g USING(record_key)
+        """)
+    else:
+        connection.execute(f"""
+            CREATE OR REPLACE TEMP VIEW posting_group_details AS
+            SELECT record_key, exact_group AS posting_group, exact_group,
+                   false AS shares_screening, false AS accepts_screening FROM ({exact})
+        """)
+    connection.execute("""
+        CREATE OR REPLACE TEMP VIEW posting_groups AS SELECT record_key, posting_group FROM posting_group_details
     """)
 
 
@@ -1679,12 +1702,12 @@ def _register_eligibility_associations(connection):
     connection.execute(f"""
         CREATE OR REPLACE TEMP VIEW posting_eligibility AS
         WITH decisions AS (
-            SELECT decision.*, groups.posting_group,
+            SELECT decision.*, groups.posting_group, groups.exact_group, groups.shares_screening,
                    (decision.canonical_job_key = original.canonical_key
                     OR decision.canonical_job_key = {scoped_storage_key}) AS shareable
             FROM resume_job_eligibility decision
             JOIN posting_associations original USING(record_key)
-            JOIN posting_groups groups USING(record_key)
+            JOIN posting_group_details groups USING(record_key)
         ), applicable AS (
             SELECT record_key, resume_hash, prompt_version, decision, screened_at,
                    canonical_job_key, true AS own
@@ -1693,8 +1716,10 @@ def _register_eligibility_associations(connection):
             SELECT target.record_key, d.resume_hash, d.prompt_version, d.decision,
                    d.screened_at, d.canonical_job_key, false AS own
             FROM decisions d
-            JOIN posting_groups target USING(posting_group)
+            JOIN posting_group_details target USING(posting_group)
             WHERE d.shareable AND target.record_key <> d.record_key
+              -- Another posting of the same job shares only a decision made on a description.
+              AND (target.exact_group = d.exact_group OR (d.shares_screening AND target.accepts_screening))
         )
         SELECT record_key, resume_hash, prompt_version, decision
         FROM applicable
@@ -1812,14 +1837,33 @@ def _gated_alert_urls(connection) -> dict[str, str]:
     return {gated_url_key(url): kind for url, kind in observed if url and kind}
 
 
+# Which job a stored posting belongs to (src/job_groups.py), for display only.
+JOB_COPY_FIELDS = ("job_group", "job_card", "job_latest_alert_at", "job_archived", "job_applied_at", "job_applied_source")
+
+
+def _admitted_by_description(jobs, admitted):
+    """A job's full description decides its admission: a copy without one never bypasses it."""
+    described, passing = set(), set()
+    admitted_keys = {job["record_key"] for job in admitted}
+    for job in jobs:
+        if job.get("job_card") and job.get("description_state") == "FULL_JD":
+            described.add(job["job_card"])
+            if job["record_key"] in admitted_keys:
+                passing.add(job["job_card"])
+    return [job for job in admitted if job.get("job_card") not in described - passing
+            or job.get("application_status") in ("applied", "removed")]
+
+
 def load_all_jobs(
     resume_hash: str | None = None,
     for_session_snapshot: bool = False,
     *, snapshot=None, evaluation=None,
 ) -> list[dict[str, Any]]:
     """Load reviewable UI jobs for one resume with fit/status metadata."""
+    from src import job_groups
     if snapshot is None:
         initialize_job_eligibility_table()
+        job_groups.refresh()
         selected_resume_hash = resolve_display_resume_hash(resume_hash)
     else:
         selected_resume_hash = resume_hash
@@ -1827,6 +1871,8 @@ def load_all_jobs(
     with (nullcontext(snapshot) if snapshot is not None else get_connection()) as connection:
         _register_posting_associations(connection, materialize=snapshot is not None)
         _register_effective_application_status(connection)
+        # P11 rows stay one per source posting; these fields say which job each belongs to.
+        job_fields = JOB_COPY_FIELDS if job_groups.active(connection) else ()
         cursor = connection.execute(
             """
             WITH raw_jobs_with_identity AS (
@@ -1845,6 +1891,7 @@ def load_all_jobs(
                     application.application_status_record_key,
                     application.application_status_updated_at,
                     application.application_status_conflict,
+                    {application_job_fields}
                     application.application_status_group
                 FROM raw_jobs JOIN posting_associations USING(record_key)
                 JOIN effective_application_status application USING(record_key)
@@ -2072,6 +2119,7 @@ def load_all_jobs(
                 jobs.application_status_updated_at,
                 jobs.application_status_conflict,
                 jobs.application_status_group,
+                {job_fields}
                 -- P11: the graph's own scope for this record (verified or matched).
                 jobs.sharing_scope,
                 CASE
@@ -2217,6 +2265,8 @@ def load_all_jobs(
                 jobs.company_name
             """.format(
                 excluded_job_sources=EXCLUDED_JOB_SOURCES_SQL,
+                application_job_fields="".join(f"application.{field}, " for field in job_fields),
+                job_fields="".join(f"jobs.{field}, " for field in job_fields),
             ),
             [
                 selected_resume_hash,
@@ -2310,18 +2360,18 @@ def load_all_jobs(
         trusted_source_keys = {job['record_key'] for job in jobs if passes_source_trust_gate(job)}
         admitted = apply_admission_gate(snapshot=snapshot, jobs=jobs, resume_hash=selected_resume_hash,
             preserve_statuses=("applied", "removed"))
-        admitted_keys = {job['record_key'] for job in admitted}
+        admitted_keys = {job['record_key'] for job in _admitted_by_description(jobs, admitted)}
         for job in jobs:
             job['_snapshot_trusted_source'] = job['record_key'] in trusted_source_keys
             job['_snapshot_new_admitted'] = job['record_key'] in admitted_keys
             job['application_status'] = original_statuses[job['record_key']]
     else:
-        jobs = apply_admission_gate(
-            jobs=jobs,
+        jobs = _admitted_by_description(jobs, apply_admission_gate(
+            jobs=list(jobs),
             resume_hash=selected_resume_hash,
             preserve_statuses=("applied", "removed"),
             preserve_conflicting_actions=True,
-        )
+        ))
 
     from src.actionability import settings as actionability_settings, now_utc
     actionability_config, actionability_now = evaluation or (actionability_settings(), now_utc())
@@ -2399,6 +2449,12 @@ def verified_display_representative_rank(job: dict[str, Any]) -> tuple:
     )
 
 
+def job_copy_rank(job: dict[str, Any]) -> tuple:
+    """The copy that represents a job: its full description, then its saved score."""
+    return (job.get("description_state") != "FULL_JD", not has_current_complete_ai_score(job),
+            *verified_display_representative_rank(job))
+
+
 def job_admitted_for_display(job):
     # Employer verification supplies card context. Admission is relevance-based.
     return (job.get("application_status", "new") in {"applied", "removed"}
@@ -2408,6 +2464,11 @@ def job_admitted_for_display(job):
 
 def prepare_job_display(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Choose trusted representatives before existing display ordering/dedup."""
+    job_members: dict[str, list[dict[str, Any]]] = {}
+    for job in jobs:
+        job.pop("job_copies", None)
+        if job.get("job_card"):
+            job_members.setdefault(job["job_card"], []).append(job)
     jobs = [job for job in jobs if job_admitted_for_display(job)]
     # Fingerprints can suggest prior history, but never establish identity.
     removed_alerts: dict[tuple[str, str], list[tuple[tuple[str, ...], datetime]]] = {}
@@ -2505,15 +2566,20 @@ def prepare_job_display(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     verified_representatives: dict[str, dict[str, Any]] = {}
     display_jobs: list[dict[str, Any]] = []
     for job in jobs:
-        verified_key = trusted_display_posting_key(job)
+        card = job.get("job_card")
+        verified_key = "job:" + card if card else trusted_display_posting_key(job)
         if job.get("application_status_conflict") or not verified_key:
             display_jobs.append(job)
             continue
+        rank = job_copy_rank if card else verified_display_representative_rank
         previous = verified_representatives.get(verified_key)
-        if (previous is None or verified_display_representative_rank(job)
-                < verified_display_representative_rank(previous)):
+        if previous is None or rank(job) < rank(previous):
             verified_representatives[verified_key] = job
     display_jobs.extend(verified_representatives.values())
+    for job in display_jobs:
+        # Every other source of this job, each with its own stored link. Nothing is merged.
+        if others := [copy for copy in job_members.get(job.get("job_card"), ()) if copy is not job]:
+            job["job_copies"] = others
 
     from src.ui.date_filters import pacific_date
     title_tier = {'STRONG_MATCH': 0, 'POSSIBLE_MATCH': 1}
@@ -2579,6 +2645,12 @@ def _register_effective_application_status(connection, *, include_posting_contex
     """
     # Enrichment needs these P5 fields with status from the same view read.
     posting_context = ", m.sharing_scope, m.conflicting_posting_identity" if include_posting_context else ""
+    from src import job_groups
+    # Every reader of the effective status sees the latest action on the whole job. The
+    # enrichment guard reads the P11 status and applies its own job-level rule.
+    by_job = (view == "effective_application_status" and not include_posting_context
+              and job_groups.active(connection))
+    target_view, view = view, "posting_application_status" if by_job else view
     connection.execute("""
         CREATE OR REPLACE TEMP VIEW {view} AS
         WITH links AS (
@@ -2625,14 +2697,19 @@ def _register_effective_application_status(connection, *, include_posting_contex
                                   AND o.record_key IS NULL AND l.record_key IS NULL
     """.format(posting_context=posting_context, associations=associations, view=view,
                application_status=application_status, raw_jobs=raw_jobs))
+    if by_job:
+        job_groups.overlay_status_view(connection, view, target_view)
 
 
 def _effective_status_rows(connection, record_keys=None, *, changed_record_key=None):
     if changed_record_key is not None:
-        sql = """
+        from src import job_groups
+        group = ("coalesce({0}.job_group, {0}.application_status_group)" if job_groups.active(connection)
+                 else "{0}.application_status_group")
+        sql = f"""
             WITH effective AS MATERIALIZED (SELECT * FROM effective_application_status)
             SELECT e.* FROM effective e
-            JOIN effective target USING(application_status_group)
+            JOIN effective target ON {group.format("e")} = {group.format("target")}
             WHERE target.record_key = ?
         """
         args = [changed_record_key]
@@ -2675,6 +2752,7 @@ def update_application_status(
     """Write the selected action and return effective read-time overlays."""
     if status not in {"new", "applied", "removed"}:
         raise ValueError("Application status must be new, applied or removed.")
+    from src import job_groups
     initialize_database()
     updated_at = datetime.now(timezone.utc)
     with get_connection() as connection:
@@ -2688,6 +2766,7 @@ def update_application_status(
             if target is None:
                 change = ApplicationStatusChange((), None)
             else:
+                job_groups.note_overwritten_application(connection, record_key, status)
                 connection.execute(
                     """
                     INSERT INTO application_status (record_key, status, updated_at)
@@ -2794,6 +2873,8 @@ def load_candidate_jobs(
 ) -> list[dict[str, Any]]:
     """Load jobs eligible for AI scoring for a resume."""
     initialize_job_eligibility_table()
+    from src import job_groups
+    job_groups.refresh()
 
     with get_connection() as connection:
         register_exact_posting_identity_function(connection)
@@ -3129,6 +3210,8 @@ def load_unscreened_job_eligibility_candidates(
 ) -> list[dict[str, Any]]:
     """Load one eligible raw row per confirmed posting group for AI screening."""
     initialize_job_eligibility_table()
+    from src import job_groups
+    job_groups.refresh()
 
     with get_connection() as connection:
         register_exact_posting_identity_function(connection)

@@ -55,7 +55,7 @@ def select_targeted_retries(jobs):
         bool(j.get('needs_review')),
         j.get('official_url_status') == 'SEARCH_DEFERRED',
     ), reverse=True):
-        key = job.get('application_status_group') or job.get('exact_posting_key') or job['record_key']
+        key = job.get('job_group') or job.get('application_status_group') or job.get('exact_posting_key') or job['record_key']
         selected.setdefault(key, job)
     return list(selected.values())
 
@@ -65,7 +65,8 @@ def processing_groups(jobs):
     exact_groups = {}
     groups = {}
     for original in jobs:
-        if group := original.get('application_status_group'):
+        # Copies of one job are one unit of work (src/job_groups.py).
+        if group := original.get('job_group') or original.get('application_status_group'):
             groups.setdefault(group, []).append(original)
         else:
             # Keep the pure selector's existing in-memory caller contract.
@@ -94,7 +95,7 @@ def _representative(members):
     from src.enrich_jobs import as_utc_datetime
     oldest = datetime.min.replace(tzinfo=timezone.utc)
     return max(members, key=lambda j: (
-        bool(trusted_key(j)), description_state(j) == 'FULL_JD',
+        bool(trusted_key(j)), description_state(j) == 'FULL_JD', bool(j.get('has_current_complete_ai_assessment')),
         as_utc_datetime(j.get('description_updated_at')) or oldest,
         as_utc_datetime(j.get('previous_attempted_at')) or oldest,
         str(j.get('record_key') or '')))

@@ -419,8 +419,10 @@ def completed_record_keys(connection, resume_hash):
     if not candidate:
         return set()
     active = assessment_lookup(connection, candidate)
-    return {key for key, identity in _completion_identities(connection).items()
-            if identity in active or 'record:' + key in active}
+    completed = {key for key, identity in _completion_identities(connection).items()
+                 if identity in active or 'record:' + key in active}
+    from src import job_groups
+    return completed | job_groups.completed_copies(connection, completed)   # each job is scored once
 
 
 def register_completed_filter(connection,resume_hash):
@@ -483,7 +485,16 @@ def append_assessment(connection,candidate_id,identity,score,*,manual=False,orig
 
 def _has_completed(connection, candidate, record_key, identity):
     active = assessment_lookup(connection, candidate)
-    return identity in active or 'record:' + record_key in active
+    if identity in active or 'record:' + record_key in active:
+        return True
+    from src import job_groups
+    copies = [key for key in job_groups.job_copies(connection, record_key) if key != record_key]
+    if not copies:
+        return False
+    if any('record:' + key in active for key in copies):
+        return True
+    identities = _completion_identities(connection)
+    return any(identities.get(key) in active for key in copies)
 
 
 @contextmanager
