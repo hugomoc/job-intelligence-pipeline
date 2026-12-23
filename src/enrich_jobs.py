@@ -61,6 +61,9 @@ from src.enrichment.official_job_resolver import (
     OFFICIAL_INSUFFICIENT_IDENTITY,
     OfficialJobResolutionResult,
     TIME_BUDGET_DEFERRAL,
+    GUESSED_BOARD_OWED,
+    guessed_board_owed,
+    with_guessed_board_owed,
     incomplete_description,
     public_search_concluded,
     paid_search_budget_deferral,
@@ -923,6 +926,9 @@ def needs_official_resolution(
         # A newer non-completing outcome's cooldown still does (then it resumes).
         return True
 
+    if guessed_board_owed(job):
+        return True   # a free check is still owed; it never pays for the finished search again
+
     if status not in OFFICIAL_RETRY_STATUSES and not (
             status == OFFICIAL_FOUND_VERIFIED and job.get("requires_trusted_posting_key")):
         return True
@@ -999,7 +1005,9 @@ def _pending_paid_search_resolved(job, official_resolution, persisted_official_s
     policy skip, a LinkedIn cooldown, or a circuit-open or deadline deferral.
     """
     status = getattr(official_resolution, "status", None)
-    if job.get("paid_search_completed") and status in GENUINE_SEARCH_OUTCOMES:
+    if job.get("paid_search_completed") and (status in GENUINE_SEARCH_OUTCOMES or guessed_board_owed(
+            dict(official_url_status=status,
+                 official_url_validation_reason=getattr(official_resolution, "official_url_validation_reason", None)))):
         return True   # the paid search ran and produced a genuine outcome
     if persisted_official_status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED} and status in {
             OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}:
@@ -1034,6 +1042,8 @@ def prior_public_search_concluded(job: dict[str, Any]) -> bool:
     """
     if paid_search_pending(job):
         return False
+    if guessed_board_owed(job):
+        return True   # only written after a finished search
     status = official_status_value(job)
     if status in {OFFICIAL_NOT_FOUND, OFFICIAL_BLOCKED, OFFICIAL_INSUFFICIENT_IDENTITY}:
         return True
@@ -2817,6 +2827,9 @@ def process_enrichment_batch(
             host_paused = bool(job.get("paused_hosts"))
             if host_paused:
                 log("Deferred, not failed: waiting for rate-limited host(s) " + ", ".join(job["paused_hosts"]))
+            elif job.get("skipped_guesses"):
+                log("Not deferred: went on without rate-limited board(s) that were only a guess: "
+                    + ", ".join(job["skipped_guesses"]))
             cooldown_deferrals += source_cooldown and not updated and not host_paused
             interruption = job.get("public_search_interruption")
             search_interrupted = bool(job.get("original_alert_withheld") or interruption == "interrupted") and not updated
@@ -2835,7 +2848,9 @@ def process_enrichment_batch(
                     disposition = "pending_paid_search"
                 elif host_paused or source_cooldown and not updated:
                     disposition = "host_cooldown"
-                elif search_interrupted or (official and official.status == OFFICIAL_SEARCH_DEFERRED):
+                elif search_interrupted or (official and official.status == OFFICIAL_SEARCH_DEFERRED
+                                            and not str(official.official_url_validation_reason).startswith(
+                                                GUESSED_BOARD_OWED)):
                     disposition = "provider_deferred"
                 elif saved and saved.pending_search_retained:
                     disposition = "pending_paid_search"
@@ -4103,6 +4118,7 @@ def process_enrichment_job(
     job.pop("search_skipped_reason", None)
     job["ambiguous_direct_candidates"] = ()   # opened for the search stage below
     job["paused_hosts"] = ()   # rate-limited hosts this job still waits for
+    job["skipped_guesses"] = ()   # rate-limited boards that were only guessed (ats.discover_ats_candidates)
     known_posting = None
     pauses = guard_of(client)
     if pauses is not None:
@@ -4198,7 +4214,13 @@ def process_enrichment_job(
     apply_url = str(job.get("apply_url") or "")
     links = {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}
     lookup_allowed = job.get("needs_official_resolution") is not False
-    source_reused = needs_description and STAGE_SOURCE in reused_stages
+    # An earlier run finished this job's search and alert, but not a guessed board: only
+    # the free employer and ATS stages run, until the search is due again anyway.
+    searched_at = as_utc_datetime(job.get("official_url_resolved_at"))
+    guess_only = bool(lookup_allowed and guessed_board_owed(job) and searched_at is not None
+                      and searched_at > official_retry_cutoff())
+    source_reused = needs_description and (STAGE_SOURCE in reused_stages or (
+        guess_only and job.get("previous_status") not in {None, "", ALERT_NOT_REQUESTED}))
     source_result = result = existing_description_result(job)
     if source_reused:
         # The stored outcome of the source fetch completed before the deferral.
@@ -4375,11 +4397,11 @@ def process_enrichment_job(
     # A paid search is not spent on a posting whose own page says it is closed.
     from src.closed_jobs import reading
     search_wanted = bool(lookup_wanted and not agency and not direct_deferred and not paused_hosts
-                         and not objectives_met()
+                         and not objectives_met() and not guess_only
                          and not (source_fetched and reading(job, source_result).state == "CLOSED"))
     if agency and lookup_wanted and not has_link():
         job["search_skipped_reason"] = "staffing_agency_manual_review"
-    search_ready = agency or known_searched or (not lookup_allowed and prior_public_search_concluded(job))
+    search_ready = agency or known_searched or guess_only or (not lookup_allowed and prior_public_search_concluded(job))
     if search_wanted:
         search_outcome = _official_resolution_stage(job, client, search_circuit, (SEARCH_STAGE,), official_deadline)
         trace_stage("public_search", getattr(search_outcome, "status", None))
@@ -4394,6 +4416,27 @@ def process_enrichment_job(
             job["search_skipped_reason"] = "public_search_not_configured"
         absorb(search_outcome)
         paused_hosts = waiting_for_hosts()   # a posting that search found, for example
+    skipped_guesses = job["skipped_guesses"]
+    if skipped_guesses:
+        trace_stage("guessed_boards_skipped", ", ".join(skipped_guesses))
+        if not paused_hosts:
+            pauses.skip_guess(job["record_key"], skipped_guesses)
+    if guess_only and not has_link() and not paused_hosts and (
+            official_resolution is None or official_resolution.status == OFFICIAL_SEARCH_DEFERRED):
+        # No link from the free stages: the finished search stands, with its own time.
+        official_resolution = OfficialJobResolutionResult(
+            status=OFFICIAL_NOT_FOUND, official_job_url=None, official_url_source="search",
+            official_url_resolved_at=searched_at, official_url_confidence=None,
+            official_url_validation_reason="public search and every job board checked",
+            resolved_title=None, resolved_company=None, resolved_location=None)
+        if not direct_ran or direct_deferred or direct_interrupted:   # stopped before it could ask the board
+            skipped_guesses = skipped_guesses or (
+                str(job["official_url_validation_reason"]).removeprefix(GUESSED_BOARD_OWED + ": "),)
+        if skipped_guesses:
+            official_resolution = with_guessed_board_owed(official_resolution, skipped_guesses)
+    elif skipped_guesses and not has_link() and search_outcome is not None and official_resolution is not None and (
+            public_search_concluded(job, search_outcome)):
+        official_resolution = with_guessed_board_owed(official_resolution, skipped_guesses)
     if paused_hosts:
         search_ready = False
         if not updated and (known_posting is not None or not has_link()):
@@ -4462,7 +4505,8 @@ def process_enrichment_job(
         # Employer discovery that ran out of its page allowance or deadline
         # stopped early; an ambiguous result must be weighed again with the
         # search evidence; a refused or unanswered source request did not complete.
-        direct_complete = (direct_ran and not direct_interrupted and not direct_paused and not job.get("ambiguous_direct_candidates") and not any(
+        direct_complete = (direct_ran and not direct_interrupted and not direct_paused and not skipped_guesses
+                           and not job.get("ambiguous_direct_candidates") and not any(
             event.get("reason") == "public_request_budget_exhausted"
             for event in job.get("employer_discovery_trace", [])))
         source_complete = (source_fetched and source_result.http_status is not None

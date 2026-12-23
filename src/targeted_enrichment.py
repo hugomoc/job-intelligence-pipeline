@@ -3,7 +3,7 @@ from datetime import datetime, time, timezone
 from zoneinfo import ZoneInfo
 
 from src.enrichment.capacity import select_with_lensa_cap
-from src.enrichment.official_job_resolver import paid_search_due, paid_search_pending
+from src.enrichment.official_job_resolver import guessed_board_owed, paid_search_due, paid_search_pending
 from src.job_title_filter import classify_job_title
 from src.posting_association import association_scope
 from src.repositories.recommendation_repository import description_state, job_age_days
@@ -190,6 +190,10 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
                 and not paid_search_pending(job) and description_state(job) != 'FULL_JD'
                 and any(m is latest for m in unhandled)):
             job = dict(latest)
+        # Likewise the record whose finished search left only a guessed job board to check.
+        if (guessed_board_owed(latest) and not trusted_key(job) and not paid_search_pending(job)
+                and any(m is latest for m in unhandled)):
+            job = dict(latest)
         # First discovery is the earliest alias, so a new alert never makes an
         # old posting look recent. Any unknown alias date means unknown.
         discovered = [as_utc_datetime(j.get('discovered_at')) for j in members]
@@ -240,8 +244,11 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
         # work, not a failed attempt: it continues like a first lookup, whether
         # or not deferred retries are included.
         stats['paid_search_deferred'] += budget_deferred
-        employer_first = employer_first or budget_deferred
-        historical = (official_due and not budget_deferred
+        # A guessed board that was paused is unfinished work too, and free to check.
+        guess_owed = (official_due and guessed_board_owed(job)
+                      and str(job['record_key']) == str(latest['record_key']))
+        employer_first = employer_first or budget_deferred or guess_owed
+        historical = (official_due and not budget_deferred and not guess_owed
                       and targeted_retry(schedule, include_employer=pending, now=now))
         # The planner applies the policy-skip cooldown once, so it is also reported.
         description_wanted = (relevant_missing_jd(job) and needs_description_enrichment(

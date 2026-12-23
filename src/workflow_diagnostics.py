@@ -29,7 +29,7 @@ ID_FIELDS = frozenset({"posting_id", "original_id"})
 NUMBER_FIELDS = frozenset({"rank", "confidence", "confidence_difference", "ambiguity_threshold",
                            "word_count", "http_status", "title_similarity", "company_similarity",
                            "candidates_found", "registry_scopes",
-                           "rate_limit_responses", "requests_not_sent", "jobs_deferred"})
+                           "rate_limit_responses", "requests_not_sent", "jobs_deferred", "guesses_skipped"})
 BOOL_FIELDS = frozenset({"official_eligible", "accepted"})
 DIAGNOSTIC_FIELDS = TEXT_FIELDS | URL_FIELDS | ID_FIELDS | NUMBER_FIELDS | BOOL_FIELDS
 
@@ -201,7 +201,7 @@ def emit_rate_limited_host(row):
     """One line per host that answered HTTP 429, ATS board lookups included (host_pauses)."""
     emit({}, kind=RATE_LIMITED_HOST, url=f"https://{row['host']}", platform=row["platform"], outcome=row["pause"],
          rate_limit_responses=row["responses"], requests_not_sent=row["requests_not_sent"],
-         jobs_deferred=row["jobs_deferred"])
+         jobs_deferred=row["jobs_deferred"], guesses_skipped=row["guesses_skipped"])
 
 
 def emit_employer_trace(job, event):

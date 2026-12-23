@@ -57,6 +57,21 @@ def normalized_job_cache_key(
     return f"{company}|{title}"
 
 
+def known_platforms(job: dict) -> set[str]:
+    """ATS platforms already tied to this company: by its own page, a stored link or the registry."""
+    from src.employer_ownership_registry import CONTRADICTED
+    from src.enrichment.official_job_resolver import ats_type_for_url
+    proof = job.get("employer_careers_provenance") or {}
+    links = [job.get("official_job_url"), job.get("resolved_candidate_url"),
+             proof.get("careers_url"), proof.get("published_destination"),
+             None if job.get("link_unproven") else job.get("apply_url")]
+    platforms = {ats_type_for_url(str(link)) for link in links if link}
+    platforms |= {lead.get("provider") for lead in job.get("untrusted_ats_leads") or ()}
+    platforms |= {entry.get("scope_provider") for entry in (job.get("employer_registry_snapshot") or {}).get("entries", ())
+                  if entry.get("validity_state") != CONTRADICTED}
+    return platforms - {None}
+
+
 def discover_ats_candidates(
     job: dict,
     client: httpx.Client,
@@ -89,7 +104,12 @@ def discover_ats_candidates(
     # Discovery only: tenant slugs are guessed from the normalized search name.
     from src.enrichment.official_job_resolver import discovery_company_name
     probe_job = dict(job, company_name=discovery_company_name(job))
+    from src.enrichment.host_pauses import guard_of
+    guard = guard_of(client)
+    # Workday is only asked at an address that is already known, so it is never a guess.
+    known_boards = known_platforms(job) | {workday.SOURCE} if guard is not None else set()
     for adapter in ADAPTERS:
+        needed = set(guard.needed()) if guard is not None else set()
         try:
             adapter_candidates = adapter.discover_candidates(
                 job=probe_job,
@@ -97,6 +117,11 @@ def discover_ats_candidates(
             )
         except Exception:
             continue
+        finally:
+            if guard is not None and adapter.SOURCE not in known_boards:
+                skipped = set(guard.needed()) - needed
+                guard.optional(skipped)
+                job["skipped_guesses"] = tuple(sorted({*job.get("skipped_guesses", ()), *skipped}))
 
         discovered.extend(adapter_candidates)
 

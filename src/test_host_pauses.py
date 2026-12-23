@@ -5,6 +5,7 @@ database. The production run bebf56cb (December 23, 2026) stopped after 64 of 41
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -36,8 +37,13 @@ def posting(title, company):
             f"<body><h1>{title}</h1><p>{FULL_TEXT}</p></body></html>")
 
 
+def publishes(*numbers, board="https://boards.greenhouse.io/acmeanalytics{n}"):
+    """The employer pages of these companies, each with a link to the company's own board."""
+    return {f"https://acmeanalytics{n}.com/": f"<html><a href='{board.format(n=n)}'>Careers</a></html>" for n in numbers}
+
+
 class Web:
-    """Answers by host: 429 where listed, saved pages, Tavily hits; anything else is a 404."""
+    """Answers by host: 429 where listed, saved pages, Tavily hits, a blocked alert; otherwise a 404."""
 
     def __init__(self, limited=(), pages=None, hits=(), headers=None):
         self.limited, self.pages, self.hits = set(limited), dict(pages or {}), list(hits)
@@ -53,6 +59,8 @@ class Web:
         if request.url.host in self.limited:
             return httpx.Response(429, headers=self.headers, text="slow down", request=request)
         page = self.pages.get(url)
+        if page is None and request.url.host == "jobs.example-source.test":
+            return httpx.Response(403, text="blocked", request=request)      # an alert page that gives nothing
         if page is None:
             return httpx.Response(404, text="missing", request=request)
         if isinstance(page, str):
@@ -61,6 +69,13 @@ class Web:
 
     def to(self, host):
         return [url for url in self.sent if urlsplit(url).hostname == host]
+
+
+def greenhouse_pages(n):
+    url = f"https://boards.greenhouse.io/acmeanalytics{n}/jobs/101"
+    return {f"https://{GREENHOUSE}/v1/boards/acmeanalytics{n}/jobs?content=true": {"jobs": [
+                {"id": 101, "title": "Senior Data Engineer", "location": {"name": "Remote"}, "absolute_url": url}]},
+            url: posting("Senior Data Engineer", f"Acme Analytics {n}")}
 
 
 @pytest.fixture
@@ -99,21 +114,143 @@ def guarded(web, clock=None, guard=None):
 
 # --- The run goes on ---------------------------------------------------------------------
 
-def test_one_rate_limited_board_host_does_not_stop_the_run(world):
+def busy(host, when):
+    """The host answers 404 until ``when(company number, companies so far)``, then 429 without a Retry-After."""
+    web, companies = Web(), []
+
+    def answer(request):
+        if request.url.host == host:
+            number = int(re.search(r"analytics[-_]?(\d+)/", str(request.url)).group(1))
+            if number not in companies:
+                companies.append(number)
+            if when(number, len(companies)):
+                web.limited.add(host)
+        return web(request)
+    return web, answer
+
+
+def test_a_guessed_board_that_is_paused_defers_no_job(world):
+    """Decision of December 23, 2026: a board nobody published for the company is only a guess."""
+    web, answer = busy(GREENHOUSE, lambda number, companies: companies == 3)      # job 3 of 20
+    result = world(answer, [new_job(n) for n in range(1, 21)])
+    counts = result.queue_coverage["postings"]
+    assert result.jobs_processed == counts["attempted"] == 20 and result.queue_coverage["stop_reason"] is None
+    assert result.rate_limit_deferred == counts["host_cooldown"] == counts["provider_deferred"] == 0
+    # Every job went on in the usual order: the other boards, one search, then its alert.
+    assert len({re.search(r"analytics[-_]?(\d+)", url).group(1) for url in web.to(LEVER)}) == 20
+    assert len(web.to("api.tavily.com")) == len(web.to("jobs.example-source.test")) == 20
+    steps = [next((step for step, part in enumerate((LEVER, "api.tavily.com", "jobs.example-source.test")) if part in url),
+                  None) for url in web.sent]
+    steps = [step for step, before in zip(steps, [None, *steps]) if step is not None and step != before]
+    assert steps == [0, 1, 2] * 20
+    # Two companies got their answers, the third a 429; then the board was left alone.
+    assert len({re.search(r"analytics[-_]?(\d+)/", url).group(1) for url in web.to(GREENHOUSE)}) == 3
+
+
+def test_a_paused_known_board_defers_only_that_companys_jobs(world):
+    web, answer = busy(GREENHOUSE, lambda number, companies: number == 3)
+    web.pages.update(publishes(3))
+    jobs = [new_job(n) for n in range(1, 19)] + [
+        new_job(19, company="Acme Analytics 3", title="Analytics Engineer"),
+        new_job(20, company="Acme Analytics 3", title="Senior BI Developer")]
+    result = world(answer, jobs)
+    counts = result.queue_coverage["postings"]
+    assert result.jobs_processed == 20 and result.rate_limit_deferred == counts["host_cooldown"] == 3
+    assert {key for key in (f"job{n}" for n in range(1, 21)) if attempt(key) is None} == {"job3", "job19", "job20"}
+    assert len(web.to("api.tavily.com")) == len(web.to("jobs.example-source.test")) == 17
+    assert {"job3", "job19", "job20"} <= {job["record_key"] for job in planned(retry_failed=False)[0]}
+
+
+@pytest.mark.parametrize("known", ["alert link", "earlier match", "registry"])
+def test_a_platform_already_known_for_the_company_is_not_a_guess(known):
+    from src.enrichment.ats import discover_ats_candidates
+    client, guard = guarded(Web(limited=[GREENHOUSE]))
+    board = "https://boards.greenhouse.io/acme/jobs/5"
+    job = dict(new_job(1), **{"alert link": {"apply_url": board}, "earlier match": {"resolved_candidate_url": board},
+                              "registry": {"employer_registry_snapshot": {"entries": [
+                                  {"scope_provider": "greenhouse", "scope_id": "acme", "validity_state": "valid"}]}}}[known])
+    guard.begin_job()
+    discover_ats_candidates(job, client)
+    assert guard.needed() == (GREENHOUSE,)
+    guard.begin_job()
+    discover_ats_candidates(new_job(2), client)
+    assert guard.needed() == ()
+
+
+def test_a_skipped_guess_is_checked_later_without_a_second_paid_search(world):
     web = Web(limited=[GREENHOUSE])
-    result = world(web, [new_job(n) for n in range(1, 13)])
-    assert result.jobs_processed == 12 and result.queue_coverage["stop_reason"] is None
-    assert len(web.to(GREENHOUSE)) == 1                        # paused after its first 429
-    assert len(web.to(LEVER)) >= 12                            # every job still tried the other hosts
-    assert result.queue_coverage["postings"]["rate_limit"] == 0
+    world(web, [new_job(1)])
+    saved = attempt("job1")
+    assert saved["official_url_status"] != "OFFICIAL_NOT_FOUND" and saved["attempt_count"] == 0
+    assert GREENHOUSE in saved["official_url_validation_reason"] and pending("job1") is None
+    # Still paused in the next run: nothing is paid for or read twice, and the check stays owed.
+    again = Web(limited=[GREENHOUSE])
+    assert world(again).jobs_processed == 1
+    assert not again.to("api.tavily.com") and not again.to("jobs.example-source.test")
+    assert attempt("job1")["official_url_resolved_at"] == saved["official_url_resolved_at"]
+    # The board answers and has nothing: only now is it "not found", dated from the search.
+    free = Web()
+    assert world(free).jobs_processed == 1
+    assert free.to(GREENHOUSE) and not free.to("api.tavily.com") and not free.to("jobs.example-source.test")
+    final = attempt("job1")
+    assert final["official_url_status"] == "OFFICIAL_NOT_FOUND" and final["attempt_count"] == 1
+    assert final["official_url_resolved_at"] == saved["official_url_resolved_at"]
+    assert not planned()[0]                                    # the ordinary seven-day wait
+
+
+def test_a_skipped_guess_that_answers_later_gives_the_link(world):
+    world(Web(limited=[GREENHOUSE]), [new_job(1)])
+    web = Web(pages=greenhouse_pages(1))
+    result = world(web)
+    assert result.descriptions_updated == 1 and not web.to("api.tavily.com")
+    assert attempt("job1")["official_url_status"] == "MATCHED_UNVERIFIED"
+
+
+def test_a_skipped_guess_is_checked_before_a_search_the_budget_left_owed(world):
+    world(Web(limited=[GREENHOUSE]), [new_job(1)], budget=0)
+    assert pending("job1")["employer_ats_completed_at"] is None
+    web = Web(pages=greenhouse_pages(1))
+    assert world(web).descriptions_updated == 1 and not web.to("api.tavily.com")
+
+
+def test_a_search_left_owed_is_settled_although_a_guess_was_skipped(world):
+    world(Web(), [new_job(1)], budget=0)
+    assert pending("job1")
+    with database.get_connection() as connection:              # its finished stages are no longer fresh
+        connection.execute("UPDATE pending_paid_search SET employer_ats_completed_at = NULL")
+    web = Web(limited=[GREENHOUSE])
+    world(web)
+    assert len(web.to("api.tavily.com")) == 1 and pending("job1") is None
+    after = Web()
+    world(after)
+    assert not after.to("api.tavily.com")
+
+
+def test_an_owed_guess_does_not_block_the_ordinary_weekly_search(world):
+    world(Web(limited=[GREENHOUSE]), [new_job(1)])
+    with database.get_connection() as connection:
+        connection.execute("UPDATE job_enrichment_attempts SET official_url_resolved_at = now() - INTERVAL 8 DAY,"
+                           " last_attempted_at = now() - INTERVAL 8 DAY")
+    web = Web(limited=[GREENHOUSE])
+    world(web)
+    assert len(web.to("api.tavily.com")) == 1
+
+
+def test_the_job_page_says_the_board_is_checked_again(world):
+    from src.ui.job_links import missing_link_state
+    world(Web(limited=[GREENHOUSE]), [new_job(1)])
+    saved = attempt("job1")
+    label, note = missing_link_state(dict(new_job(1), **saved, enrichment_status=saved["status"],
+                                          enrichment_http_status=saved["http_status"]))
+    assert "job board" in note and "not find" not in label
 
 
 def test_jobs_that_needed_a_paused_host_are_deferred_and_stay_eligible(world):
-    web = Web(limited=[GREENHOUSE])
+    web = Web(limited=[GREENHOUSE], pages=publishes(1, 2, 3, 4))
     result = world(web, [new_job(n) for n in range(1, 5)])
     counts = result.queue_coverage["postings"]
     assert counts["host_cooldown"] == counts["remaining"] == 4 and counts["unsuccessful"] == 0
-    assert result.rate_limit_deferred == 4 and result.genuine_failures == 0
+    assert result.rate_limit_deferred == 4 and result.genuine_failures == 0 and len(web.to(GREENHOUSE)) == 1
     # The unfinished ATS stage is not bypassed: no paid search and no alert is used up.
     assert not web.to("api.tavily.com") and not web.to("jobs.example-source.test")
     assert all(attempt(f"job{n}") is None and pending(f"job{n}") is None for n in range(1, 5))
@@ -126,18 +263,14 @@ def test_a_deferral_keeps_the_earlier_outcome_and_attempt_count(world):
     seed_attempt("job1", status="no_description", attempt_count=3, attempted_at=long_ago,
                  official_status="OFFICIAL_NOT_FOUND", official_source="search", official_at=long_ago)
     before = attempt("job1")
-    result = world(Web(limited=[GREENHOUSE]))
+    result = world(Web(limited=[GREENHOUSE], pages=publishes(1)))
     assert result.jobs_processed == 1 and result.rate_limit_deferred == 1
     assert attempt("job1") == before and len(planned()[0]) == 1
 
 
 def test_a_deferred_job_is_finished_by_the_next_run(world):
-    world(Web(limited=[GREENHOUSE]), [new_job(1)])
-    board = {"jobs": [{"id": 101, "title": "Senior Data Engineer", "location": {"name": "Remote"},
-                       "absolute_url": "https://boards.greenhouse.io/acmeanalytics1/jobs/101"}]}
-    web = Web(pages={f"https://{GREENHOUSE}/v1/boards/acmeanalytics1/jobs?content=true": board,
-                     "https://boards.greenhouse.io/acmeanalytics1/jobs/101": posting("Senior Data Engineer", "Acme Analytics 1")})
-    result = world(web)
+    world(Web(limited=[GREENHOUSE], pages=publishes(1)), [new_job(1)])
+    result = world(Web(pages={**publishes(1), **greenhouse_pages(1)}))
     assert result.descriptions_updated == 1 and result.queue_coverage["postings"]["recovered"] == 1
 
 
@@ -159,6 +292,14 @@ def test_a_posting_found_by_search_on_a_paused_host_is_not_a_miss(world):
     result = world(web, [new_job(1), new_job(2)])
     assert len(web.to(tenant)) == 1 and result.rate_limit_deferred == 2
     assert attempt("job1") is None and attempt("job2") is None and len(planned()[0]) == 2
+
+
+def test_a_guessed_board_is_needed_once_search_finds_the_posting_on_it(world):
+    page = "boards.greenhouse.io"
+    web = Web(limited=[GREENHOUSE, page], hits=[f"https://{page}/acmeanalytics1/jobs/101"])
+    result = world(web, [new_job(1)])
+    assert result.rate_limit_deferred == 1 and attempt("job1") is None and len(planned()[0]) == 1
+    assert not web.to("jobs.example-source.test")
 
 
 def test_an_unrelated_site_in_the_search_results_is_paused_but_defers_no_job(world):
@@ -218,13 +359,18 @@ def test_retry_after_is_honoured_and_a_host_is_never_asked_early():
 
 
 @pytest.mark.parametrize("headers", [{}, {"retry-after": "soon"}, {"retry-after": "0"}])
-def test_without_a_usable_retry_after_the_host_is_paused_for_the_rest_of_the_run(headers):
+def test_without_a_usable_retry_after_the_pause_is_ten_minutes_and_doubles(headers):
     now = [T0]
-    client, _ = guarded(Web(limited=[GREENHOUSE], headers=headers), lambda: now[0])
-    client.get(f"https://{GREENHOUSE}/a")
-    now[0] = T0 + 24 * 3600
-    with pytest.raises(httpx.RequestError):
-        client.get(f"https://{GREENHOUSE}/b")
+    web = Web(limited=[GREENHOUSE], headers=headers)
+    client, _ = guarded(web, lambda: now[0])
+    for minutes in (10, 20, 40):
+        assert client.get(f"https://{GREENHOUSE}/a").status_code == 429
+        now[0] += minutes * 60 - 1
+        with pytest.raises(httpx.RequestError):
+            client.get(f"https://{GREENHOUSE}/a")
+        now[0] += 1
+    web.limited.clear()
+    assert client.get(f"https://{GREENHOUSE}/a").status_code == 404
 
 
 def test_a_redirect_to_a_paused_host_is_refused():
@@ -328,14 +474,16 @@ def test_every_paused_host_is_logged_with_its_count_and_deferred_jobs(world, mon
     monkeypatch.setenv("JOB_OBSERVABILITY_DIR", str(tmp_path / "observability"))
     recording = obs.Workflow("daily")
     with obs.bind(recording):
-        result = world(Web(limited=[GREENHOUSE], headers={"retry-after": "3600"}), [new_job(n) for n in range(1, 4)])
+        result = world(Web(limited=[GREENHOUSE], headers={"retry-after": "3600"}, pages=publishes(1, 2, 3)),
+                       [new_job(n) for n in range(1, 6)])
     recording.finish()
     (line,) = [line for line in result.log_lines if line.startswith("Rate-limited host")]
-    for part in (GREENHOUSE, "greenhouse job board", "HTTP 429 responses: 1", "jobs deferred: 3", "Retry-After"):
+    for part in (GREENHOUSE, "greenhouse job board", "HTTP 429 responses: 1", "jobs deferred: 3", "jobs that went on without it: 2", "Retry-After"):
         assert part in line
     (saved,) = [line for line in (recording.directory / "workflow.log").read_text().splitlines()
                 if line.startswith("Rate-limited host")]
-    for part in (f"url=https://{GREENHOUSE}", "platform=greenhouse", "rate_limit_responses=1", "jobs_deferred=3"):
+    for part in (f"url=https://{GREENHOUSE}", "platform=greenhouse", "rate_limit_responses=1", "jobs_deferred=3",
+                 "guesses_skipped=2"):
         assert part in saved
 
 
