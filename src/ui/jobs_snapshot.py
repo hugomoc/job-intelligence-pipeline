@@ -49,6 +49,15 @@ def patch_status(state, record_key, status, writer):
     """
     jobs = state.get('jobs_snapshot', [])
     change = writer(record_key=record_key, status=status, reviewable_jobs=jobs)
+    return apply_status_change(state, change, status)
+
+
+def apply_status_change(state, change, status):
+    """Patch the session snapshot with a saved change's fresh overlays (single or bulk saves).
+
+    ``status`` is what the change's records now hold. Never reload jobs or request a rerun.
+    """
+    jobs = state.get('jobs_snapshot', [])
     overlays = {row['record_key']: row for row in change.overlays}
     from src.actionability import settings, now_utc
     config, now = settings(), now_utc()
@@ -61,7 +70,8 @@ def patch_status(state, record_key, status, writer):
         job['enrichment_priority_tier'] = priority.tier
         job['enrichment_priority_reason'] = priority.reason
     if change.record_keys:
-        _patch_history_action(state, record_key, status, overlays.get(record_key))
+        for record_key in change.record_keys:
+            _patch_history_action(state, record_key, status, overlays.get(record_key))
         state['jobs_snapshot_version'] = state.get('jobs_snapshot_version', 0) + 1
     if change.refresh_snapshot:
         # A dispute can make previously collapsed source records visible.
