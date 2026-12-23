@@ -31,7 +31,8 @@ def test_joblookup_single_job_is_extracted() -> None:
 
     assert len(jobs) == 1
     assert jobs[0]["source"] == "joblookup"
-    assert jobs[0]["source_job_id"] == "11346470"
+    # No job ID: the uid is the alert account and the page name is built from title and city.
+    assert jobs[0]["source_job_id"] is None
     assert jobs[0]["title"] == "Principal Data & Analytics Engineer"
     assert jobs[0]["company_name"] == "Unknown company"
     assert jobs[0]["location"] == "New River, AZ"
@@ -111,7 +112,9 @@ def test_legacy_observation_keeps_its_status_and_assessment_on_digest_replay() -
     legacy = parse_joblookup_email(
         text=f'Job title: {first["title"]}\nLocation: {first["location"]}\n{first["apply_url"]}',
     )[0]
-    assert legacy["source_job_id"] == "10000001" and first["source_job_id"] is None
+    assert legacy["source_job_id"] is None and first["source_job_id"] is None
+    # Records stored before the correction hold the account uid as their job ID.
+    legacy["source_job_id"] = "10000001"
     assert first["apply_url"] == legacy["apply_url"]
     email_id = "historical-joblookup"
     other_email = "later-joblookup"

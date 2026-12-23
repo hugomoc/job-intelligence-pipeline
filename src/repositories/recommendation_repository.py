@@ -376,6 +376,13 @@ def extract_posting_platform_identity(normalized_url: str) -> str:
     return ""
 
 
+# Sources whose links identify no job. A JobLookup link's ``uid`` is the alert account
+# (the same on every job) and its page name is built from the title and city, so two
+# employers can share one. Each record is its own posting: stored IDs and the link are
+# never read for identity, for old and new records alike.
+RECORD_ONLY_IDENTITY_SOURCES = frozenset({"joblookup"})
+
+
 def build_posting_identity(
     source: Any,
     source_job_id: Any,
@@ -385,6 +392,14 @@ def build_posting_identity(
 ) -> PostingIdentity:
     """Build the safest available identity for propagating user job status."""
     normalized_source = normalize_source_name(source)
+    if normalized_source in RECORD_ONLY_IDENTITY_SOURCES:
+        return PostingIdentity(
+            identity=f"{normalized_source}|record:{record_key or ''}",
+            confidence="low",
+            identity_type="record_key",
+            resolved_url="",
+            is_redirect=False,
+        )
     normalized_source_job_id = normalize_duplicate_text(source_job_id)
 
     if normalized_source_job_id:
@@ -540,10 +555,12 @@ def _source_url_locations(url, *, depth=0):
 def association_source_identity(source, source_job_id, apply_url, record_key):
     """Use a native ID or a single supported specific locator within the source."""
     source = normalize_source_name(source)
+    fallback = f"{source}|record:{record_key}"
+    if source in RECORD_ONLY_IDENTITY_SOURCES:
+        return fallback
     native_id = normalize_duplicate_text(source_job_id)
     if native_id:
         return f"{source}|{native_id}"
-    fallback = f"{source}|record:{record_key}"
     try:
         locations = _source_url_locations(str(apply_url or "").strip())
         if len(locations) == 1:
