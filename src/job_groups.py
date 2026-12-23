@@ -34,6 +34,7 @@ ARCHIVE_AFTER = timedelta(days=45)
 _HANDLED_SQL = "('applied', 'removed')"
 _ACTION_ORDER = "coalesce(status = 'applied', false) DESC, updated_at DESC NULLS LAST, record_key"   # Applied wins
 _REFRESH = threading.Lock()
+RULES = "2026-12-23 remote states"      # change it with the matching rules: stored groups are then rebuilt once
 _CARD = "card:"       # a record taken out of its P11 group, as its own unit
 
 _TABLES = (
@@ -112,7 +113,7 @@ def _evidence_relation(connection) -> str:
     if _exists(connection, ATTACHMENT_TABLE):
         fields.append("a.status")
         joins += f" LEFT JOIN {ATTACHMENT_TABLE} a ON a.record_key = r.record_key"
-    values = ", ".join(f"f{index} := {name}" for index, name in enumerate(fields))
+    values = ", ".join(f"f{index} := {name}" for index, name in enumerate([*fields, f"'{RULES}'"]))
     return f"(SELECT r.record_key, hash(struct_pack({values})) AS evidence_hash FROM raw_jobs r{joins})"
 
 
