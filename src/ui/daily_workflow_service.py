@@ -11,13 +11,16 @@ import contextlib
 import io
 import json
 import os
+import sys
 from dataclasses import dataclass, field
 
 from src.targeted_enrichment import plan_daily_enrichment, plan_recent_hidden_recovery
 from src.enrichment.capacity import lensa_slot_cap
 from src.enrichment.daily_queue import Continuation, checkpoint_path, search_age
+from src.enrichment.guessed_boards import GuessedBoards
 from src.enrichment.queue_coverage import Coverage
 from src.residency_eligibility import configured_residency
+from src.run_summary import RunSummary
 from src.drain_enrichment_backlog import RateLimitGuard
 from src.enrichment.official_job_resolver import PublicSearchCircuit
 
@@ -136,6 +139,7 @@ class EnrichmentSummary:
     queue_coverage: dict = field(default_factory=dict)
     queue_incomplete: int = 0
     rate_limit_guard: RateLimitGuard | None = None   # the run's paused hosts, for its later activity checks
+    run_summary: RunSummary | None = None
 
 
 @dataclass(frozen=True)
@@ -412,10 +416,16 @@ def run_description_enrichment(
         if ledger.continuation:
             ledger.continuation.start(jobs)
         reason = "interruption"
+        run = CURRENT.get()
+        run_summary = RunSummary(
+            run_id=getattr(run, "id", None), selected=len(jobs), search_limit=budget.maximum, guard=guard,
+            kind="posting_check" if actionability_only else "recent_hidden" if recent_hidden_days is not None else "daily")
+        client = None
         try:
             with create_http_client() as client:
                 client.search_request_budget = budget
                 guard.install(client)
+                client.guessed_boards = GuessedBoards()
                 # Appended after the protective request hooks, so a request they
                 # refuse (cooldown, protected destination) is never counted.
                 client.event_hooks.setdefault("request", []).append(lambda request: sent.append(1))
@@ -440,7 +450,7 @@ def run_description_enrichment(
                     for name, value in report[unit].items()
                 }, queue_interrupted=int(bool(reason)), queue_search_requests=budget.attempted,
                     queue_duration_ms=report["duration_ms"])
-
+            run_summary.finish(reason=reason, coverage=report, budget=budget, client=client, error=sys.exc_info()[1])
 
         from src.enrichment.public_search import provider_metrics
         counts = provider_metrics(client)
@@ -549,6 +559,7 @@ def run_description_enrichment(
             queue_coverage=report,
             queue_incomplete=int(bool(report and report["status"] != "complete")),
             rate_limit_guard=guard,
+            run_summary=run_summary,
         )
 
     except Exception as error:

@@ -13,12 +13,15 @@ alert, and the board is checked in a later run (``GUESSED_BOARD_OWED``).
 The whole run stops only when ``STOP_HOSTS`` different hosts answer 429 within
 ``STOP_WINDOW_SECONDS``: then the limit is probably on this computer, not on one site.
 
+Two requests to one host are at least ``SPACING_SECONDS`` apart; other hosts do not wait.
+
 LinkedIn keeps its own cooldown (``rate_limit_cooldown``) and public search its own
-circuit: neither is paused here.
+circuit: neither is paused or spaced here.
 """
 from __future__ import annotations
 
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
@@ -29,6 +32,7 @@ from src.enrichment.rate_limit_cooldown import RATE_LIMIT_DEFERRED, is_linkedin_
 STOP_HOSTS = 5
 STOP_WINDOW_SECONDS = 60
 FIRST_PAUSE_SECONDS = 600         # without a usable Retry-After; doubled each time
+SPACING_SECONDS = 1.0             # between two requests to the same host
 SEARCH_HOSTS = {"google.serper.dev", "api.tavily.com"}
 
 
@@ -55,11 +59,45 @@ def _iso(until: float) -> str:
     return datetime.fromtimestamp(until, tz=timezone.utc).isoformat(timespec="seconds")
 
 
-class RateLimitGuard:
-    """``clock`` returns POSIX seconds (injectable for tests)."""
+def _monotonic() -> float:
+    return time.monotonic()
 
-    def __init__(self, clock=time.time):
+
+def _sleep(seconds: float) -> None:
+    time.sleep(seconds)
+
+
+class WorkDeadline:
+    """A time limit on one job's own work: seconds spent only on spacing do not count."""
+
+    def __init__(self, seconds: float, guard: "RateLimitGuard"):
+        self.guard = guard
+        self.end = time.monotonic() + seconds - guard.waited
+
+    def __float__(self) -> float:
+        return self.end + self.guard.waited
+
+    def __lt__(self, other): return float(self) < float(other)
+    def __le__(self, other): return float(self) <= float(other)
+    def __gt__(self, other): return float(self) > float(other)
+    def __ge__(self, other): return float(self) >= float(other)
+    def __sub__(self, other): return float(self) - float(other)
+
+
+class RateLimitGuard:
+    """``clock`` returns POSIX seconds; the clocks and the sleep are injectable for tests."""
+
+    def __init__(self, clock=time.time, monotonic=None, sleeper=None):
         self.clock = clock
+        self._monotonic, self._sleeper = monotonic, sleeper
+        self.waited = 0.0                               # seconds spent on spacing
+        self.requests: Counter[str] = Counter()         # sent, per host, search providers included
+        self._last_sent: dict[str, float] = {}
+        # The run's own counts for its summary (src.run_summary); they survive an interruption.
+        self.jobs_processed = 0
+        self.put_off: Counter[str] = Counter()
+        self.descriptions: Counter[str] = Counter()     # per alert source
+        self.boards: Counter[str] = Counter()           # jobs found, per job board
         self.total = 0                                  # HTTP 429 responses, search providers excluded
         self.stopped = False
         self.responses: dict[str, int] = {}             # per host
@@ -90,10 +128,24 @@ class RateLimitGuard:
         host = host_of(request.url)
         until = self._until.get(host)
         if until is None or self.clock() >= until:
+            self.space(host)
             return
         self.not_sent[host] = self.not_sent.get(host, 0) + 1
         self._needed.add(host)
         raise HostPausedSkip(host, until, self._basis[host])
+
+    def space(self, host: str) -> None:
+        """Wait until this host's last request is a second old, then count the new one."""
+        self.requests[host] += 1
+        if not host or _is_search_provider(host) or is_linkedin_url(f"https://{host}/"):
+            return
+        now = (self._monotonic or _monotonic)()
+        wait = self._last_sent.get(host, now - SPACING_SECONDS) + SPACING_SECONDS - now
+        if wait > 0:
+            (self._sleeper or _sleep)(wait)
+            self.waited += wait
+            now += wait
+        self._last_sent[host] = now
 
     def observe(self, response) -> None:
         request = getattr(response, "request", None)
@@ -139,7 +191,13 @@ class RateLimitGuard:
         for host in hosts:
             self.went_on.setdefault(host, set()).add(str(record_key))
 
+    def defer_linkedin(self, record_key) -> None:
+        self.defer(record_key, [host for host in self.responses if is_linkedin_url(f"https://{host}/")])
+
     # Reporting.
+    def paused_until(self, host) -> str | None:
+        return _iso(self._until[host]) if host in self._until else None
+
     def report(self) -> list[dict]:
         from src.enrichment.official_job_resolver import ats_type_for_url
         rows = []

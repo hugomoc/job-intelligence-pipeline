@@ -64,6 +64,8 @@ class PublicPages:
         client._employer_failed_probes = self.failures
 
     def get(self, url, *, timeout=8, follow_redirects=True, allowed_url=None):
+        from src.enrichment.ats.base import board_answers
+        from src.enrichment.official_job_resolver import ats_type_for_url
         from src.enrichment.retrieval_policy import classify_blocked_destination
 
         for _ in range(3):
@@ -79,8 +81,11 @@ class PublicPages:
             if self.excluded_url is not None and self.excluded_url(url):
                 self.trace.append(dict(url=url, reason='excluded_corporate_lead'))
                 return None
+            boards = board_answers(self.client) if ats_type_for_url(url) else None
             if url in self.cache:
                 response = self.cache[url]
+            elif boards is not None and (page := boards.page(url, direct=True)) is not None:
+                response = page        # this run has read the board already
             else:
                 for key in list(self.failures):
                     if self.failures[key] <= time.monotonic():
@@ -110,9 +115,12 @@ class PublicPages:
                     if blocked := classify_blocked_destination(urljoin(url, response.headers.get('location', ''))):
                         self.trace.append(dict(url=blocked[0], reason=_policy_reason(blocked[1])))
                         return None
-                if len(self.cache) >= 128:
-                    self.cache.pop(next(iter(self.cache)))
-                self.cache[url] = response
+                if boards is not None and response.status_code == 200:
+                    boards.keep(url, response)
+                else:
+                    if len(self.cache) >= 128:
+                        self.cache.pop(next(iter(self.cache)))
+                    self.cache[url] = response
             if response.status_code in (301, 302, 303, 307, 308):
                 if not follow_redirects:
                     return None

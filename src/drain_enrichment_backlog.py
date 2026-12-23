@@ -13,6 +13,7 @@ import time
 
 from src.database import DATABASE_PATH, get_connection
 from src.enrichment.capacity import DEFAULT_LENSA_CAP, is_lensa, lensa_slot_cap, select_with_lensa_cap
+from src.enrichment.guessed_boards import GuessedBoards
 from src.enrichment.host_pauses import RateLimitGuard
 from src.enrichment.retrieval_diagnostics import format_line
 from src.enrichment.retrieval_policy import POLICY_SKIPPED
@@ -293,6 +294,7 @@ def main():
     guard = RateLimitGuard()
     search_circuit = PublicSearchCircuit()
     with create_http_client() as client:
+        client.guessed_boards = GuessedBoards()
         drain(client, batch_size=args.batch_size, delay=args.delay,
               max_jobs=args.max_jobs, checkpoint=report_path, guard=guard,
               search_circuit=search_circuit, retry_official_search=args.retry_official_search,

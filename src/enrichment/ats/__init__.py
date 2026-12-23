@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import httpx
 
 from src.enrichment.ats import (
@@ -107,14 +109,18 @@ def discover_ats_candidates(
     from src.enrichment.host_pauses import guard_of
     guard = guard_of(client)
     # Workday is only asked at an address that is already known, so it is never a guess.
-    known_boards = known_platforms(job) | {workday.SOURCE} if guard is not None else set()
+    from src.enrichment.guessed_boards import guessed_boards_of
+    memory = guessed_boards_of(client)
+    known_boards = known_platforms(job) | {workday.SOURCE} if guard is not None or memory is not None else set()
     for adapter in ADAPTERS:
         needed = set(guard.needed()) if guard is not None else set()
+        guess = memory is not None and adapter.SOURCE not in known_boards
         try:
-            adapter_candidates = adapter.discover_candidates(
-                job=probe_job,
-                client=client,
-            )
+            with memory.guessing(adapter.SOURCE) if guess else nullcontext():
+                adapter_candidates = adapter.discover_candidates(
+                    job=probe_job,
+                    client=client,
+                )
         except Exception:
             continue
         finally:

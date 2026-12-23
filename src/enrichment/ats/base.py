@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import zlib
 from dataclasses import dataclass
 from typing import Any, Iterable, Protocol
 from urllib.parse import urljoin, urlsplit
@@ -12,6 +13,8 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 from bs4 import BeautifulSoup
 
+from src.enrichment.guessed_boards import guessed_boards_of
+from src.enrichment.host_pauses import guard_of
 from src.resolvers.job_matching import (
     normalize_text,
     score_candidate,
@@ -110,15 +113,59 @@ def response_json(response: httpx.Response) -> Any | None:
             return None
 
 
+class BoardAnswers:
+    """What each job board answered in this run, so one board is read once for all its jobs.
+
+    Only a page (200) or a 404 is kept. Bodies are compressed: a run can read hundreds of boards.
+    """
+
+    def __init__(self):
+        self.pages: dict[str, tuple] = {}
+        self.missing: set[tuple[str, bool]] = set()     # (address, asked as a guess)
+
+    def keep(self, url: str, response: httpx.Response) -> None:
+        self.pages[url] = (response.request, response.headers.get("content-type", ""),
+                           zlib.compress(response.content, 1))
+
+    def page(self, url: str, *, direct: bool = False) -> httpx.Response | None:
+        if url not in self.pages:
+            return None
+        request, content_type, body = self.pages[url]
+        if direct and str(request.url) != url:
+            return None                                 # it was reached through a redirect
+        return httpx.Response(200, headers={"content-type": content_type}, content=zlib.decompress(body),
+                              request=request)
+
+
+def board_answers(client) -> BoardAnswers | None:
+    """The answers of the run that owns this client; None outside a run."""
+    if guard_of(client) is None:
+        return None
+    answers = getattr(client, "_board_answers", None)
+    if not isinstance(answers, BoardAnswers):
+        answers = client._board_answers = BoardAnswers()
+    return answers
+
+
 def safe_get(
     client: httpx.Client,
     url: str,
 ) -> httpx.Response | None:
-    # A failed endpoint probe is not a failed job. Cache only this exact GET
-    # briefly, on this client; never retain quota/auth/rate-limit responses.
+    # A failed endpoint probe is not a failed job. Cache only this exact GET, for
+    # the run (or briefly outside one); never retain quota/auth/rate-limit responses.
     host = urlsplit(url).hostname or ''
     if any(not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?', label)
            for label in host.split('.')):
+        return None
+    memory = guessed_boards_of(client)
+    platform = memory.platform if memory is not None else None
+    answers = board_answers(client)
+    if answers is not None:
+        if (page := answers.page(url)) is not None:
+            return page
+        if (url, platform is not None) in answers.missing:
+            return None
+    if platform is not None and memory.not_found(platform, url):
         return None
     cache = getattr(client, '_ats_probe_cache', None)
     if cache is None:
@@ -138,7 +185,14 @@ def safe_get(
             cache[url] = (now + 15, None)
         return None
 
-    if response.status_code == 404 or (response.status_code == 200 and len(response.content) <= 2_000_000):
+    if platform is not None and response.status_code == 404 and not response.history:
+        memory.remember(platform, url)
+    if answers is not None:
+        if response.status_code == 200:
+            answers.keep(url, response)
+        elif response.status_code == 404:
+            answers.missing.add((url, platform is not None))
+    elif response.status_code in (200, 404):
         if len(cache) >= 128:
             cache.pop(next(iter(cache)))
         cache[url] = (now + (30 if response.status_code == 404 else 60),
