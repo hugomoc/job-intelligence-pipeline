@@ -60,6 +60,7 @@ from src.ui.job_visibility import (
     filter_jobs_by_review_filter,
 )
 from src.ui.pagination import PAGE_SIZE_OPTIONS, paginate_items
+from src.ui import bulk_remove
 from src.ui.pending_verification import description_evidence_label
 from src.ui.job_visibility import is_employer_verified
 from src.description_attachment import (
@@ -439,7 +440,7 @@ def render_assessment_badges(job: dict, pipeline_label: str) -> None:
     )
 
 
-def render_job_listing(job: dict, similar_role=None) -> None:
+def render_job_listing(job: dict, similar_role=None, select=None) -> None:
     record_key = job["record_key"]
     application_status = job.get(
         "application_status",
@@ -456,6 +457,8 @@ def render_job_listing(job: dict, similar_role=None) -> None:
         header, assessment, actions = st.columns([4, 2, 5], gap="small")
 
         with header:
+            if select:
+                select(job)
             st.subheader(job["title"])
             st.caption(
                 " | ".join(
@@ -1743,8 +1746,9 @@ with jobs_tab:
         st.info("No jobs match the selected filters.")
 
     page_history = similar_role_summaries(st.session_state, page.items)
-    for job in page.items:
-        render_job_listing(job, page_history.get(job["record_key"]))
+    bulk_remove.render_job_list(
+        st.session_state, page.items, page_history, render_job_listing,
+        view=(pagination_filter_state, page.current_page, int(page_size), st.session_state.get("resume_hash")))
 
 with pending_verification_tab:
     st.subheader("Pending Verification")
