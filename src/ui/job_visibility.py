@@ -239,6 +239,8 @@ def classify_job_review_bucket(job, actionability_config=None, now=None):
     fit = classify_job_fit_bucket(job)
     if str(job.get("application_status") or "new").lower() != "new" or fit != REVIEW_BUCKET_RECOMMENDED:
         return fit
+    if job.get("job_closed"):
+        return REVIEW_BUCKET_NEEDS_REVIEW
     from src.actionability import effective_status
     status = effective_status(job, config=actionability_config, now=now)
     if status == "ACTIVE" or (status == "UNKNOWN"

@@ -340,10 +340,13 @@ def _stored(connection):
 
 def refresh(*, now=None, force=False):
     """Bring the stored groups up to date. Returns the matching result, or None if current."""
+    from src import closed_jobs
     now = now or _now()
     with _REFRESH, database.get_connection() as connection:
         initialize(connection)
+        closed_jobs.initialize(connection)
         if not force and is_current(connection, now):
+            closed_jobs.read_saved_descriptions(connection, now)
             return None
         stored = _stored(connection)
         pairs = {(a, b): status for a, b, status in connection.execute(
@@ -369,6 +372,7 @@ def refresh(*, now=None, force=False):
         except Exception:
             connection.execute("ROLLBACK")
             raise
+        closed_jobs.read_saved_descriptions(connection, now)
         return found
 
 
@@ -595,9 +599,11 @@ def withheld_descriptions(connection) -> set[str]:
 
 
 def usable(connection, jobs) -> list[dict]:
-    """Rows that may be screened or scored: not on a description that may be another job's."""
-    withheld, unproven = withheld_descriptions(connection), unproven_records(connection)
-    return [dict(job, link_unproven=job["record_key"] in unproven) for job in jobs if job["record_key"] not in withheld]
+    """Rows that may be screened or scored: not on a description that may be another job's, nor a closed job."""
+    from src import closed_jobs
+    excluded = withheld_descriptions(connection) | closed_jobs.closed_records(connection)
+    unproven = unproven_records(connection)
+    return [dict(job, link_unproven=job["record_key"] in unproven) for job in jobs if job["record_key"] not in excluded]
 
 
 def unproven_records(connection) -> set[str]:
@@ -612,6 +618,8 @@ def attach_search_state(connection, jobs) -> None:
     """Attach each row's job, its link state and whether it is handled or archived."""
     if not jobs or not active(connection):
         return
+    from src import closed_jobs
+    closures = closed_jobs.states(connection)
     register_job_states(connection)
     names = ("job_group", "job_postings", "job_shares_description", "link_unproven", "description_withheld", "job_hold")
     states = {row[0]: dict(zip(names, row[1:])) for row in connection.execute(f"""
@@ -623,6 +631,10 @@ def attach_search_state(connection, jobs) -> None:
     for job in jobs:
         if state := states.get(job["record_key"]):
             job.update(state)
+            closure = closures.get(job["record_key"], closed_jobs.DEFAULTS)
+            job["copy_closed"] = closure["copy_closed"]
+            if closure["job_closed"]:
+                job["job_hold"] = job["job_hold"] or "closed"
             if _other_card(units, job["record_key"], job.get("application_status_record_key")):
                 job.update(application_status="new", application_status_record_key=None)
 
@@ -644,7 +656,7 @@ def action_of_another_card(connection, record_key, action_key) -> bool:
 def one_search_per_job(jobs, expired=lambda job: False):
     """The rows that may still be searched, so that copies never repeat a search.
 
-    Handled and archived jobs are left alone. When a copy already has the full
+    Handled, closed and archived jobs are left alone. When a copy already has the full
     description, only that copy can still need its employer link, and nothing is left to
     find once any copy's link is verified. An expired copy does not stop the others. A
     copy whose own link is unproven is searched only when no other copy can be.
@@ -661,6 +673,7 @@ def one_search_per_job(jobs, expired=lambda job: False):
         gone = {job["application_status_group"] for job in members if expired(job)}
         kept = [job for job in members if job["application_status_group"] not in gone] or members
         kept = [job for job in kept if not job.get("link_unproven")] or kept
+        kept = [job for job in kept if not job.get("copy_closed")] or kept     # closed on its own site only
         if members[0]["job_shares_description"]:
             described = [job for job in kept if job.get("description_state") == "FULL_JD"]
             kept = [] if any(trusted_key(job) for job in members) else described

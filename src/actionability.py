@@ -121,6 +121,11 @@ def _exclusion_record(job, config=None):
     return record
 
 
+def recorded_exclusion_record(job, config=None):
+    """The whole record behind ``recorded_exclusion``."""
+    return _exclusion_record(job, config)
+
+
 def recorded_exclusion(job, config=None):
     """A recorded INACTIVE or LOCATION_MISMATCH result for the current official URL.
 
@@ -165,10 +170,20 @@ def check_job(job, client, config=None, now=None):
     if code in (401,403,429) or code>=500:
         return result('UNKNOWN','Blocked or temporary HTTP failure',http_status=code,error_category='blocked' if code in (401,403,429) else 'network')
     from src.posting_association import association_scope
+    from src.enrichment.closed_notice import CLOSED, POSSIBLY_CLOSED, page_state, redirected_away
+    page = page_state(response.text, requested_url=url, final_url=final, http_status=code, job_title=job.get('title'), now=now)
     origin_scope = association_scope(job)
     if not _same_activity_posting(url, origin_scope, final):
+        # Sent to a home, search or other job page: closed only when that page says so.
+        if redirected_away(url, final) and page.state == CLOSED:
+            return result('INACTIVE', 'Exact posting link now shows a closed notice', http_status=code, final_url=final,
+                          evidence_source='fetched_posting_closed_state', page_state=CLOSED, closed_notice=page.notice)
+        if page.state == POSSIBLY_CLOSED:
+            return result('UNKNOWN', 'Possibly closed: ' + page.notice, http_status=code, final_url=final,
+                          page_state=POSSIBLY_CLOSED, closed_notice=page.notice)
         return result('UNKNOWN','Redirect did not retain exact trusted posting identity',http_status=code,final_url=final)
     soup=BeautifulSoup(response.text,'html.parser')
+    closure = page.state == CLOSED and page.where != 'end date'   # the end date needs the posting's identity, below
     visible=BeautifulSoup(response.text,'html.parser')
     for tag in visible(['script','style','nav','footer']): tag.decompose()
     text=visible.get_text(' ',strip=True).casefold()
@@ -177,7 +192,9 @@ def check_job(job, client, config=None, now=None):
     from src.verified_posting_identity import fetched_posting_scope_valid
     from src.enrichment.employer_careers import remember_verified_careers
     proof = job.get('employer_careers_provenance') or remember_verified_careers(job)
-    if not fetched_posting_scope_valid(final, parsed, proof):
+    # A notice that replaced the whole posting names no job any more: the exact address does.
+    unnamed_closure = closure and not parsed.resolved_title and not parsed.resolved_job_id
+    if not unnamed_closure and not fetched_posting_scope_valid(final, parsed, proof):
         return result('UNKNOWN', 'Fetched requisition/tenant or employer provenance not established', http_status=code)
     nodes=[]
     for script in soup.find_all('script',type='application/ld+json'):
@@ -205,13 +222,10 @@ def check_job(job, client, config=None, now=None):
         return result('UNKNOWN','Fetched requisition differs from trusted posting',**evidence)
     if key.startswith('greenhouse:') and parsed.resolved_job_id and key.split(':',1)[1]!=parsed.resolved_job_id:
         return result('UNKNOWN','Fetched requisition differs from trusted posting',**evidence)
-    # ATS-specific closure text at the exact URL; never interpret HTTP 404 alone.
+    # A closed notice about this job at its exact URL; never interpret HTTP 404 alone.
     ats= urlsplit(url).hostname or ''
-    closure_text=' '.join(el.get_text(' ',strip=True).casefold() for el in visible.find_all(['h1','h2','h3','[role=alert]']))
-    if len(text)<500: closure_text+=' '+text
-    closure=any(p in closure_text for p in ('this job is no longer available','this job is no longer accepting applications','this position has been filled','this job has been closed','this job has expired','job posting has expired','job not found','this job has been removed'))
     known_ats=any(ats==d or ats.endswith('.'+d) for d in ('greenhouse.io','ashbyhq.com','lever.co','myworkdayjobs.com','smartrecruiters.com','icims.com'))
-    if closure and (identity.accepted or known_ats): return result('INACTIVE','Exact posting explicitly reports closed/removed',evidence_source='fetched_posting_closed_state',**evidence)
+    if closure and (identity.accepted or known_ats or unnamed_closure): return result('INACTIVE','Exact posting explicitly reports closed/removed',evidence_source='fetched_posting_closed_state',page_state=CLOSED,closed_notice=page.notice,**evidence)
     if code>=400: return result('UNKNOWN','HTTP error without authoritative closure evidence',**evidence)
     if not identity.accepted: return result('UNKNOWN','Current posting identity not established: '+identity.reason,**evidence)
     for node in nodes:
@@ -254,7 +268,7 @@ def check_job(job, client, config=None, now=None):
         if destination:
             return result('ACTIVE','Exact live posting with verified employer-published application destination',
                           evidence_source='verified_employer_application_destination', **destination, **evidence)
-        return result('UNKNOWN','Exact posting has no confirmed application control',**evidence)
+        return result('UNKNOWN','Exact posting has no confirmed application control',page_state=page.state,**evidence)
     return result('ACTIVE','Exact live posting with application control; no authoritative geography conflict',evidence_source='fetched_posting_application_control',**evidence)
 
 
@@ -315,9 +329,9 @@ def verified_application_destination(job, parsed, soup, posting_url, client):
         dest = BeautifulSoup(response.text, 'html.parser')
         if any(p in dest.get_text(' ', strip=True).casefold() for p in BLOCK_PAGE_PHRASES):
             continue
-        if any(p in dest.get_text(' ', strip=True).casefold() for p in (
-                'job is no longer available', 'job has been closed', 'position has been filled',
-                'no longer accepting applications')):
+        from src.enrichment.closed_notice import CLOSED, page_state
+        if page_state(response.text, requested_url=target, final_url=str(response.url), http_status=response.status_code,
+                      job_title=parsed.resolved_title).state == CLOSED:
             continue
         declarations = [urljoin(str(response.url), e.get('href') or e.get('content', ''))
                         for e in dest.select('link[rel=canonical][href], meta[property="og:url"][content]')]
@@ -358,7 +372,7 @@ def attach_cached(jobs,connection):
 def is_fit_recommended(job):
     """Existing fit-only eligibility, before actionability; no scoring changes."""
     from src.ui.job_visibility import classify_job_fit_bucket
-    return (job.get('application_status', 'new') == 'new'
+    return (job.get('application_status', 'new') == 'new' and not job.get('job_closed')
             and bool(job.get('has_current_complete_ai_assessment'))
             and classify_job_fit_bucket(job) == 'recommended'
             and str(job.get('recommendation', '')).lower() != 'skip')
@@ -371,33 +385,90 @@ def activity_check_due(job, config=None, now=None):
     return effective_status(dict(job, actionability_status='ACTIVE'), config, now) != 'ACTIVE'
 
 
+def _page_result(value):
+    """What a check of the verified employer page says about the job being closed."""
+    from src.enrichment.closed_notice import CLOSED, OPEN, UNKNOWN, PageState
+    state = {'INACTIVE': CLOSED, 'ACTIVE': OPEN, 'LOCATION_MISMATCH': OPEN}.get(
+        value.status, value.evidence.get('page_state') or UNKNOWN)
+    return PageState(state, value.evidence.get('closed_notice') or (value.reason if state == CLOSED else ''))
+
+
+def _check_site_pages(job, connection, client, config, now, metrics):
+    """Recheck a job that has no verified employer page: one of its own job-site links.
+
+    A link that says closed is followed by the job's next link. Counted in ``job_site_checks``:
+    ``checks`` stays the number of verified employer pages, and both share one batch limit.
+    """
+    from src import closed_jobs
+    from src.enrichment.closed_notice import CLOSED, POSSIBLY_CLOSED
+    from src.enrichment.job_description import fetch_job_description
+    from src.enrichment.rate_limit_cooldown import RATE_LIMIT_DEFERRED
+    metrics['missing_key'] += 1             # no verified employer page
+    links = {}
+    for copy in sorted((job, *job.get('job_copies', ())), reverse=True, key=lambda copy: (     # the newest alert first
+            str(copy.get('sent_at') or copy.get('discovered_at') or ''), str(copy.get('record_key')))):
+        for key, (url, _) in closed_jobs.checkable_links(copy).items():
+            links.setdefault(key, (copy, url))
+    if not links:
+        metrics['not_checked'] += closed_jobs.not_checked(job)
+        return
+    last = job.get('job_page_checked_at')
+    if not job.get('closed_check_due') and last is not None and now - last < timedelta(hours=config.ttl_hours):
+        metrics['cache_hits'] += 1
+        return
+    for copy, url in links.values():
+        if metrics['checks'] + metrics['job_site_checks'] >= config.batch_size:
+            metrics['deferred'] += 1
+            return
+        result = fetch_job_description(url, client)
+        if result.status == RATE_LIMIT_DEFERRED:
+            metrics['deferred'] += 1        # nothing was requested; the next run tries again
+            continue
+        state = closed_jobs.reading(copy, result)
+        closed_jobs.record_page(connection, copy['record_key'], url, state, final_url=result.final_url, now=now)
+        metrics['job_site_checks'] += 1
+        metrics['blocked'] += result.status == 'blocked'
+        metrics['network'] += result.status == 'fetch_error' and result.http_status is None
+        metrics['closed'] += state.state == CLOSED
+        metrics['possibly_closed'] += state.state == POSSIBLY_CLOSED
+        if state.state != CLOSED:
+            return
+
+
 def refresh(jobs,connection,client,config=None,now=None):
+    """Recheck recommended New jobs, each at most once per TTL, and closed jobs with a newer alert."""
+    from src import closed_jobs
     config=config or settings();now=now or now_utc()
-    metrics={s:0 for s in STATUSES};metrics.update(candidates=0,checks=0,cache_hits=0,blocked=0,network=0,moved_to_needs_review=0,removed_from_recommended=0,exclusion_preserved=0,deferred=0,missing_key=0)
-    targets=[j for j in jobs if is_fit_recommended(j)]
+    closed_jobs.attach(connection, [copy for job in jobs for copy in (job, *job.get('job_copies', ()))])
+    metrics={s:0 for s in STATUSES};metrics.update(candidates=0,checks=0,cache_hits=0,blocked=0,network=0,moved_to_needs_review=0,removed_from_recommended=0,exclusion_preserved=0,deferred=0,missing_key=0,
+                                             job_site_checks=0,closed=0,possibly_closed=0,not_checked=0)
+    targets=[j for j in jobs if is_fit_recommended(j) or closed_jobs.is_closed(j) and j.get('closed_check_due')
+             or j.get('saved_check_due') and str(j.get('application_status') or 'new') == 'new']
     def priority(job):
         try: score=float(job.get('ai_score') or 0)
         except (TypeError,ValueError): score=0
-        return (str(job.get('recommendation') or '').lower()!='apply', -score, str(job.get('record_key') or ''))
+        # Longest unchecked first, so a full batch never starves the same jobs every day.
+        checked=max((str(value) for value in (job.get('job_page_checked_at'),job.get('actionability_checked_at')) if value),default='')
+        return (not job.get('closed_check_due'), checked[:10], not trusted_key(job), str(job.get('recommendation') or '').lower()!='apply', -score, str(job.get('record_key') or ''))
+    attach_cached(jobs,connection)
     targets.sort(key=priority)
     metrics['candidates']=len(targets)
-    attach_cached(jobs,connection)
     from src.posting_association import association_scope
     checked_keys = set()
     for job in targets:
-        # Discovery must precede activity checks. Never spend a check slot or
-        # persist a synthetic UNKNOWN check for a posting we cannot fetch.
+        # Discovery must precede employer-page checks. Without a verified page, the
+        # job's own job-site link is read; a protected link is never opened.
         if not trusted_key(job):
-            metrics['missing_key'] += 1
+            _check_site_pages(job, connection, client, config, now, metrics)
             continue
-        if not activity_check_due(job, config, now):
+        if not job.get('closed_check_due') and not activity_check_due(job, config, now):
             metrics['cache_hits'] += 1
             continue
         scope = association_scope(job) or 'record:' + job['record_key']
         if scope in checked_keys:
             metrics['deferred'] += 1
             continue
-        if metrics['checks']>=config.batch_size: metrics['deferred']+=1;continue
+        if metrics['checks']+metrics['job_site_checks']>=config.batch_size: metrics['deferred']+=1;continue
         value=check_job(job,client,config,now);metrics['checks']+=1;metrics[value.status]+=1
         # An inconclusive check (network, 429, bot page, unconfirmed identity)
         # is not evidence that a closed or geographically excluded posting has
@@ -413,11 +484,17 @@ def refresh(jobs,connection,client,config=None,now=None):
         fields=(job['record_key'],value.status,value.checked_at,value.reason,value.posting_key,value.official_url,value.candidate_context,json.dumps(value.evidence))
         connection.execute(SCHEMA)
         connection.execute('INSERT OR REPLACE INTO job_actionability VALUES (?, ?, ?, ?, ?, ?, ?, ?)',fields)
+        page = _page_result(value)
+        closed_jobs.record_page(connection, job['record_key'], value.official_url, page,
+                                final_url=value.evidence.get('final_url'), now=now)
+        metrics['closed'] += page.state == 'CLOSED'
+        metrics['possibly_closed'] += page.state == 'POSSIBLY_CLOSED'
         names=('record_key','actionability_status','actionability_checked_at','actionability_reason','actionability_posting_key','actionability_official_url','actionability_candidate_context','actionability_evidence')
         job.update(dict(zip(names,fields)))
         # An inconclusive check no longer demotes an APPLY job with an accepted description.
         from src.ui.job_visibility import is_link_independent_recommendation
         metrics['moved_to_needs_review']+=value.status=='UNKNOWN' and not is_link_independent_recommendation(job,config)
+    closed_jobs.attach(connection, [copy for job in jobs for copy in (job, *job.get('job_copies', ()))])
     return metrics
 
 def refresh_daily(jobs):

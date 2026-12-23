@@ -66,8 +66,8 @@ def test_compact_card_header_and_collapsed_details():
     header = app.main[0].children[0]
     assert len(header.children) == 3
     action_row = header.children[2].children[0]
-    assert len(action_row.children) == 3
-    assert [child.type for child in action_row.children.values()] == ["column"] * 3
+    assert len(action_row.children) == 4        # open, applied, removed, closed
+    assert [child.type for child in action_row.children.values()] == ["column"] * 4
     assert app.get("link_button")[0].proto.url == "https://example.invalid/jobs/123"
 
 
