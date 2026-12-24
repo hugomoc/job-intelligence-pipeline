@@ -173,7 +173,8 @@ def measure_streamlit_status_interaction(source):
         backend[record_key]=status
         return repo.ApplicationStatusChange((record_key,),record_key,(),({
             'record_key':record_key,'application_status':status,'application_status_scope':'exact',
-            'application_status_source':'linkedin','application_status_record_key':record_key},))
+            'application_status_source':'linkedin','application_status_record_key':record_key,
+            'application_status_updated_at':datetime.now(timezone.utc),'application_status_conflict':False},))
     writer=Mock(side_effect=write)
     network=Mock(side_effect=AssertionError('Unexpected actionability network request'))
     # Queue diagnostics are a separate database-backed service, not part of
