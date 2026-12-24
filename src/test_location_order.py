@@ -176,7 +176,8 @@ def test_a_place_that_could_be_near_home_is_not_called_elsewhere():
     assert result(row("In office, Portland"), me=portland)[1:3] == (6, "On-site, place not clear")   # Oregon or Maine
     assert result(row("Portland, ME (On-site)"), me=portland)[1] == 7
     assert result(row("Portland, OR (On-site)"), me=portland)[1:3] == (4, "On-site, near you")      # OR is not "or"
-    assert result(row("La Jolla, CA (On-site)"))[1:3] == (6, "On-site, place not clear")    # not in the metro tables
+    assert result(row("La Jolla, CA (On-site)"))[1:3] == (4, "On-site, near you")    # USGS populated places
+    assert result(row("Sorrento Valley, CA (On-site)"))[1:3] == (6, "On-site, place not clear")    # in neither table
     assert result(row("Los Angeles, CA (On-site)"))[1] == 7
     assert result(row("San Francisco Bay Area (Hybrid)"))[1] == 7
 

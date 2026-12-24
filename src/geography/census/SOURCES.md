@@ -31,4 +31,4 @@ The build is deterministic.
 **Limitations:**
 - ZCTAs approximate USPS ZIP Codes. PO-box-only ZIPs have no ZCTA and resolve to nothing.
 - Connecticut uses planning regions in the 2023 delineation but counties in the 2020 relationship files. Connecticut ZIPs and places therefore fall back to the unambiguous city/state rule, and its 2020 counties are marked `?`.
-- Neighborhoods that are not Census places (for example, La Jolla) resolve only through their city's own name.
+- Neighborhoods that are not Census places (for example, La Jolla) are not in these tables. For the location order, the card and the filter only, `src/geography/neighborhoods.py` reads them from the USGS populated places in `../gnis/` (see `../gnis/SOURCES.md`).
