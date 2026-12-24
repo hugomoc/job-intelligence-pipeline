@@ -331,12 +331,14 @@ def rippling_posting_scope(url: str) -> tuple[str, str] | None:
 
 
 _WORKABLE_HOST = 'apply.workable.com'
+_MANATAL_HOST = 'www.careers-page.com'
 _TENANT_LABEL = r'[a-z0-9][a-z0-9-]*'
 _RESERVED_TENANT_LABELS = frozenset({'www', 'app', 'api', 'help', 'support', 'status', 'blog'})
 
 
 def additive_ats_posting_scope(url: str) -> tuple[str, str, str] | None:
-    """(platform, tenant, posting id) for Workable, JazzHR and Avature postings.
+    """(platform, tenant, posting id) for Workable, JazzHR, Avature, CareerPlug and
+    careers-page.com (Manatal) postings.
 
     Tenant-qualified, like the Lever/Ashby path rules: Workable's tenant is the
     account path slug on apply.workable.com; JazzHR's and Avature's tenant is
@@ -360,6 +362,19 @@ def additive_ats_posting_scope(url: str) -> tuple[str, str, str] | None:
                 and segments[0] == 'apply' and re.fullmatch(r'[A-Za-z0-9]{6,24}', segments[1])):
             return ('jazzhr', host, segments[1])
         return None
+    tenant = re.fullmatch(rf'({_TENANT_LABEL})\.careerplug\.com', host)
+    if tenant:
+        # /jobs/{id} only; its /apps/new application form is never a posting.
+        if (tenant.group(1) not in _RESERVED_TENANT_LABELS | {'login'} and len(segments) == 2
+                and segments[0] == 'jobs' and re.fullmatch(r'[0-9]{3,12}', segments[1])):
+            return ('careerplug', host, segments[1])
+        return None
+    if host == _MANATAL_HOST:
+        # www.careers-page.com/{company}/job/{code}; not /apply or /refer.
+        if (len(segments) == 3 and segments[1] == 'job' and segments[0] != 'api'
+                and re.fullmatch(_TENANT_LABEL, segments[0], re.I) and re.fullmatch(r'[A-Za-z0-9]{6,12}', segments[2])):
+            return ('manatal', segments[0].casefold(), segments[2].upper())
+        return None
     tenant = re.fullmatch(rf'({_TENANT_LABEL})\.avature\.net', host)
     if tenant:
         if tenant.group(1) in _RESERVED_TENANT_LABELS:
@@ -377,7 +392,8 @@ def additive_ats_posting_scope(url: str) -> tuple[str, str, str] | None:
 def is_additive_ats_host(host: str) -> bool:
     host = (host or '').casefold().rstrip('.')
     return (host == _WORKABLE_HOST or host.endswith('.applytojob.com')
-            or host.endswith('.avature.net'))
+            or host.endswith('.avature.net') or host.endswith('.careerplug.com')
+            or host == 'careers-page.com' or host.endswith('.careers-page.com'))
 
 
 def hosted_tenant_posting_scope(url: str) -> tuple[str, str, str] | None:
@@ -492,6 +508,12 @@ def recruitment_scope(url):
         return ('workable', '' if account in {'j', 'api'} else account)
     if host.endswith('.applytojob.com') or host.endswith('.avature.net'):
         return ('jazzhr' if host.endswith('.applytojob.com') else 'avature', host)
+    if host.endswith('.careerplug.com'):
+        from src.enrichment.ats.careerplug import tenant_host
+        return ('careerplug', tenant_host(text) or '')
+    if host == 'careers-page.com' or host.endswith('.careers-page.com'):
+        from src.enrichment.ats.manatal import company_slug
+        return ('manatal', company_slug(text) or '')
     if host == RIPPLING_ATS_HOST and segments:
         return ('rippling', segments[0].casefold())
     if host.endswith('.pinpointhq.com'):

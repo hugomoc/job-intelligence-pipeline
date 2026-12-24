@@ -252,6 +252,8 @@ KNOWN_ATS_DOMAINS = {
     "apply.workable.com": "workable",
     "applytojob.com": "jazzhr",
     "avature.net": "avature",
+    "careerplug.com": "careerplug",
+    "careers-page.com": "manatal",
 }
 
 CAREER_PATH_WORDS = {
@@ -484,7 +486,7 @@ def looks_like_individual_posting_url(url: str) -> bool:
     if ats in {'pinpoint', 'rippling'}:
         from src.verified_posting_identity import hosted_tenant_posting_scope
         return hosted_tenant_posting_scope(url) is not None
-    if ats in {'workable', 'jazzhr', 'avature'}:
+    if ats in {'workable', 'jazzhr', 'avature', 'careerplug', 'manatal'}:
         from src.verified_posting_identity import additive_ats_posting_scope
         return additive_ats_posting_scope(url) is not None
     if ats in {"workday", "greenhouse", "icims"}:
@@ -890,6 +892,13 @@ def fetch_candidate_description(
     *,
     require_full_jd: bool = False,
 ) -> JobDescriptionResult:
+    from dataclasses import replace as _with
+    # A CareerPlug posting is read from its company's job list: its own address only
+    # redirects to the application form, which is never opened.
+    from src.enrichment.ats.careerplug import fetch_posting as careerplug_posting
+    listed = careerplug_posting(candidate.url, client)
+    if listed is not None:
+        return _with(listed, browser_fallback="not needed (posting read from the company's job list)")
     result = fetch_job_description(
         candidate.url, client, timeout_seconds=CANDIDATE_HTTP_TIMEOUT_SECONDS
     )
@@ -901,7 +910,6 @@ def fetch_candidate_description(
         )
         incomplete = (result.word_count < MINIMUM_FULL_DESCRIPTION_WORDS
                       or not description_has_quality_signals(result.description))
-    from dataclasses import replace as _with
     from src.enrichment.job_description import keep_page_state
     result = keep_page_state(_ats_posting_detail_fallback(candidate, client, result, incomplete), result)
     if result.status == "enriched" and require_full_jd:
@@ -1919,6 +1927,9 @@ def _resolve_search_stage(job, client, search_circuit, deadline, timing):
             error_message=f"{type(error).__name__}: {error}",
         )
 
+    # A job board found by search is not published by the employer: the guessed-board
+    # rules apply to its postings (user decision, December 24, 2026). They stay unverified.
+    candidates = [mark_unpublished_board(job, candidate) for candidate in candidates]
     # Tavily may find the employer's real Workday career-site homepage
     # rather than a specific posting. Query that public tenant's CXS listing
     # without extra Tavily credits, then fetch/validate matching postings.
@@ -1982,10 +1993,61 @@ def _resolve_search_stage(job, client, search_circuit, deadline, timing):
                 candidates.append(lead)
                 seen_urls.add(lead.url)
 
-    return resolve_from_candidates(
+    found = resolve_from_candidates(
         job=job,
         client=client,
         candidates=candidates,
         source="search",
         deadline=deadline,
     )
+    return _search_board_lists(job, client, deadline, candidates, search_trace, found)
+
+
+def mark_unpublished_board(job, candidate):
+    """Apply the guessed-board rules to a search result on a job board the employer did not publish."""
+    from dataclasses import replace as _replace
+    from src.enrichment.guessed_boards import established_boards
+    from src.verified_posting_identity import recruitment_scope
+    if candidate.source == "employer" or candidate.employer_provenance or candidate.guessed_board:
+        return candidate
+    platform = ats_type_for_url(candidate.url)
+    if not platform or recruitment_scope(candidate.url) in established_boards(job):
+        return candidate
+    return _replace(candidate, guessed_board=True)
+
+
+# Rule 2 (user decision, December 24, 2026): a company page on a known job board found by
+# search, whose posting is gone or is another job, leads to that company's job list.
+SEARCH_BOARD_LISTS = 2
+
+
+def _search_board_lists(job, client, deadline, candidates, search_trace, found):
+    from src.enrichment.ats import BOARD_LIST_PLATFORMS, board_candidates
+    from src.verified_posting_identity import recruitment_scope
+    if found.status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED, OFFICIAL_AMBIGUOUS,
+                        OFFICIAL_SEARCH_DEFERRED, OFFICIAL_BLOCKED}:
+        return found
+    links = [candidate.url for candidate in candidates if candidate.source != "employer"]
+    links += [hit.get("url", "") for hit in (search_trace or {}).get("organic_results", [])]
+    boards = {}
+    for link in links:
+        platform, tenant = recruitment_scope(link)
+        if platform in BOARD_LIST_PLATFORMS and tenant:
+            boards.setdefault((platform, tenant), link)
+    tried = {candidate.url for candidate in candidates}
+    listed = []
+    for (platform, tenant), link in list(boards.items())[:SEARCH_BOARD_LISTS]:
+        if time.monotonic() >= deadline:
+            break
+        found_here = [mark_unpublished_board(job, candidate) for candidate in board_candidates(job, client, link)
+                      if candidate.url not in tried]
+        job.setdefault("employer_discovery_trace", []).append(dict(
+            reason="search_board_list_read", platform=platform, board=link, candidates_found=len(found_here)))
+        listed.extend(found_here)
+        tried.update(candidate.url for candidate in found_here)
+    if not listed or time.monotonic() >= deadline:
+        return found
+    from_list = resolve_from_candidates(job=job, client=client, candidates=listed, source="search",
+                                        deadline=deadline)
+    return from_list if from_list.status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED,
+                                             OFFICIAL_AMBIGUOUS, OFFICIAL_SEARCH_DEFERRED} else found

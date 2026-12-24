@@ -552,6 +552,7 @@ def validate_job_identity(
         original_description,
     )
 
+    original_title, resolved_title = title_without_extras(original_title), title_without_extras(resolved_title)
     normalized_original_title = normalize_job_title(original_title)
     normalized_resolved_title = normalize_job_title(resolved_title)
     normalized_original_company = normalize_company_name(original_company)
@@ -673,6 +674,21 @@ def validate_job_identity(
     )
 
 
+# Extras that are not part of the job's name (user decision, December 24, 2026): a work mode
+# before a bar ("Remote | Data Engineer") and pay ("— $140,000–$180,000/year", "$60–$120/hour").
+_TITLE_MODE_PREFIX = re.compile(r"^\s*(?:fully\s+)?(?:remote|hybrid|on[- ]?site|onsite|in[- ]office)\s*[|:]\s*", re.I)
+_TITLE_PAY = re.compile(
+    r"\s*[-–—,|(]?\s*(?:USD\s*)?\$\s?\d[\d,.]*\s*[kKmM]?(?:\s*(?:[-–—]|to)\s*\$?\s?\d[\d,.]*\s*[kKmM]?)?"
+    r"(?:\s*(?:/|per)\s*(?:year|yr|annum|hour|hr|month|mo|week|day))?(?:\s+equivalent)?\s*\)?", re.I)
+
+
+def title_without_extras(title) -> str:
+    """The job's name without a work-mode prefix or pay, for matching only (stored titles keep them)."""
+    text = _TITLE_MODE_PREFIX.sub("", str(title or ""))
+    text = _TITLE_PAY.sub(" ", text)
+    return re.sub(r"\s*[-–—|,]\s*$", "", " ".join(text.split())).strip()
+
+
 # Guessed job boards (user decision, December 23, 2026). A board address guessed from the
 # company name, not published by the employer, can belong to another company with the same
 # name. A posting on it is accepted only when the title has the same main words and the
@@ -692,7 +708,7 @@ def title_main_words(title, locations=()) -> frozenset:
     """Words that name the job: seniority, field and role. Sr/Senior, BI/Business
     Intelligence and similar variants are the same word; filler, work mode, requisition
     numbers and words of the job's own locations are not counted."""
-    text = normalize_job_title(title)
+    text = normalize_job_title(title_without_extras(title))
     text = re.sub(r"[-'’+]", " ", text)
     for pattern, replacement in _TITLE_VARIANTS:
         text = re.sub(pattern, replacement, text)

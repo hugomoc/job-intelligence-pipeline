@@ -1,0 +1,49 @@
+{
+ "count": 4,
+ "next": "https://www.careers-page.com/api/v1.0/c/24-mag/jobs/?page=2",
+ "previous": null,
+ "results": [
+  {
+   "id": 4676986,
+   "hash": "W39V9YXW",
+   "position_name": "Remote | AI Trainer (STEM & Coding) \u2014 $60\u2013$120/hour equivalent",
+   "country": "United States",
+   "state": "New York",
+   "city": "New York",
+   "address": "Remote",
+   "zipcode": "",
+   "location_display": "New York, New York, United States",
+   "is_salary_visible": false,
+   "is_pinned_in_career_page": false,
+   "description": ""
+  },
+  {
+   "id": 4674547,
+   "hash": "93V57R36",
+   "position_name": "Remote | ML Engineer \u2014 $60\u2013$120/hour",
+   "country": "United States",
+   "state": "New York",
+   "city": "New York",
+   "address": "Remote",
+   "zipcode": "",
+   "location_display": "New York, New York, United States",
+   "is_salary_visible": false,
+   "is_pinned_in_career_page": false,
+   "description": ""
+  },
+  {
+   "id": 4674535,
+   "hash": "93V57R96",
+   "position_name": "Remote | Executive Presentation Strategy Expert \u2014 $110\u2013$300/hour",
+   "country": "United States",
+   "state": "New York",
+   "city": "New York",
+   "address": "Remote",
+   "zipcode": "",
+   "location_display": "New York, New York, United States",
+   "is_salary_visible": false,
+   "is_pinned_in_career_page": false,
+   "description": ""
+  }
+ ]
+}
