@@ -436,6 +436,18 @@ def register_completed_filter(connection,resume_hash):
     register_key_filter(connection, 'candidate_has_completed', keys)
 
 
+def _scores_of_same_texts(connection, active, identities, record_keys):
+    """The newest saved score of another copy with the same company and full description, per record."""
+    from src import job_groups
+    saved = {key: item for key, identity in identities.items()
+             if (item := active.get('record:' + key) or active.get(identity))}
+    texts, newest = job_groups.same_texts(connection, saved), {}
+    for key, text in texts.items():
+        if key in saved:
+            _prefer_latest(newest, text, saved[key])
+    return {key: newest[texts[key]] for key in record_keys if key not in saved and texts.get(key) in newest}
+
+
 def overlay_saved_scores(connection,resume_hash,jobs):
     candidate = candidate_for_resume(connection,resume_hash)
     if not candidate:
@@ -444,8 +456,11 @@ def overlay_saved_scores(connection,resume_hash,jobs):
         return
     active = assessment_lookup(connection,candidate)
     identities = _completion_identities(connection)
+    shared = _scores_of_same_texts(connection, active, identities, [job['record_key'] for job in jobs])
     for job in jobs:
         saved = active.get('record:' + job['record_key']) or active.get(identities.get(job['record_key']))
+        from_copy = not saved and shared.get(job['record_key'])
+        saved = saved or from_copy
         # Never leak resume-scoped/mart rows from a different candidate or unimported history.
         job.update(ai_score=None, recommendation=None, ai_scored_at=None, ai_prompt_version=None)
         if not saved:
@@ -455,7 +470,7 @@ def overlay_saved_scores(connection,resume_hash,jobs):
             job[field] = score.get(field)
         job.update(ai_score=score['overall_score'], ai_prompt_version=score['prompt_version'],
             ai_scored_at=score['scored_at'], ai_model_name=score['model_name'],
-            ai_score_scope='exact' if saved['record_key']==job['record_key'] else 'verified_posting',
+            ai_score_scope='same_job' if from_copy else 'exact' if saved['record_key']==job['record_key'] else 'verified_posting',
             has_incomplete_description=False,candidate_assessment_id=saved['assessment_id'],candidate_id=candidate)
 
 

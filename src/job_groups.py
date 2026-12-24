@@ -8,6 +8,7 @@ copy, whether a job is waiting or archived, and which copy may be searched.
 A record whose link is unproven (saved by a parser that attached links by position) is
 matched by its card only: company, title words, place and date. Its description is never
 shared, and counts for itself only when it names the card's company. See ``_link_proven``.
+Its saved score serves only the copies that hold the same text. See ``same_texts``.
 
 Records, official links, verification and the P11 associations are never changed. Groups
 are rebuilt from the stored evidence whenever it changes, so a new description or link is
@@ -554,14 +555,33 @@ def overlay_status_view(connection, posting_view: str, view: str) -> None:
     """)
 
 
+def same_texts(connection, record_keys) -> dict[str, tuple]:
+    """For each copy in these records' jobs: its job, company and full description, as one comparable value.
+
+    Copies with equal values were scored on the same thing, so one saved score serves them all,
+    whether or not their links are proven. A text that may be another job's is left out.
+    """
+    if not record_keys or not active(connection):
+        return {}
+    rows = connection.execute("""
+        SELECT g.record_key, g.job_group, r.company_name, md5(r.description)
+        FROM job_groups g JOIN raw_jobs r USING(record_key)
+        WHERE g.has_description AND trim(coalesce(r.description, '')) <> ''
+          AND g.job_group IN (SELECT job_group FROM job_groups WHERE record_key IN (SELECT unnest(?::VARCHAR[])))
+    """, [list(record_keys)]).fetchall()
+    return {key: (group, company, text) for key, group, name, text in rows if (company := company_key(name))}
+
+
 def completed_copies(connection, completed: set[str]) -> set[str]:
     """Records of a job one of whose own copies already has a saved assessment.
 
-    An assessment of an unproven link's description serves only that record.
+    An assessment of an unproven link's description serves only the copies with that same text.
     """
     if not completed or not active(connection):
         return set()
-    return {key for key, in connection.execute("""
+    texts = same_texts(connection, completed)
+    scored = {texts[key] for key in completed if key in texts}
+    return {key for key, text in texts.items() if text in scored} | {key for key, in connection.execute("""
         SELECT record_key FROM job_groups WHERE job_group IN (
             SELECT job_group FROM job_groups WHERE NOT link_unproven AND record_key IN (SELECT unnest(?::VARCHAR[])))
     """, [list(completed)]).fetchall()}
@@ -571,10 +591,12 @@ def assessed_by(connection, record_key: str) -> list[str]:
     """The records whose saved assessment also counts for this record, itself included."""
     if not active(connection):
         return [record_key]
-    return [record_key, *(row[0] for row in connection.execute("""
+    texts = same_texts(connection, [record_key])
+    same = [key for key, text in texts.items() if text == texts.get(record_key)]
+    return list(dict.fromkeys([record_key, *same, *(row[0] for row in connection.execute("""
         SELECT other.record_key FROM job_groups own JOIN job_groups other USING(job_group)
         WHERE own.record_key = ? AND other.record_key <> own.record_key AND NOT other.link_unproven""",
-        [record_key]).fetchall())]
+        [record_key]).fetchall())]))
 
 
 def separate_cards(connection) -> set[str]:
