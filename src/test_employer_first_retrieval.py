@@ -726,7 +726,9 @@ def _replay_postings(monkeypatch, job, postings, *, provider):
         return resolver.resolve_from_candidates(job, client, candidates, "ats")
 
 
-def test_p2_floqast_rejects_design_but_unknown_country_stays_ambiguous(monkeypatch):
+def test_p2_floqast_rejects_design_and_pune_and_keeps_san_jose(monkeypatch):
+    # Until December 23, 2026 "Pune" alone was an unknown country and made the result
+    # ambiguous. A US alert never matches a posting outside the US (user decision).
     job = _order_job("FloQast", title="Senior Data Engineer", location="San Jose, CA")
     urls = [f"https://jobs.lever.co/example/00000000-0000-0000-0000-{n:012d}" for n in range(3)]
     postings = dict(zip(urls, [
@@ -735,11 +737,11 @@ def test_p2_floqast_rejects_design_but_unknown_country_stays_ambiguous(monkeypat
         ("Senior Design Engineer", "Los Angeles, California, Chicago, Illinois, Austin, Texas, New York City, NY, San Jose, California"),
     ]))
     result = _replay_postings(monkeypatch, job, postings, provider="lever")
-    assert result.status == resolver.OFFICIAL_AMBIGUOUS
-    assert result.description_result is None
+    assert result.status != resolver.OFFICIAL_AMBIGUOUS
+    assert result.description_result is not None and result.description_result.final_url == urls[1]
     traces = {row["url"]: row for row in job["candidate_validation_trace"]}
     assert "primary occupation mismatch" in traces[urls[2]]["reason"]
-    assert traces[urls[0]]["accepted"] is True
+    assert traces[urls[0]]["accepted"] is False and "location mismatch" in traces[urls[0]]["reason"]
     assert traces[urls[1]]["accepted"] is True
 
 

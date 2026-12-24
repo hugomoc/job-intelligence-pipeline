@@ -38,6 +38,8 @@ class OfficialJobCandidate:
     location: str | None = None
     job_id: str | None = None
     employer_provenance: dict | None = None
+    # The board address was guessed from the company name, not published or known.
+    guessed_board: bool = False
 
 
 class ATSAdapter(Protocol):

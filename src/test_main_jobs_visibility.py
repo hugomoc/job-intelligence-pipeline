@@ -253,6 +253,8 @@ class P1bMatchedUnverifiedConsumerTests(unittest.TestCase):
 
         def body():
             seed()
+            with database.get_connection() as c:   # a guessed board needs a confirmed location
+                c.execute("UPDATE raw_jobs SET location = 'Remote, US' WHERE record_key IN ('gd-strong', 'gd-alias')")
             from src.score_jobs_ai import initialize_ai_tables
             initialize_ai_tables()  # the enrichment queue loader reads AI score tables
             employer_careers.CAREERS_CACHE.clear()

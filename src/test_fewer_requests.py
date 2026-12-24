@@ -15,7 +15,8 @@ import pytest
 from src.enrichment import ats, employer_careers, host_pauses
 from src.enrichment.host_pauses import RateLimitGuard
 from src.test_host_pauses import GREENHOUSE, LEVER, Web, greenhouse_pages, posting, publishes, world  # noqa: F401 (fixture)
-from src.test_p16_independent_budgets import attempt, new_job, seed
+from src.test_host_pauses import new_job  # "Remote, US": a guessed board needs a confirmed location
+from src.test_p16_independent_budgets import attempt, seed
 
 BOARD = f"https://{GREENHOUSE}/v1/boards/acmeanalytics1/jobs?content=true"
 

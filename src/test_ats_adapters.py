@@ -65,7 +65,7 @@ def analytics_job() -> dict:
         "source": "lensa",
         "title": "Senior Analytics Engineer",
         "company_name": "Seismic",
-        "location": "Remote",
+        "location": "Remote, US",  # a guessed board needs a confirmed location (December 23, 2026)
         "apply_url": "https://lensa.com/generic-alert",
     }
 
@@ -217,7 +217,8 @@ def test_icims_parses_listing_and_supports_dynamic_description_fallback() -> Non
             resolved_company="Seismic",
             # As the production browser extraction reports for JobPosting JSON-LD.
             resolved_company_source="jobposting_json_ld",
-            resolved_location="Remote",
+            resolved_location="Remote, US",
+            resolved_location_source="jobposting_json_ld",
         )
 
     ATS_DISCOVERY_CACHE.clear()

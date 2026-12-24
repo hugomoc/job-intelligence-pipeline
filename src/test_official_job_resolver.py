@@ -781,8 +781,9 @@ def p1b_guessed_tenant_routes(provider: str, post_html: str | None = None) -> di
 
 
 def p1b_job(**fields) -> dict:
+    # "Remote, US": a guessed board needs a confirmed location (December 23, 2026).
     return {"record_key": "p1b", "source": "linkedin", "title": P1B_TITLE, "company_name": P1B_COMPANY,
-            "location": "Remote", "apply_url": "https://www.linkedin.com/jobs/view/4400000001/", **fields}
+            "location": "Remote, US", "apply_url": "https://www.linkedin.com/jobs/view/4400000001/", **fields}
 
 
 def p1b_resolve(routes: dict, *, search_urls=(), **job_fields) -> tuple[OfficialJobResolutionResult, dict, list]:

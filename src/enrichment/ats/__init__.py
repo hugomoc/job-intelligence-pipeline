@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import replace
 
 import httpx
 
@@ -17,6 +18,7 @@ from src.enrichment.ats import (
     workable,
     workday,
 )
+from src.enrichment.guessed_boards import guessed_listing_rejected, is_guessed_board
 from src.enrichment.ats.base import (
     MAX_ATS_PAGES,
     MAX_ATS_RESULTS,
@@ -82,6 +84,8 @@ def discover_ats_candidates(
 
     if company_key == "|":
         return []
+    # Guessed boards are filtered by this job's location too.
+    company_key += "|" + " ".join(str(job.get("location") or "").casefold().split())
 
     cached = ATS_DISCOVERY_CACHE.get(company_key)
 
@@ -129,7 +133,22 @@ def discover_ats_candidates(
                 guard.optional(skipped)
                 job["skipped_guesses"] = tuple(sorted({*job.get("skipped_guesses", ()), *skipped}))
 
-        discovered.extend(adapter_candidates)
+        # A guessed board can be another company's with the same name: its listings must
+        # show this job's main title words, and a conflicting location drops them. The next
+        # boards are then asked, as when a board has no such job.
+        kept = []
+        for candidate in adapter_candidates:
+            if isinstance(candidate, OfficialJobCandidate) and is_guessed_board(
+                    job, candidate.url, getattr(adapter, "SOURCE", None)):
+                rejected = guessed_listing_rejected(job, candidate)
+                if rejected:
+                    job.setdefault("employer_discovery_trace", []).append(dict(
+                        reason="guessed_board_listing_rejected", platform=adapter.SOURCE,
+                        title=candidate.title, location=candidate.location, why=rejected))
+                    continue
+                candidate = replace(candidate, guessed_board=True)
+            kept.append(candidate)
+        discovered.extend(kept)
 
         if discovered:
             break

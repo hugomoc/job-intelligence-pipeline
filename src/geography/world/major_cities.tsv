@@ -1,0 +1,383 @@
+# Major cities outside the United States, for locations that name a city without a country.
+# name (lowercase, no accents)	ISO 3166-1 alpha-2 country
+# Names that are also principal cities of a US metropolitan area (Census CBSA titles) are ignored
+# at load time, so "Cambridge", "Birmingham" or "Vancouver" never count as foreign.
+tel aviv	IL
+tel aviv yafo	IL
+tel-aviv	IL
+jerusalem	IL
+haifa	IL
+herzliya	IL
+petah tikva	IL
+ramat gan	IL
+netanya	IL
+beer sheva	IL
+raanana	IL
+shenzhen	CN
+beijing	CN
+shanghai	CN
+guangzhou	CN
+hangzhou	CN
+chengdu	CN
+wuhan	CN
+nanjing	CN
+suzhou	CN
+xian	CN
+xi'an	CN
+tianjin	CN
+chongqing	CN
+dalian	CN
+qingdao	CN
+xiamen	CN
+dongguan	CN
+shenyang	CN
+hefei	CN
+changsha	CN
+zhuhai	CN
+hong kong	HK
+kowloon	HK
+macau	MO
+taipei	TW
+new taipei	TW
+hsinchu	TW
+taichung	TW
+kaohsiung	TW
+tokyo	JP
+osaka	JP
+yokohama	JP
+kyoto	JP
+nagoya	JP
+fukuoka	JP
+sapporo	JP
+kobe	JP
+seoul	KR
+busan	KR
+incheon	KR
+seongnam	KR
+pangyo	KR
+singapore	SG
+kuala lumpur	MY
+penang	MY
+johor bahru	MY
+cyberjaya	MY
+bangkok	TH
+chiang mai	TH
+jakarta	ID
+bandung	ID
+surabaya	ID
+manila	PH
+makati	PH
+taguig	PH
+quezon city	PH
+cebu	PH
+cebu city	PH
+pasig	PH
+ho chi minh city	VN
+hanoi	VN
+da nang	VN
+bengaluru	IN
+bangalore	IN
+mumbai	IN
+new delhi	IN
+delhi	IN
+hyderabad	IN
+chennai	IN
+pune	IN
+kolkata	IN
+gurgaon	IN
+gurugram	IN
+noida	IN
+ahmedabad	IN
+jaipur	IN
+kochi	IN
+coimbatore	IN
+thiruvananthapuram	IN
+trivandrum	IN
+indore	IN
+chandigarh	IN
+mysore	IN
+mysuru	IN
+nagpur	IN
+lucknow	IN
+karachi	PK
+lahore	PK
+islamabad	PK
+dhaka	BD
+colombo	LK
+kathmandu	NP
+dubai	AE
+abu dhabi	AE
+sharjah	AE
+riyadh	SA
+jeddah	SA
+dammam	SA
+doha	QA
+kuwait city	KW
+manama	BH
+muscat	OM
+amman	JO
+beirut	LB
+cairo	EG
+alexandria egypt	EG
+istanbul	TR
+ankara	TR
+izmir	TR
+tehran	IR
+london	GB
+manchester uk	GB
+edinburgh	GB
+glasgow	GB
+bristol uk	GB
+leeds	GB
+liverpool	GB
+belfast	GB
+cardiff	GB
+sheffield	GB
+nottingham	GB
+newcastle upon tyne	GB
+reading uk	GB
+oxford uk	GB
+milton keynes	GB
+brighton	GB
+southampton	GB
+leicester	GB
+coventry	GB
+aberdeen uk	GB
+dublin	IE
+cork	IE
+galway	IE
+limerick	IE
+paris	FR
+lyon	FR
+marseille	FR
+toulouse	FR
+nice	FR
+nantes	FR
+bordeaux	FR
+lille	FR
+strasbourg	FR
+montpellier	FR
+rennes	FR
+grenoble	FR
+sophia antipolis	FR
+berlin	DE
+munich	DE
+munchen	DE
+hamburg	DE
+frankfurt	DE
+frankfurt am main	DE
+cologne	DE
+koln	DE
+dusseldorf	DE
+stuttgart	DE
+leipzig	DE
+dresden	DE
+nuremberg	DE
+nurnberg	DE
+hanover	DE
+hannover	DE
+bonn	DE
+karlsruhe	DE
+mannheim	DE
+heidelberg	DE
+essen	DE
+dortmund	DE
+bremen	DE
+amsterdam	NL
+rotterdam	NL
+the hague	NL
+den haag	NL
+utrecht	NL
+eindhoven	NL
+groningen	NL
+delft	NL
+brussels	BE
+bruxelles	BE
+antwerp	BE
+ghent	BE
+leuven	BE
+luxembourg	LU
+zurich	CH
+geneva	CH
+basel	CH
+bern	CH
+lausanne	CH
+zug	CH
+vienna	AT
+wien	AT
+graz	AT
+linz	AT
+madrid	ES
+barcelona	ES
+valencia spain	ES
+seville	ES
+sevilla	ES
+malaga	ES
+bilbao	ES
+zaragoza	ES
+lisbon	PT
+lisboa	PT
+porto	PT
+braga	PT
+rome	IT
+roma	IT
+milan	IT
+milano	IT
+turin	IT
+torino	IT
+naples	IT
+bologna	IT
+florence italy	IT
+genoa	IT
+stockholm	SE
+gothenburg	SE
+goteborg	SE
+malmo	SE
+uppsala	SE
+oslo	NO
+bergen	NO
+trondheim	NO
+copenhagen	DK
+aarhus	DK
+helsinki	FI
+espoo	FI
+tampere	FI
+oulu	FI
+reykjavik	IS
+warsaw	PL
+krakow	PL
+wroclaw	PL
+gdansk	PL
+poznan	PL
+lodz	PL
+katowice	PL
+prague	CZ
+praha	CZ
+brno	CZ
+budapest	HU
+bucharest	RO
+cluj napoca	RO
+cluj-napoca	RO
+iasi	RO
+timisoara	RO
+sofia	BG
+plovdiv	BG
+belgrade	RS
+novi sad	RS
+zagreb	HR
+ljubljana	SI
+bratislava	SK
+kyiv	UA
+kiev	UA
+lviv	UA
+kharkiv	UA
+dnipro	UA
+odesa	UA
+odessa ukraine	UA
+minsk	BY
+vilnius	LT
+kaunas	LT
+riga	LV
+tallinn	EE
+tartu	EE
+athens greece	GR
+thessaloniki	GR
+nicosia	CY
+limassol	CY
+valletta	MT
+moscow	RU
+saint petersburg russia	RU
+tbilisi	GE
+yerevan	AM
+baku	AZ
+almaty	KZ
+astana	KZ
+tashkent	UZ
+toronto	CA
+montreal	CA
+ottawa	CA
+calgary	CA
+edmonton	CA
+mississauga	CA
+winnipeg	CA
+quebec city	CA
+halifax	CA
+kitchener	CA
+markham	CA
+burnaby	CA
+surrey bc	CA
+brampton	CA
+saskatoon	CA
+regina	CA
+mexico city	MX
+ciudad de mexico	MX
+guadalajara	MX
+monterrey	MX
+tijuana	MX
+puebla	MX
+queretaro	MX
+merida	MX
+cancun	MX
+leon mexico	MX
+sao paulo	BR
+rio de janeiro	BR
+belo horizonte	BR
+brasilia	BR
+curitiba	BR
+porto alegre	BR
+recife	BR
+florianopolis	BR
+campinas	BR
+fortaleza	BR
+salvador brazil	BR
+buenos aires	AR
+cordoba argentina	AR
+rosario	AR
+mendoza	AR
+santiago chile	CL
+lima	PE
+bogota	CO
+medellin	CO
+cali	CO
+barranquilla	CO
+quito	EC
+guayaquil	EC
+caracas	VE
+montevideo	UY
+asuncion	PY
+la paz	BO
+san jose costa rica	CR
+panama city panama	PA
+guatemala city	GT
+san salvador	SV
+tegucigalpa	HN
+managua	NI
+santo domingo	DO
+kingston jamaica	JM
+havana	CU
+johannesburg	ZA
+cape town	ZA
+durban	ZA
+pretoria	ZA
+lagos	NG
+abuja	NG
+nairobi	KE
+accra	GH
+kigali	RW
+addis ababa	ET
+casablanca	MA
+rabat	MA
+tunis	TN
+algiers	DZ
+kampala	UG
+dar es salaam	TZ
+sydney	AU
+melbourne australia	AU
+brisbane	AU
+perth	AU
+adelaide	AU
+canberra	AU
+gold coast	AU
+auckland	NZ
+wellington	NZ
+christchurch	NZ

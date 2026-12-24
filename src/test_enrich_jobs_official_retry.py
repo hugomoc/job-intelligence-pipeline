@@ -2477,6 +2477,7 @@ def p1b_assert_no_official_trust(attempt: dict, label: str) -> None:
 def test_p1b_guessed_tenant_saves_matched_description_without_official_trust() -> None:
     def scenario() -> None:
         insert_raw_job("p1b-guessed", source="linkedin", title=P1B_TITLE, company_name=P1B_COMPANY,
+                       location="Remote, US",  # a guessed board needs a confirmed location
                        apply_url="https://www.linkedin.com/jobs/view/4400000001/")
         summary = p1b_run_batch(["p1b-guessed"], p1b_guessed_routes())
         attempt = p1b_attempt("p1b-guessed")

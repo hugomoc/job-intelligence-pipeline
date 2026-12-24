@@ -64,10 +64,12 @@ FULL_JD = (
     "across product, finance and operations. Benefits: remote work within the United States, health "
     "coverage, retirement matching and a learning budget for courses every year. "
 ) * 2
+# A guessed job board needs a confirmed location: remote in the same country (December 23, 2026).
+REMOTE_US = "Remote, US"
 PARTIAL_JD = " ".join(["Acme builds modern data products for customers across many regions today."] * 5)
 
 
-def page(title=TITLE, company=COMPANY, location="Remote", description=FULL_JD, req=None, extra=""):
+def page(title=TITLE, company=COMPANY, location=REMOTE_US, description=FULL_JD, req=None, extra=""):
     node = {"@context": "https://schema.org", "@type": "JobPosting", "title": title, "description": description,
             "hiringOrganization": {"@type": "Organization", "name": company},
             "jobLocation": {"@type": "Place", "address": {"addressLocality": location}}}
@@ -94,7 +96,7 @@ def careers_pages(posting=None):
 
 def ats_pages(posting=None, title=TITLE):
     return {ATS_API: {"jobs": [{"id": 101, "title": title, "absolute_url": ATS_POST,
-                                "location": {"name": "Remote"}}]},
+                                "location": {"name": REMOTE_US}}]},
             ATS_POST: posting or page()}
 
 
@@ -182,7 +184,7 @@ def clear_caches():
 
 
 def alert_job(url=ALERT, n=1, **extra):
-    fields = dict(source="jobfeed", company=COMPANY)
+    fields = dict(source="jobfeed", company=COMPANY, location=REMOTE_US)
     fields.update(extra)
     return new_job(n, apply_url=url, **fields)
 
@@ -583,7 +585,7 @@ def test_n_wrong_posting_found_by_search_is_rejected_then_the_alert_is_last(monk
 def test_n_ambiguous_ats_postings_are_searched_before_the_alert_and_stay_unresolved(monkeypatch):
     """Search repeating one of two equal ATS postings must not break the tie."""
     other = "https://job-boards.greenhouse.io/acmeanalytics/jobs/102"
-    listing = {"jobs": [{"id": n, "title": TITLE, "absolute_url": url, "location": {"name": "Remote"}}
+    listing = {"jobs": [{"id": n, "title": TITLE, "absolute_url": url, "location": {"name": REMOTE_US}}
                         for n, url in ((101, ATS_POST), (102, other))]}
     world = World({ATS_API: listing, ATS_POST: page(), other: page(description=FULL_JD + " Second opening."),
                    ALERT: page()}, hits=[ATS_POST])
@@ -865,7 +867,7 @@ def store_description(record_key="job1"):
 
 def ambiguous_ats_pages():
     other = "https://job-boards.greenhouse.io/acmeanalytics/jobs/102"
-    listing = {"jobs": [{"id": n, "title": TITLE, "absolute_url": url, "location": {"name": "Remote"}}
+    listing = {"jobs": [{"id": n, "title": TITLE, "absolute_url": url, "location": {"name": REMOTE_US}}
                         for n, url in ((101, ATS_POST), (102, other))]}
     return {ATS_API: listing, ATS_POST: page(), other: page(description=FULL_JD + " Second opening.")}
 
