@@ -585,6 +585,16 @@ def site_uses_first_words(names, expected, host):
             and any(words[:len(name.split())] == name.split() for name in names))
 
 
+def stated_address(value, opened_url):
+    """The full address behind a path such as "/" or "/about", which means the opened site.
+
+    Anything else is returned as it is: "//other.com" names a host, and so may "www.other.com".
+    """
+    if isinstance(value, str) and re.match(r'/(?![/\\])', value):
+        return urljoin(opened_url, value)
+    return value
+
+
 def corporate_brand_evidence(html, company, url, encodings=('A_jsonld', 'A_microdata', 'A_rdfa')):
     """(failure_reason, evidence) for structured corporate identity of ``url``'s host.
 
@@ -608,6 +618,7 @@ def corporate_brand_evidence(html, company, url, encodings=('A_jsonld', 'A_micro
     bound_others = []
     for node, declared_url, encoding, claim_key in claims:
         organizations = True
+        declared_url = stated_address(declared_url, url)
         bound = (isinstance(declared_url, str) and public_https_url(declared_url)
                  and _corporate_host(declared_url) == host)
         identity = {normalize_company_name(str(node.get(p) or '')) for p in ('name', 'legalName')} - {''}

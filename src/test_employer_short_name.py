@@ -66,10 +66,12 @@ def outcomes(job):
     return [(event.get("reason"), event.get("detail")) for event in job["employer_discovery_trace"] if event.get("reason")]
 
 
-def reason(name, company, url):
+def reason(name, company, opened, *stated):
+    """Why the opened page is rejected; it states its own full address unless told otherwise."""
     return careers.corporate_brand_failure_reason(
-        '<script type="application/ld+json">' + json.dumps({"@type": "Organization", "name": name, "url": url})
-        + "</script>", company, url)
+        '<script type="application/ld+json">'
+        + json.dumps({"@type": "Organization", "name": name, "url": stated[0] if stated else opened})
+        + "</script>", company, opened)
 
 
 def test_the_harris_posting_is_found_on_the_employers_own_board(monkeypatch):
@@ -162,3 +164,34 @@ def test_a_full_name_keeps_the_aliases_it_had():
     html = page("harris_home.html").replace('"name": "Harris"', '"name": "Harris Computer", "alternateName": "Harris"')
     failure, evidence = careers.corporate_brand_evidence(html, "Harris Computer", HARRIS)
     assert failure is None and "harris" in {alias["key"] for alias in evidence["organization_aliases"]}
+
+
+@pytest.mark.parametrize("address, failure", [
+    ("/", None),
+    ("/about", None),
+    (HARRIS, None),
+    ("//other.com", "organization_host_mismatch"),
+    ("//www.harriscomputer.com/", "organization_host_mismatch"),    # "//" never counts, whatever host follows
+    ("/\\other.com", "organization_host_mismatch"),                 # browsers read this as "//other.com"
+    ("https://other.com/", "organization_host_mismatch"),
+    ("www.other.com", "organization_host_mismatch"),                # a host without its scheme is not a path
+    ("", "organization_host_mismatch"),
+    (None, "organization_host_mismatch"),
+])
+@pytest.mark.parametrize("name", ["Harris", "Harris Computer"])
+def test_the_address_a_site_states_is_read_from_the_opened_page(name, address, failure):
+    assert reason(name, "Harris Computer", HARRIS, address) == failure
+
+
+@pytest.mark.parametrize("address", ["/", "/about", "//other.com", ""])
+def test_l3harris_stays_rejected_whatever_address_it_states(address):
+    assert reason("L3Harris", "Harris Computer", L3HARRIS, address) == "organization_name_mismatch"
+    assert reason("L3Harris", "Harris Computer", HARRIS, address) == "organization_name_mismatch"
+    assert reason("L3Harris", "L3Harris Technologies", L3HARRIS, address) == "organization_name_mismatch"
+
+
+def test_another_organization_stating_a_path_is_a_conflict():
+    other = '<script type="application/ld+json">' + json.dumps(
+        {"@type": "Organization", "name": "Alder & Flint", "url": "/"}) + "</script>"
+    assert careers.corporate_brand_failure_reason(
+        page("harris_home.html") + other, "Harris Computer", HARRIS) == "organization_conflict"
