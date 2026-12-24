@@ -794,31 +794,68 @@ _ON_SITE_ONLY = re.compile(
     r"|\bthis\s+(?:role|position|job)\s+is\s+(?:an?\s+)?(?:fully\s+)?on[- ]?site\b", re.I)
 
 
-_REMOTE_WORK = re.compile(
-    r"\b(?:telecommut\w*|telework\w*|work(?:ing)?\s+from\s+(?:home|anywhere|any\s+location))\b", re.I)
-# Not remote: "Telecommuting not available", "occasional telework", hybrid days, or a benefit.
-_NOT_REMOTE_WORK = re.compile(
-    r"\b(?:not|no|unavailable|ineligible|cannot|occasional(?:ly)?|hybrid|partial(?:ly)?|some\s+days|"
-    r"\d+\s+days?|days?\s+(?:a|per)\s+week|stipend|allowance|reimburse\w*|equipment|perks?)\b", re.I)
-_REMOTE_SCOPE = re.compile(r"\b(?:in|within|across)\s+(?:the\s+)?(?P<place>.{2,60})", re.I)
+# Remote work stated in a role's text (user decisions, December 23, 2026). Two levels:
+# STRONG: the role can be done from any location or anywhere in the US, or the role itself is
+#   fully remote. Only STRONG can set aside a different US city or state, or make a job remote.
+# WEAK: every other mention (options, permitted, eligible, flexible, stipends, some days, as
+#   needed, a number of days or weeks, other people's work). A sentence that also offers office
+#   or hybrid work is WEAK.
+_US_DOTS = re.compile(r"\bU\.\s?S\b\.?(?:\s?A\b\.?)?")
+_REMOTE_WORDS = r"(?:remote(?:ly)?|telecommut\w*|telework\w*|work(?:ing)?[- ]from[- ](?:home|anywhere))"
+_US = r"(?:the\s+)?(?:US|USA|United\s+States(?:\s+of\s+America)?)"
+_STRONG_ANYWHERE = re.compile(
+    rf"\b(?:work|telecommut\w*|telework\w*|remote(?:ly)?|live|reside|based)\b[^.]{{0,40}}?"
+    rf"\b(?:from|in|at)\s+(?:any\s+location|anywhere)\s+(?:in|within|across)\s+{_US}\b", re.I)
+_STRONG_FULLY = re.compile(
+    rf"\b(?:100\s*%|fully|entirely|completely|100\s+percent)\s+{_REMOTE_WORDS}\b"
+    rf"(?!\s+(?:company|team|organi[sz]ation|culture|workforce|environment|first|employer))"
+    rf"|\bthis\s+is\s+an?\s+(?:fully\s+|100\s*%\s+)?{_REMOTE_WORDS}\s+(?:position|role|job|opportunity)\b"
+    rf"|\bthis\s+(?:position|role|job)\s+is\s+(?:an?\s+)?(?:fully\s+|100\s*%\s+)?{_REMOTE_WORDS}"
+    rf"(?:\s+(?:position|role|job))?\s*(?:$|[,(]|\band\b|\bwithin\b|\bin\b)", re.I)
+_WEAK = re.compile(
+    r"\b(?:options?|permitted|eligib\w*|flexib\w*|stipends?|allowances?|reimburse\w*|as\s+needed"
+    r"|some\s+(?:week)?days|weekdays?|(?:\d+|one|two|three|four|five|six)\s+(?:days?|weeks?)"
+    r"|weeks?\s+(?:a|per)\s+year|days?\s+(?:a|per)\s+week|customers?|clients?|users?"
+    r"|office|hybrid|on[- ]?site|in[- ]person|not|cannot|can't|isn't|unavailable|ineligible)\b", re.I)
+
+
+def remote_work_level(sentence) -> str | None:
+    """'strong', 'weak' or None (no mention of remote work) for one sentence."""
+    text = re.sub(_US_DOTS, "US", str(sentence or ""))
+    strong = _STRONG_ANYWHERE.search(text) or _STRONG_FULLY.search(text)
+    if strong and not _WEAK.search(text):
+        return "strong"
+    if strong or re.search(rf"\b{_REMOTE_WORDS}\b", text, re.I):
+        return "weak"
+    return None
+
+
+def _sentences(description):
+    text = re.sub(_US_DOTS, "US", str(description or ""))
+    # A period ends a sentence unless it sits between two digits ("3.5 years").
+    return [part for part in re.split(r"[!?;\n]+|(?<!\d)\.|\.(?!\d)|:\s", text) if part.strip()]
 
 
 def remote_work_statement(description) -> set[str] | None:
-    """Countries a statement that this role can be done remotely names; empty when it names none;
-    None when the text makes no such statement.
+    """Countries a STRONG statement that this role is remote names; empty when it names none;
+    None when the text has no STRONG statement. WEAK mentions never count.
 
     "Telecommuting Optional - May work from any location in the U.S." is remote in the US. An
     address the role "reports to" beside it is the reporting office, not where the work is.
     """
-    text = re.sub(r"\bU\.\s?S\.(?:\s?A\.)?", "US", str(description or ""))
     found = None
-    for segment in re.split(r"[.!?;\n]+", text):
-        if not _REMOTE_WORK.search(segment) or _NOT_REMOTE_WORK.search(segment):
+    for sentence in _sentences(description):
+        if remote_work_level(sentence) != "strong":
             continue
         found = set() if found is None else found
-        for match in _REMOTE_SCOPE.finditer(segment):
+        if re.search(rf"\b(?:in|within|across)\s+{_US}\b", sentence, re.I):
+            found.add("US")
+        for match in _REMOTE_SCOPE.finditer(sentence):
             found |= _statement_countries(match["place"])
     return found
+
+
+_REMOTE_SCOPE = re.compile(r"\b(?:in|within|across)\s+(?:the\s+)?(?P<place>.{2,60})", re.I)
 
 
 def _remote_in_us_by_text(location, description) -> bool:

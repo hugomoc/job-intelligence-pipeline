@@ -458,21 +458,46 @@ def test_cincinnati_childrens_alert_text_is_remote_in_the_us():
                    company="Cincinnati Children's", alert_description=CCHMC, **other_page) is None
 
 
-@pytest.mark.parametrize("statement", [
-    "This position allows telecommuting.", "Employees may telecommute.", "Telework eligible.",
-    "You may work from any location in the U.S.", "You can work from anywhere in the US.",
-    "This role is work from home.",
-])
-def test_remote_work_phrases_make_a_posting_remote_in_the_us(statement):
+STRONG = [
+    # Cincinnati Children's, Manulife, St. Jude (user's examples).
+    "Telecommuting Optional - May work from any location in the U.S. subject to the remote work policy.",
+    "This role offers fully remote work from any location in the United States.",
+    "You may telecommute from anywhere in U.S.",
+    "100% telecommute.",
+    "This is a work from home position.",
+    "This position is fully remote.",
+    "Fully remote, no equipment needed.",          # "No equipment needed" does not cancel it
+]
+WEAK = [
+    "Stipends to support your work from home needs.",                       # Faire
+    "Flexible work from home or in office.",                                # Metriport
+    "Telecommuting Options: Yes.",                                          # GDIT, Peraton
+    "Telecommuting permitted.",                                             # Snowflake
+    "Flexible work from home options available.",                           # Softthink
+    "Telework eligible.", "A home office stipend for remote work.",
+    "Work from home some weekdays.", "Remote work as needed.", "Work from home two days a week.",
+    "Work from anywhere 4 weeks a year.", "We help our customers work from anywhere in the US.",
+    "Fully remote or hybrid from our Austin office.",                       # also offers office or hybrid
+    "Employees may telecommute.", "This position allows telecommuting.",
+    "Telecommuting not available.", "Occasional telework is allowed.", "We are a fully remote company.",
+]
+
+
+@pytest.mark.parametrize("statement", STRONG)
+def test_strong_remote_statement_sets_aside_a_different_us_city(statement):
+    from src.enrichment.job_identity import remote_work_level
+    assert remote_work_level(statement) == "strong"
     assert _decide("Senior Data Engineer", "Seattle, WA", "Austin, TX", description=TEXT + " " + statement) is not None
 
 
-@pytest.mark.parametrize("statement", [
-    "Telecommuting not available.", "Occasional telework is allowed.", "Telework 2 days per week.",
-    "We offer a work from home stipend.", "Reports to 3333 Burnet Avenue, Cincinnati, Ohio 45229.",
-])
-def test_statements_that_are_not_remote_work(statement):
+@pytest.mark.parametrize("statement", WEAK + ["Reports to 3333 Burnet Avenue, Cincinnati, Ohio 45229."])
+def test_weak_remote_mentions_never_set_aside_a_city_or_make_a_job_remote(statement):
+    from src.enrichment.job_identity import remote_work_level, remote_work_statement
+    assert remote_work_level(statement) != "strong"
+    assert remote_work_statement(TEXT + " " + statement) is None
     assert _decide("Senior Data Engineer", "Seattle, WA", "Austin, TX", description=TEXT + " " + statement) is None
+    assert _decide("Senior Data Engineer", "Seattle, WA", "Austin, TX", description=TEXT + " " + statement,
+                   guessed=False) is None
 
 
 def test_remote_work_text_never_moves_a_posting_abroad_into_the_us():
