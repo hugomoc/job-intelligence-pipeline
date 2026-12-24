@@ -33,6 +33,7 @@ from src.database import (
 )
 from src.job_title_filter import FILTERED_OUT, classify_scoring_title
 from src.residency_eligibility import INELIGIBLE, configured_residency, job_residency
+from src.score_labels import current_label
 from src.resume.extractor import (
     ResumeExtractionError,
     extract_resume_file,
@@ -413,7 +414,10 @@ def load_cached_job_score(
             in cursor.description
         ]
 
-    return dict(zip(columns, row))
+    score = dict(zip(columns, row))
+    score["recommendation"] = current_label(
+        score["overall_score"], score["recommendation"], score["risk_factors"])
+    return score
 
 
 def save_job_score(

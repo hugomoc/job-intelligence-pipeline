@@ -93,7 +93,7 @@ def test_review_at_50_or_higher_is_recommended() -> None:
     assert classify_job_review_bucket(job) == REVIEW_BUCKET_RECOMMENDED
 
 
-def test_skip_above_60_with_medium_confidence_stays_recommended() -> None:
+def test_skip_above_60_with_medium_confidence_is_low_fit() -> None:
     job = complete_ai_job(
         ai_score=61,
         recommendation="skip",
@@ -101,7 +101,7 @@ def test_skip_above_60_with_medium_confidence_stays_recommended() -> None:
         fit_priority_label="Low",
     )
 
-    assert classify_job_review_bucket(job) == REVIEW_BUCKET_RECOMMENDED
+    assert classify_job_review_bucket(job) == REVIEW_BUCKET_LOW_FIT
 
 
 def test_awaiting_enrichment_without_score_needs_review() -> None:
@@ -199,7 +199,7 @@ def main() -> None:
     test_high_confidence_skip_below_50_is_low_fit()
     test_consider_at_50_or_higher_is_recommended()
     test_review_at_50_or_higher_is_recommended()
-    test_skip_above_60_with_medium_confidence_stays_recommended()
+    test_skip_above_60_with_medium_confidence_is_low_fit()
     test_awaiting_enrichment_without_score_needs_review()
     test_full_jd_without_score_needs_review()
     test_applied_low_fit_job_remains_visible_in_recommended_view()

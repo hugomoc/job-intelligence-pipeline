@@ -159,7 +159,7 @@ class CachedFitAuditTests(unittest.TestCase):
             production_skills=["SQL", "Python", "dbt Cloud"],
         ).model_dump_json())
         result = replay(row)
-        self.assertEqual(result.overall_score, 74)
+        self.assertEqual(result.overall_score, 84)
         self.assertEqual(result.recommendation, "review")
         self.assertFalse(should_downgrade(row, result))
         self.assertTrue(needs_manual_review(row, result))

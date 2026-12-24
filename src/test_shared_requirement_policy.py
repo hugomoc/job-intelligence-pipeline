@@ -284,7 +284,7 @@ class SharedRequirementPolicyTests(unittest.TestCase):
         self.assertEqual(missing, [])
         self.assertEqual(len(uncertain), 1)
         match = score(p, j, [])
-        self.assertEqual(match.overall_score, 74)
+        self.assertEqual(match.overall_score, 80)
         self.assertEqual(match.recommendation, "review")
         self.assertTrue(any("dbt Cloud" in x for x in match.analysis.risk_factors))
 

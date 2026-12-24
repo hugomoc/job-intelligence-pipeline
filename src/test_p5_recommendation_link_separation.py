@@ -180,9 +180,9 @@ class DescriptionIntegrityTests(unittest.TestCase):
 
 class FitRecommendationUnchangedTests(unittest.TestCase):
     def test_review_is_not_promoted(self):
-        review = apply_job(recommendation="review", ai_score=72, confidence="medium")
+        review = apply_job(recommendation="review", ai_score=78, confidence="medium")
         self.assertEqual(bucket(review), REVIEW_BUCKET_NEEDS_REVIEW)
-        self.assertEqual(bucket(checked(verified(recommendation="review", ai_score=72), "ACTIVE")),
+        self.assertEqual(bucket(checked(verified(recommendation="review", ai_score=78), "ACTIVE")),
                          REVIEW_BUCKET_RECOMMENDED)
         self.assertEqual(effective_recommendation(review), "review")
         self.assertEqual(review["recommendation"], "review")
@@ -190,9 +190,11 @@ class FitRecommendationUnchangedTests(unittest.TestCase):
     def test_skip_is_not_promoted(self):
         self.assertEqual(bucket(apply_job(recommendation="skip", ai_score=30)), REVIEW_BUCKET_LOW_FIT)
         self.assertEqual(bucket(apply_job(recommendation="skip", ai_score=55, confidence="high")), REVIEW_BUCKET_LOW_FIT)
-        # A SKIP with a high score was never Recommended without an ACTIVE check.
+        # At any score and confidence (December 24, 2026), also with an ACTIVE check.
         high = apply_job(recommendation="skip", ai_score=65, confidence="medium")
-        self.assertEqual(bucket(high), REVIEW_BUCKET_NEEDS_REVIEW)
+        self.assertEqual(bucket(high), REVIEW_BUCKET_LOW_FIT)
+        self.assertEqual(bucket(checked(verified(recommendation="skip", ai_score=65, confidence="medium"), "ACTIVE")),
+                         REVIEW_BUCKET_LOW_FIT)
         self.assertEqual(effective_recommendation(high), "skip")
 
     def test_unscored_job_with_full_description_still_needs_review(self):
@@ -295,7 +297,7 @@ class CountsAndFiltersTests(unittest.TestCase):
                  record_key="matched"),
             dict(apply_job(), record_key="source"),
             dict(apply_job(apply_url=""), record_key="manual"),
-            dict(apply_job(recommendation="review", ai_score=72), record_key="review"),
+            dict(apply_job(recommendation="review", ai_score=78), record_key="review"),
             dict(apply_job(enrichment_status="resolution_rejected"), record_key="rejected"),
             dict(checked(verified(), "INACTIVE"), record_key="closed"),
             dict(apply_job(recommendation="skip", ai_score=30), record_key="skip"),
@@ -334,7 +336,7 @@ class RefreshMetricTests(unittest.TestCase):
                 raise httpx.ConnectError("offline test client", request=httpx.Request("GET", url))
 
         jobs = [dict(verified(), record_key="apply"),
-                dict(verified(recommendation="review", ai_score=72, official_job_url=OFFICIAL.replace("123", "456"),
+                dict(verified(recommendation="review", ai_score=78, official_job_url=OFFICIAL.replace("123", "456"),
                               verified_posting_key="greenhouse:456"), record_key="review")]
         with duckdb.connect(":memory:") as connection:
             metrics = refresh(jobs, connection, Offline(), CONFIG, NOW)

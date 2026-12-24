@@ -7,7 +7,7 @@ select
     resume_hash,
     record_key,
     overall_score,
-    recommendation,
+    {{ current_recommendation('overall_score', 'recommendation', 'risk_factors') }} as recommendation,
     title_fit,
     skills_fit,
     experience_fit,

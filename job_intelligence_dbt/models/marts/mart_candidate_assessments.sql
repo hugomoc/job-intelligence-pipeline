@@ -10,7 +10,11 @@ select
     a.record_key,
     a.resume_hash,
     cast(json_extract_string(a.payload_json, '$.overall_score') as integer) as ai_score,
-    json_extract_string(a.payload_json, '$.recommendation') as recommendation,
+    {{ current_recommendation(
+        "cast(json_extract_string(a.payload_json, '$.overall_score') as integer)",
+        "json_extract_string(a.payload_json, '$.recommendation')",
+        "json_extract_string(a.payload_json, '$.risk_factors')"
+    ) }} as recommendation,
     json_extract_string(a.payload_json, '$.model_name') as ai_model_name,
     json_extract_string(a.payload_json, '$.prompt_version') as ai_prompt_version,
     a.completed_at as ai_scored_at,
