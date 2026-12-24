@@ -40,6 +40,21 @@ that list. Verified-inherited statuses are not blindly subtracted because the
 existing candidate count uses exact persisted scopes. Cached score counts stay
 unchanged. The legacy NEW restoration path recounts sidebar eligibility only.
 
+What one load reads several times is read once (December 2026):
+
+- `database.database_kept_open()` opens the file once for a block that only reads. Results
+  given to `kept` (posting links, identities, saved assessments, closed states) serve
+  until the database file or its WAL changes, so any committed write by any program drops
+  them. `while_unchanged` does the same for the reads of every click: a filter, search or
+  page change does not open the file.
+- Answers that depend only on their input (is this description complete, where is the work,
+  does this card fit this resume) are kept by a digest of that input in `src/text_results.py`,
+  and saved in one local file outside the database: `~/.local/state/job-intelligence/`
+  `description-readings.json`, or beside a database named by `JOB_INTELLIGENCE_DB_PATH`. It
+  holds no description. Any change of a source file under `src` starts it from nothing, so the
+  first load after an update reads every description again. Deleting it is always safe.
+- The Jobs list is drawn before the data of the Repeats and Operations tabs is read.
+
 Operations accepts the current visible jobs and cached unscored count. Expensive
 raw/exact/enrichment SQL is session-cached per data/resume/threshold version;
 status-only revisions rederive dictionary counts. Review classification shares

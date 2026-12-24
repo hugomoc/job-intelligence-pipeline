@@ -13,6 +13,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
@@ -23,7 +24,7 @@ from src.ai.job_eligibility import (
     JobEligibilityDecision,
 )
 from src.ai.resume_matcher import MATCHER_PROMPT_VERSION
-from src.database import get_connection, initialize_database
+from src.database import fetch_rows, get_connection, initialize_database, kept, results_are_kept, table_exists
 from src.description_quality import (
     MINIMUM_FULL_DESCRIPTION_WORDS,
     assess_description_quality,
@@ -459,6 +460,9 @@ def build_posting_identity(
     )
 
 
+# Pure functions of one record's stored fields, asked for every record several times per page load.
+# The arguments are the key, so a changed link or ID is always read again.
+@lru_cache(maxsize=131072, typed=True)
 def exact_posting_identity(
     source: Any,
     source_job_id: Any,
@@ -552,6 +556,7 @@ def _source_url_locations(url, *, depth=0):
     return locations
 
 
+@lru_cache(maxsize=131072, typed=True)
 def association_source_identity(source, source_job_id, apply_url, record_key):
     """Use a native ID or a single supported specific locator within the source."""
     source = normalize_source_name(source)
@@ -573,7 +578,32 @@ def association_source_identity(source, source_job_id, apply_url, record_key):
 
 
 def _register_posting_associations(connection, *, has_attempts=True, materialize=False):
-    """Use one scoped identity graph for SQL readers and status writes."""
+    """Use one scoped identity graph for SQL readers and status writes.
+
+    As a view every query that names it builds the graph again. Loads that share one opened
+    database build it once and give each connection its own temporary table.
+    """
+    if materialize or not results_are_kept():
+        _create_posting_associations(connection, has_attempts=has_attempts, materialize=materialize)
+        return
+    created = []
+
+    def read():
+        _create_posting_associations(connection, has_attempts=has_attempts, materialize=True)
+        created.append(True)
+        return connection.execute("SELECT * FROM posting_associations").to_arrow_table()
+
+    associations = kept(("posting associations", has_attempts), read)
+    if created:
+        return
+    register_exact_posting_identity_function(connection)
+    connection.register("kept_posting_associations", associations)
+    connection.execute(
+        "CREATE OR REPLACE TEMP TABLE posting_associations AS SELECT * FROM kept_posting_associations")
+    connection.unregister("kept_posting_associations")
+
+
+def _create_posting_associations(connection, *, has_attempts, materialize):
     register_exact_posting_identity_function(connection)
     scope = """NULLIF(posting_association_scope(e.verified_posting_key, e.official_job_url,
                    e.verified_posting_key_source, e.verified_posting_key_trust, e.official_url_status), '')"""
@@ -766,6 +796,7 @@ def parse_requirement_matches(
     return rows[:10]
 
 
+@lru_cache(maxsize=65536)
 def parse_email_datetime(value: str | None) -> datetime | None:
     if not value:
         return None
@@ -1537,15 +1568,7 @@ def load_resume_profile_payload(
         initialize_database()
 
     with (nullcontext(snapshot) if snapshot is not None else get_connection()) as connection:
-        profile_table = connection.execute(
-            """
-            SELECT COUNT(*)
-            FROM information_schema.tables
-            WHERE table_name = 'resume_profiles'
-            """
-        ).fetchone()
-
-        if not profile_table or not profile_table[0]:
+        if not table_exists(connection, "resume_profiles"):
             return None
 
         result = connection.execute(
@@ -1828,9 +1851,7 @@ def save_job_eligibility_decision(
 
 def _pending_paid_search_by_posting(connection) -> dict:
     """Read-only; an absent table (older database or snapshot) means none pending."""
-    exists = connection.execute(
-        "SELECT count(*) FROM information_schema.tables WHERE table_name = 'pending_paid_search'").fetchone()[0]
-    if not exists:
+    if not table_exists(connection, "pending_paid_search"):
         return {}
     rows = connection.execute(
         """SELECT p.local_key, min(pending.pending_since), max(pending.last_deferred_at)
@@ -1894,7 +1915,8 @@ def load_all_jobs(
         _register_effective_application_status(connection)
         # P11 rows stay one per source posting; these fields say which job each belongs to.
         job_fields = JOB_COPY_FIELDS if job_groups.active(connection) else ()
-        cursor = connection.execute(
+        columns, rows = fetch_rows(
+            connection,
             """
             WITH raw_jobs_with_identity AS (
                 SELECT
@@ -2297,9 +2319,6 @@ def load_all_jobs(
                 MATCHER_PROMPT_VERSION,
             ],
         )
-
-        columns = [description[0] for description in cursor.description]
-        rows = cursor.fetchall()
         pending_by_posting = _pending_paid_search_by_posting(connection)
         gated_alerts = _gated_alert_urls(connection)
 
@@ -2729,10 +2748,7 @@ class ApplicationStatusChange:
 
 
 def _has_enrichment_attempts(connection):
-    return bool(connection.execute("""
-        SELECT count(*) FROM information_schema.tables
-        WHERE table_schema = 'main' AND table_name = 'job_enrichment_attempts'
-    """).fetchone()[0])
+    return table_exists(connection, "job_enrichment_attempts")
 
 
 def _register_effective_application_status(connection, *, include_posting_context=False,
@@ -2792,12 +2808,14 @@ def _register_effective_application_status(connection, *, include_posting_contex
         LEFT JOIN actions o USING(record_key)
         LEFT JOIN group_actions g ON g.application_status_group = m.application_status_group
         -- Pick one action before projecting its fields, including a NULL timestamp.
-        LEFT JOIN local_actions l ON l.local_key = m.local_key AND NOT g.conflict
+        -- The conditions on the other joined rows are part of the key (NULL joins nothing). Beside
+        -- it, DuckDB compares every record with every action.
+        LEFT JOIN local_actions l ON l.local_key = CASE WHEN NOT g.conflict AND o.record_key IS NULL
+                                                        THEN m.local_key END
                                   AND l.status IN ('applied', 'removed')
-                                  AND o.record_key IS NULL
-        LEFT JOIN group_actions v ON v.application_status_group = m.application_status_group AND NOT v.conflict
-                                  AND v.status IN ('applied', 'removed')
-                                  AND o.record_key IS NULL AND l.record_key IS NULL
+        LEFT JOIN group_actions v ON v.application_status_group = CASE WHEN o.record_key IS NULL AND l.record_key IS NULL
+                                                                       THEN m.application_status_group END
+                                  AND NOT v.conflict AND v.status IN ('applied', 'removed')
     """.format(posting_context=posting_context, associations=associations, view=view,
                application_status=application_status, raw_jobs=raw_jobs))
     if by_job:
@@ -2828,9 +2846,8 @@ def _effective_status_rows(connection, record_keys=None, *, changed_record_key=N
     else:
         sql = "SELECT * FROM effective_application_status"
         args = []
-    cursor = connection.execute(sql, args)
-    fields = [column[0] for column in cursor.description]
-    return [dict(zip(fields, row)) for row in cursor.fetchall()]
+    fields, rows = fetch_rows(connection, sql, args)
+    return [dict(zip(fields, row)) for row in rows]
 
 
 def _status_snapshot_change(connection, record_keys, exact_key, jobs):
@@ -3068,7 +3085,7 @@ def undo_bulk_removal(
 
 def automatic_statuses(connection, record_keys=None):
     """Read effective status with the same exact and scoped groups as display."""
-    if not connection.execute("SELECT count(*) FROM information_schema.tables WHERE table_schema='main' AND table_name='application_status'").fetchone()[0]:
+    if not table_exists(connection, "application_status"):
         return {}
     has_attempts = _has_enrichment_attempts(connection)
     _register_posting_associations(connection, has_attempts=has_attempts)

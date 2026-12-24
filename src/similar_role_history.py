@@ -5,13 +5,16 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 import re
 import unicodedata
 from urllib.parse import urlsplit
 
 from src.description_quality import assess_description_quality
 from src.enrichment.job_identity import US_REGIONS
+from src.database import fetch_rows
 from src.residency_eligibility import configured_residency, evaluate_residency
+from src.text_results import TextResults, digest
 from src.verified_posting_identity import employer_posting_path_id
 
 HISTORY_WINDOW = timedelta(days=180)
@@ -111,6 +114,7 @@ def _utc(value):
     return value.astimezone(timezone.utc) if value is not None and value.utcoffset() is not None else None
 
 
+@lru_cache(maxsize=65536)
 def _alert_time(value):
     try:
         return _utc(parsedate_to_datetime(value)) if value else None
@@ -155,7 +159,7 @@ def read_history_records(connection):
         if has_attempts else "NULL, NULL"
     )
     attempts = "LEFT JOIN job_enrichment_attempts e USING (record_key)" if has_attempts else ""
-    cursor = connection.execute(f"""
+    _, rows = fetch_rows(connection, f"""
         SELECT r.record_key, s.application_status_group, p.source_key,
                p.conflicting_posting_identity, s.application_status_conflict,
                r.company_name, r.title, r.location, r.description, r.discovered_at, r.email_date,
@@ -165,8 +169,8 @@ def read_history_records(connection):
         JOIN effective_application_status s USING (record_key)
         LEFT JOIN application_status a USING (record_key)
         {attempts}
-    """)
-    return [PostingObservation(*row) for row in cursor.fetchall()]
+    """, dates=("discovered_at", "updated_at"))
+    return [PostingObservation(*row) for row in rows]
 
 
 @dataclass(frozen=True)
@@ -183,6 +187,17 @@ class PostingGroup:
     locations: frozenset[str]
 
 
+_requisitions = TextResults("requisitions", list, tuple)
+
+
+def _described_requisitions(description) -> tuple:
+    if not description:
+        return ()
+    return _requisitions.get(digest(description), lambda: tuple(sorted(
+        {match[1].casefold() for match in _DESCRIPTION_REQ.finditer(description)
+         if any(char.isdecimal() for char in match[1])})))
+
+
 def _group_facts(members):
     observed = [_utc(record.discovered) for record in members]
     alerts = [_alert_time(record.alert_date) for record in members]
@@ -195,8 +210,7 @@ def _group_facts(members):
     for record in members:
         explicit_requisitions.update(normalize_label(match[1] or match[2]).rstrip(".")
                                      for match in _REQ.finditer(record.title or ""))
-        explicit_requisitions.update(match[1].casefold() for match in _DESCRIPTION_REQ.finditer(record.description or "")
-                                     if any(char.isdecimal() for char in match[1]))
+        explicit_requisitions.update(_described_requisitions(record.description))
         if not record.scope:
             continue
         if "|tenant:" in record.scope:

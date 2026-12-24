@@ -1,11 +1,11 @@
 """Conservative residency evidence for scoring and application recommendations."""
-from dataclasses import dataclass
-import hashlib
+from dataclasses import astuple, dataclass
 import json
 import re
 
 from src.config_loader import load_searches
 from src.enrichment.job_identity import US_REGIONS
+from src.text_results import TextResults, digest
 
 ELIGIBLE = "ELIGIBLE"
 INELIGIBLE = "INELIGIBLE"
@@ -226,7 +226,7 @@ def evaluate_residency(description, location, candidate, *, applicant_locations=
     return ResidencyResult()
 
 
-_evaluated: dict = {}
+_evaluated = TextResults("residency", astuple, lambda saved: ResidencyResult(*saved))
 
 
 def job_residency(job, candidate):
@@ -235,13 +235,9 @@ def job_residency(job, candidate):
     description = job.get("description")
     if job.get("enrichment_status") == "resolution_rejected" and not job.get("manual_description_active"):
         description = None
-    digest = hashlib.blake2b(str(description).encode("utf-8", "replace"), digest_size=16).digest() if description else b""
-    key = digest, str(job.get("location") or ""), candidate
-    if key not in _evaluated:
-        if len(_evaluated) >= 100_000:
-            _evaluated.clear()
-        _evaluated[key] = evaluate_residency(description, job.get("location"), candidate)
-    return _evaluated[key]
+    key = "|".join((digest(description) if description else "", candidate.country, candidate.state,
+                    str(job.get("location") or "")))
+    return _evaluated.get(key, lambda: evaluate_residency(description, job.get("location"), candidate))
 
 
 def residency_restriction(job):

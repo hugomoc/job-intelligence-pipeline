@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from src.job_title_filter import FILTERED_OUT, classify_job_title
+from src.text_results import TextResults, digest
 
 
 AdmissionDecision = Literal["include", "exclude"]
@@ -228,6 +229,7 @@ class PreparedResumeAdmissionSignals:
     production_resume_text: str
     project_resume_text: str
     resume_staff_scope_signals: tuple[str, ...]
+    profile_key: str = ""           # the whole profile, by digest
 
 
 def prepare_resume_admission_signals(
@@ -243,10 +245,36 @@ def prepare_resume_admission_signals(
             resume_profile, PROJECT_RESUME_FIELDS
         ),
         resume_staff_scope_signals=tuple(staff_scope_signals(resume_text)),
+        profile_key=digest(json.dumps(
+            resume_profile.model_dump() if hasattr(resume_profile, "model_dump") else resume_profile,
+            sort_keys=True, default=repr)),
     )
 
 
+_evaluated = TextResults("admission", lambda found: list(vars(found).values()),
+                         lambda saved: JobAdmissionEvaluation(*saved))
+
+
 def evaluate_job_admission(
+    job: dict[str, Any],
+    resume_profile: Any,
+    *,
+    prepared_resume: PreparedResumeAdmissionSignals | None = None,
+) -> JobAdmissionEvaluation:
+    """In a batch (``prepared_resume``), alerts with the same card and text for the same resume are
+    evaluated once per process. The key holds everything the evaluation reads."""
+    if prepared_resume is None or not prepared_resume.profile_key:
+        return _evaluate_job_admission(job, resume_profile, prepared_resume=prepared_resume)
+    description = job.get("description")
+    card = digest("\0".join(str(job.get(field) or "") for field in ("title", "company_name", "location")))
+    key = f"{prepared_resume.profile_key}|{card}|{digest(description) if description else ''}"
+    found = _evaluated.get(key, lambda: _evaluate_job_admission(job, resume_profile, prepared_resume=prepared_resume))
+    return replace(found, critical_skill_gaps=list(found.critical_skill_gaps),
+                   matched_specializations=list(found.matched_specializations),
+                   matched_resume_signals=list(found.matched_resume_signals))
+
+
+def _evaluate_job_admission(
     job: dict[str, Any],
     resume_profile: Any,
     *,

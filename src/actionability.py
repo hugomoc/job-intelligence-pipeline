@@ -364,8 +364,8 @@ actionability_posting_key VARCHAR NOT NULL, actionability_official_url VARCHAR N
 actionability_candidate_context VARCHAR NOT NULL, actionability_evidence VARCHAR NOT NULL)'''
 
 def attach_cached(jobs,connection):
-    exists=connection.execute("SELECT count(*) FROM information_schema.tables WHERE table_name='job_actionability'").fetchone()[0]
-    if not exists: return jobs
+    from src.database import table_exists
+    if not table_exists(connection, 'job_actionability'): return jobs
     r=connection.execute('SELECT * FROM job_actionability');names=[d[0] for d in r.description]
     cached={row[0]:dict(zip(names,row)) for row in r.fetchall()}
     for job in jobs: job.update(cached.get(job['record_key'],{}))

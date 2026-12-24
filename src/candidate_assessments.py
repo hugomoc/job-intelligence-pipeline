@@ -44,7 +44,7 @@ def normalize_linkedin_url(value):
 
 
 def tables_exist(connection):
-    return bool(connection.execute("SELECT count(*) FROM information_schema.tables WHERE table_schema='main' AND table_name='candidates'").fetchone()[0])
+    return database.table_exists(connection, 'candidates')
 
 
 def initialize(connection):
@@ -130,7 +130,7 @@ def _identity_inputs(connection, record_keys=None):
     contested = frozenset()          # source postings carrying more than one distinct scope
     withheld = frozenset()           # matched observations contradicting their scope (P11 rev 3.1)
     isolated = frozenset()           # records that must leave their source posting (P11 rev 3.2)
-    if connection.execute("SELECT count(*) FROM information_schema.tables WHERE table_name='job_enrichment_attempts'").fetchone()[0]:
+    if database.table_exists(connection, 'job_enrichment_attempts'):
         fields = ['record_key', 'official_url_status', 'official_job_url', 'verified_posting_key',
                   'verified_posting_key_trust', 'verified_posting_key_source', 'verified_posting_key_verified_at',
                   'final_url']
@@ -280,9 +280,13 @@ def job_identities(connection, record_keys=None, *, prefer_verified=True):
     return current if prefer_verified else exact
 
 
+def _shared_identity_inputs(connection):
+    return database.kept('identity inputs', lambda: _identity_inputs(connection))
+
+
 def posting_aliases(connection):
     """Only exact source IDs can bridge to one noncontradictory posting."""
-    return _posting_identities(*_identity_inputs(connection))
+    return database.kept('posting aliases', lambda: _posting_identities(*_shared_identity_inputs(connection)))
 
 
 def _gate_identity(record_key, identities, exact, proofs):
@@ -431,9 +435,12 @@ def retire_scores_of_emptied_descriptions(connection) -> int:
 
 
 def _active_projections(connection, candidate_id):
-    raw, attempts, contested, withheld, isolated = _identity_inputs(connection)
-    current, exact, proofs = _posting_identities(raw, attempts, contested, withheld, isolated)
-    return _assessment_indices(connection, candidate_id, current, exact, proofs, attempts, raw), current
+    def read():
+        raw, attempts = _shared_identity_inputs(connection)[:2]
+        current, exact, proofs = posting_aliases(connection)
+        return _assessment_indices(connection, candidate_id, current, exact, proofs, attempts, raw), current
+    (active, original, aliases), current = database.kept(('assessments', candidate_id), read)
+    return (dict(active), original, aliases), current       # the callers add to the first
 
 
 def active_assessments(connection, candidate_id):

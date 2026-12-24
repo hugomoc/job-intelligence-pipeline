@@ -35,6 +35,9 @@ def jobs_snapshot(state, resume_hash, loader, dataset_token=None):
 def scoring_snapshot(state, resume_hash, minimum_rule_score, loader):
     key = (resume_hash, minimum_rule_score, state.get('dataset_version', 0))
     cached = state.get('scoring_backlog_snapshot')
+    if (cached is not None and cached['key'][0] is None and cached['key'][1:] == key[1:]
+            and resume_hash is not None and cached['status'].resume_hash == resume_hash):
+        cached['key'] = key         # counted before the page knew the resume, for this same resume
     if cached is None or cached['key'] != key:
         cached = {'key': key, 'status': loader(resume_hash=resume_hash,
             minimum_rule_score=minimum_rule_score)}
@@ -157,6 +160,15 @@ def _load_history_index():
     return HistoryIndex(records)
 
 
+def load_similar_role_history(state):
+    """One physical history index per session dataset."""
+    cache = state.get('similar_role_snapshot')
+    if cache is None:
+        cache = {'index': _load_history_index(), 'summaries': {}}
+        state['similar_role_snapshot'] = cache
+    return cache
+
+
 def _patch_history_action(state, key, status, overlay):
     cache = state.get('similar_role_snapshot')
     if cache is None:
@@ -170,17 +182,14 @@ def _patch_history_action(state, key, status, overlay):
 
 
 def similar_role_summaries(state, jobs):
-    """Build one physical history index per session dataset. Compare visible cards on demand."""
+    """Compare the visible cards on demand."""
     candidates = [job['record_key'] for job in jobs
                   if job.get('application_status') == 'new' and job.get('application_status_group')
                   and not job.get('application_status_conflict') and not job.get('conflicting_posting_identity')
                   and role_key(job.get('company_name'), job.get('title'), job.get('location'))]
     if not candidates:
         return {}
-    cache = state.get('similar_role_snapshot')
-    if cache is None:
-        cache = {'index': _load_history_index(), 'summaries': {}}
-        state['similar_role_snapshot'] = cache
+    cache = load_similar_role_history(state)
     summaries = cache['summaries']
     for key in candidates:
         if key not in summaries:
