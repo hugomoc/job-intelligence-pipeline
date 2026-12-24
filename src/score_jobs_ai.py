@@ -268,10 +268,12 @@ def save_resume_profile(
 def load_candidate_jobs(
     limit: int,
     minimum_rule_score: int,
+    resume_hash: str | None = None,
 ) -> list[dict[str, Any]]:
     """
     Uses the existing rule-based matcher only to decide
     which jobs should receive the more expensive AI review.
+    In the location order of the Jobs page (src/work_location.py).
     """
     with get_connection() as connection:
         from src.repositories.recommendation_repository import register_automatic_status_filter
@@ -343,11 +345,13 @@ def load_candidate_jobs(
         ]
 
         rows = cursor.fetchall()
-
-    candidate_residency = configured_residency()
-    jobs = (dict(zip(columns, row)) for row in rows)
-    return [job for job in jobs if classify_scoring_title(job["title"]).category != FILTERED_OUT
-            and job_residency(job, candidate_residency).status != INELIGIBLE][:limit]
+        candidate_residency = configured_residency()
+        jobs = [job for job in (dict(zip(columns, row)) for row in rows)
+                if classify_scoring_title(job["title"]).category != FILTERED_OUT
+                and job_residency(job, candidate_residency).status != INELIGIBLE]
+        from src.repositories.recommendation_repository import _in_location_order, location_order
+        order = location_order(connection, [job["record_key"] for job in jobs], resume_hash)
+    return _in_location_order(jobs, order)[:limit]
 
 
 def load_cached_job_score(
@@ -791,6 +795,7 @@ def main() -> None:
             minimum_rule_score=(
                 arguments.min_rule_score
             ),
+            resume_hash=resume.resume_hash,
         )
 
         if not jobs:

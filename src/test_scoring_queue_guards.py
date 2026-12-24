@@ -210,6 +210,8 @@ class StatusGuards(unittest.TestCase):
         def run():
             initialize_ai_tables()
             for key in ['z','a','m']:seed_linked(key,'id-'+key)
+            # Newest goes first (December 23): equal ranks now also need the same discovery time.
+            with database.get_connection() as c:c.execute("UPDATE raw_jobs SET discovered_at = TIMESTAMPTZ '2026-12-01 00:00:00+00'")
             self.assertEqual([j['record_key'] for j in repo.load_candidate_jobs('unregistered',None,100,0,reuse_any_model=True)],['a','m','z'])
         with_temp_review_database(run)
 
@@ -540,6 +542,7 @@ class BatchLimitAndDrainCap(unittest.TestCase):
     def test_enabled_screening_keeps_existing_order_for_legacy_exclusions(self):
         def run():
             candidate_with_jobs(4)
+            with database.get_connection() as c:c.execute("UPDATE raw_jobs SET discovered_at = TIMESTAMPTZ '2026-12-01 00:00:00+00'")
             keys={j['record_key']:j['canonical_job_key'] for j in repo.load_candidate_jobs(NEW,None,100,0,reuse_any_model=True)}
             rows=[('job-0','exclude','v2'),('job-1','exclude','v1'),('job-2','eligible','v2'),('job-3','eligible','v2')]
             with database.get_connection() as c:

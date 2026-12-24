@@ -461,6 +461,7 @@ def test_cincinnati_childrens_alert_text_is_remote_in_the_us():
 STRONG = [
     # Cincinnati Children's, Manulife, St. Jude (user's examples).
     "Telecommuting Optional - May work from any location in the U.S. subject to the remote work policy.",
+    "This position is eligible for fully remote work from any location in the United States.",
     "This role offers fully remote work from any location in the United States.",
     "You may telecommute from anywhere in U.S.",
     "100% telecommute.",

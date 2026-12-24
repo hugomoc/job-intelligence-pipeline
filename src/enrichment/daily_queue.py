@@ -6,62 +6,60 @@ from pathlib import Path
 import re
 import tempfile
 
-from src.enrichment.job_identity import _countries
-from src.residency_eligibility import INELIGIBLE, _ON_SITE, _REMOTE, job_residency
+from src import work_location
+from src.work_location import GROUP_ORDER, GROUPS, Candidate
 
-# Ordinary work: US remote first, then onsite and hybrid in the candidate's own
-# home area (equal priority), then everything else. The home area comes from the
-# active resume (src/candidate_location.py); no place is hardcoded here.
-GEOGRAPHY_LABELS = ("remote_us", "onsite_local", "hybrid_local", "other")
-_GEOGRAPHY_RANK = {
-    "remote_us": 0,
-    "onsite_local": 1,
-    "hybrid_local": 1,
-    "other": 2,
-}
+# Ordinary work follows the order of the Jobs page (user decision, December 23, 2026): the
+# location group, then the highest AI score, then the newest. The home area and the country
+# come from the active resume (src/candidate_location.py); no place is hardcoded here.
+GEOGRAPHY_LABELS = GROUPS
+
+
+def location_group(members, candidate):
+    """The location group of one job, read from all its copies. For scheduling and reporting."""
+    return work_location.classify(
+        [work_location.evidence(job, candidate.residency) for job in members], candidate).group
 
 
 def geographic_priority(job, residency, home=None):
-    """Classify advertised work location for scheduling and reporting.
-
-    ``home`` is the candidate's HomeArea, or None for no local preference.
-    """
-    location = str(job.get("location") or "").strip()
-    if not location or job.get("residency_status") == INELIGIBLE:
-        return "other"
-    remote = _REMOTE.search(location)
-    office_modes = _ON_SITE.findall(location)
-    if not (remote or office_modes) or job_residency(job, residency).status == INELIGIBLE:
-        return "other"
-    if remote and re.search(r"\b(?:no|not|non)[\s‐‑–—-]+(?:fully\s+)?$", location[:remote.start()], re.I):
-        return "other"
-    if remote and not office_modes and _countries(location) == {"US"}:
-        return "remote_us"
-    if home is not None and len(office_modes) == 1 and not remote and not re.search(r"[;/|]", location):
-        place = _ON_SITE.sub("", location).strip(" ,()-")
-        if home.contains(place):
-            return "hybrid_local" if office_modes[0].casefold() == "hybrid" else "onsite_local"
-    return "other"
+    """The location group of one record alone. ``home``: the HomeArea, or None for no address."""
+    return location_group([job], Candidate.of(residency, home))
 
 
 def search_age(job):
     return job["daily_paid_search_since"], str(job["record_key"])
 
 
+def newest_first(job):
+    first = job.get("daily_queue_first_discovered_at")
+    return -first.timestamp() if first is not None else float("inf")
+
+
+def location_order(job):
+    """The location group, the highest AI score, then the newest."""
+    score = job.get("daily_queue_ai_score")
+    return GROUP_ORDER[job["geographic_priority"]], score is None, -(score or 0), newest_first(job)
+
+
 def interleave(ordered):
-    """Oldest due searches first, then ordinary geography/tier lanes. Rotate within each."""
+    """Oldest due paid searches first, then ordinary work in location order.
+
+    Sources take turns among due searches. Ordinary jobs that tie on group, score and
+    discovery time keep the tier order and the source turns.
+    """
+    due = sorted((job for job in ordered if "daily_paid_search_since" in job), key=search_age)
+    yield from _source_turns(due, lambda job: 0)
+    ordinary = [job for job in ordered if "daily_paid_search_since" not in job]
+    yield from sorted(_source_turns(ordinary, lambda job: (
+        GROUP_ORDER[job["geographic_priority"]], job.get("daily_queue_tier", 5))), key=location_order)
+
+
+def _source_turns(jobs, lane):
     queues = defaultdict(lambda: defaultdict(deque))
-    due = []
-    for job in ordered:
-        if "daily_paid_search_since" in job:
-            due.append(job)
-            continue
-        lane = _GEOGRAPHY_RANK[job["geographic_priority"]], job.get("daily_queue_tier", 5)
-        queues[lane][str(job.get("source") or "unknown").casefold()].append(job)
-    for job in sorted(due, key=search_age):
-        queues[(-1, 0)][str(job.get("source") or "unknown").casefold()].append(job)
-    for lane in sorted(queues):
-        turns = deque(queues[lane].values())
+    for job in jobs:
+        queues[lane(job)][str(job.get("source") or "unknown").casefold()].append(job)
+    for key in sorted(queues):
+        turns = deque(queues[key].values())
         while turns:
             queue = turns.popleft()
             for _ in range(min(3, len(queue))):

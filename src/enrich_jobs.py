@@ -2114,6 +2114,7 @@ def _load_enrichment_rows(resume_hash, targeted_retry_only):
         attempts.official_resolved_title,
         attempts.official_resolved_company,
         attempts.official_resolved_location,
+        attempts.resolved_candidate_location,
         attempts.verified_posting_key,
         attempts.verified_posting_key_source,
         attempts.verified_posting_key_verified_at,

@@ -137,7 +137,7 @@ def fresh_cohort(jobs, *, now=None):
 
 
 def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=80, now=None,
-                          actionability_only=False, lensa_cap=None, residency=None, home=None,
+                          actionability_only=False, lensa_cap=None, residency=None, home=None, candidate=None,
                           resume_order=(), coverage=None, prioritize=True):
     """One exact-identity queue for execution and diagnostics; no I/O.
 
@@ -153,9 +153,12 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
                                 confirmed_expired,
                                 RETRYABLE_DESCRIPTION_STATUSES, official_retry_cutoff, as_utc_datetime)
 
-    from src.enrichment.daily_queue import geographic_priority, interleave, token
+    from src.enrichment.daily_queue import interleave, location_group, token
     from src.residency_eligibility import Residency
-    residency = residency or Residency()
+    from src.work_location import Candidate
+    # The resume's own country and state decide when known; the residency rules are the default.
+    candidate = candidate or Candidate.of(residency or Residency(), home)
+    home = candidate.home
     if limit is not None and limit < 0:
         raise ValueError('Batch limit cannot be negative')
     now = now or datetime.now(timezone.utc)
@@ -300,7 +303,9 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
                    daily_queue_first_discovered_at=first_discovered,
                    exact_posting_key=job.get('exact_posting_key') or job['record_key'])
         if prioritize:
-            job.update(geographic_priority=geographic_priority(job, residency, home), queue_token=token(key, home))
+            job.update(geographic_priority=location_group(members, candidate), queue_token=token(key, home))
+            scores = [m['ai_score'] for m in members if m.get('ai_score') is not None]
+            job['daily_queue_ai_score'] = max(scores) if scores else None      # the best of its copies
             if budget_deferred:
                 # P16 preserves first deferral across retries. Legacy markers
                 # predate the pending table and use their recorded lookup time.
@@ -357,7 +362,7 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
         stats["resumed"] = sum(j["queue_token"] in prior for j in ordered)
     selected = select_with_lensa_cap(ordered, limit, lensa_cap)
     if coverage is not None:
-        coverage.plan(groups, ordered, selected, residency, _unhandled_members, _representative, home=home)
+        coverage.plan(groups, ordered, selected, candidate, _unhandled_members, _representative)
     if prioritize:
         stats["selected_by_geography"] = dict(Counter(j["geographic_priority"] for j in selected))
         stats["local_preference"] = home.basis if home is not None else "none"   # never the place itself

@@ -29,7 +29,7 @@ class AuditTests(unittest.TestCase):
         extra=[dict(record_key='applied',application_status='applied',sent_at=date(2026,10,8)),dict(record_key='old',application_status='new',sent_at=datetime(2026,10,5,18,tzinfo=timezone.utc)),dict(record_key='future',application_status='new',sent_at=datetime(2026,10,13,18,tzinfo=timezone.utc)),
                # 00:30 UTC Oct 6 is 17:30 PDT Oct 5: before the Pacific Start date.
                dict(record_key='utc-only-in-range',application_status='new',sent_at=datetime(2026,10,6,0,30,tzinfo=timezone.utc),title_classification='STRONG_MATCH')]
-        scope.update(all_jobs=fixture+extra,status_filter='New',source_filter='All',city_filter='All',start_date=date(2026,10,6),end_date=date(2026,10,12),scored_filter='All',recommendation_filter='All',fit_priority_filter='All',description_state_filter='All',selected_title_fits=['Strong','Possible','Filtered out'],review_visibility_filter='All',filter_jobs_by_review_filter=filter_jobs_by_review_filter,count_job_review_buckets=count_job_review_buckets)
+        scope.update(all_jobs=fixture+extra,status_filter='New',source_filter='All',city_filter='All',start_date=date(2026,10,6),end_date=date(2026,10,12),scored_filter='All',recommendation_filter='All',fit_priority_filter='All',description_state_filter='All',work_type_filter='All',selected_title_fits=['Strong','Possible','Filtered out'],review_visibility_filter='All',filter_jobs_by_review_filter=filter_jobs_by_review_filter,count_job_review_buckets=count_job_review_buckets)
         w=next(n for n in m.body if isinstance(n,ast.With) and any(isinstance(x.context_expr,ast.Name) and x.context_expr.id=='jobs_tab' for x in n.items))
         started=False
         for node in w.body:
