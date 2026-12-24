@@ -222,8 +222,9 @@ def test_bare_city_names_count_only_when_they_name_one_metro():
     assert classify("In office, San Diego", san_diego) == "onsite_local"
     assert classify("In office, Portland", portland) == "unclear"          # Oregon or Maine
     assert classify("Hybrid, Washington", home(resume("Washington, DC"))) == "unclear"   # a state name
-    # Neighborhoods that are not Census places are not inferred (documented limitation).
-    assert classify("La Jolla, CA (On-site)", san_diego) == "unclear"
+    # Neighborhoods that are not Census places come from the USGS populated places (December 24, 2026).
+    assert classify("La Jolla, CA (On-site)", san_diego) == "onsite_local"
+    assert classify("Sorrento Valley, CA (On-site)", san_diego) == "unclear"
     assert classify("Rancho Santa Fe, CA (On-site)", san_diego) == "onsite_local"
 
 

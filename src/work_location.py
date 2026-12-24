@@ -27,7 +27,7 @@ from src.enrichment.job_identity import (
     US_REGIONS, _PLACE, _STATE_BY_LABEL, _STATEMENT_NEGATION, _US_DOTS, _WEAK, _countries, _location_parts, _sentences,
     _statement_countries, posting_location_statement, remote_work_statement,
 )
-from src.geography import us_metro
+from src.geography import neighborhoods, us_metro
 from src.geography.world_cities import COUNTRY_NAMES, country_of_city, fold
 from src.residency_eligibility import INELIGIBLE, _ON_SITE, _REMOTE, Residency, job_residency
 
@@ -500,15 +500,20 @@ def _near_home(official, other, candidate) -> tuple[bool, bool]:
 
 @lru_cache(maxsize=65536)
 def _any_near(cities, home) -> bool:
-    return home is not None and any(home.contains(city) for city in cities)
+    return home is not None and any(home.contains(city) or neighborhoods.near_home(city, home) == neighborhoods.NEAR
+                                    for city in cities)
 
 
 @lru_cache(maxsize=65536)
 def _may_be_near(city, home) -> bool:
     """The name could mean a place near home, so it is not "elsewhere": "Portland" without a state,
-    or a neighborhood of the home state that the metro tables do not list."""
+    a neighborhood name shared with another metro area, or a place of the home state that neither
+    the metro tables nor the USGS populated places list."""
     if home is None or not home.state:
         return False
+    verdict = neighborhoods.near_home(city, home)       # a neighborhood the metro tables do not list
+    if verdict is not None:
+        return verdict != neighborhoods.NOT_NEAR
     name, _, state = city.rpartition(", ")
     if name:
         return state == home.state and not (us_metro.place_states(name) or us_metro.cbsa_for_county(name, state)
