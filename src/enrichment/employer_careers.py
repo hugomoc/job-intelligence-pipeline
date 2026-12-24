@@ -573,17 +573,31 @@ def _claim_names(node):
     return names
 
 
+def site_uses_first_words(names, expected, host):
+    """The site shows only the first word or words of the employer's name, on the full name's own domain.
+
+    harriscomputer.com names itself "Harris": accepted for "Harris Computer", never for
+    another domain, a subdomain, part of a word or a name such as "L3Harris".
+    """
+    words = expected.split()
+    label, _, ending = host.partition('.')
+    return (label == ''.join(words) and '.' not in ending
+            and any(words[:len(name.split())] == name.split() for name in names))
+
+
 def corporate_brand_evidence(html, company, url, encodings=('A_jsonld', 'A_microdata', 'A_rdfa')):
     """(failure_reason, evidence) for structured corporate identity of ``url``'s host.
 
     Accepted: an organization claim (JSON-LD, top-level Microdata or RDFa) whose
-    normalized name or legalName EQUALS the alert employer and whose declared
+    normalized name or legalName EQUALS the alert employer (or see
+    ``site_uses_first_words``) and whose declared
     url host EQUALS the fetched host. Rejected: no claim, a name or host
     mismatch, or an UNRELATED host-bound organization under another name.
     Organizations explicitly linked to the matched one by parentOrganization /
     subOrganization / brand (nesting or resolved references) are related, not
     conflicting; they never become aliases. The evidence carries the basis and
-    the names the matched organization itself asserts.
+    the names the matched organization itself asserts, except after a match on
+    the first words: "Harris" would then stand for any company of that name.
     """
     expected = normalize_company_name(company)
     host = _corporate_host(url)
@@ -597,22 +611,23 @@ def corporate_brand_evidence(html, company, url, encodings=('A_jsonld', 'A_micro
         bound = (isinstance(declared_url, str) and public_https_url(declared_url)
                  and _corporate_host(declared_url) == host)
         identity = {normalize_company_name(str(node.get(p) or '')) for p in ('name', 'legalName')} - {''}
-        if not expected or expected not in identity:
+        full_name = expected in identity
+        if not expected or not (full_name or site_uses_first_words(identity, expected, host)):
             if bound and node.get('@type') != 'WebSite':
                 bound_others.append(claim_key)
             continue
         named = True
-        if bound and match is None:
-            match = (node, encoding, claim_key)
+        if bound and (match is None or full_name and not match[3]):
+            match = (node, encoding, claim_key, full_name)
     if match is None:
         if not organizations:
             return 'organization_data_missing', None
         return ('organization_host_mismatch' if named else 'organization_name_mismatch'), None
-    node, encoding, match_key = match
+    node, encoding, match_key, full_name = match
     if any(groups.find(other) != groups.find(match_key) for other in bound_others):
         return 'organization_conflict', None
     aliases = [{'key': normalize_company_name(value), 'property': prop, 'display': value}
-               for prop, value in _claim_names(node)]
+               for prop, value in _claim_names(node)] if full_name else []
     return None, {'corporate_basis': encoding, 'organization_name': node.get('name') or node.get('legalName'),
                   'organization_aliases': aliases}
 
