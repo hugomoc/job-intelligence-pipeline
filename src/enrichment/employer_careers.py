@@ -573,17 +573,41 @@ def _claim_names(node):
     return names
 
 
+def site_uses_first_words(names, expected, host):
+    """The site shows only the first word or words of the employer's name, on the full name's own domain.
+
+    harriscomputer.com names itself "Harris": accepted for "Harris Computer", never for
+    another domain, a subdomain, part of a word or a name such as "L3Harris".
+    """
+    words = expected.split()
+    label, _, ending = host.partition('.')
+    return (label == ''.join(words) and '.' not in ending
+            and any(words[:len(name.split())] == name.split() for name in names))
+
+
+def stated_address(value, opened_url):
+    """The full address behind a path such as "/" or "/about", which means the opened site.
+
+    Anything else is returned as it is: "//other.com" names a host, and so may "www.other.com".
+    """
+    if isinstance(value, str) and re.match(r'/(?![/\\])', value):
+        return urljoin(opened_url, value)
+    return value
+
+
 def corporate_brand_evidence(html, company, url, encodings=('A_jsonld', 'A_microdata', 'A_rdfa')):
     """(failure_reason, evidence) for structured corporate identity of ``url``'s host.
 
     Accepted: an organization claim (JSON-LD, top-level Microdata or RDFa) whose
-    normalized name or legalName EQUALS the alert employer and whose declared
+    normalized name or legalName EQUALS the alert employer (or see
+    ``site_uses_first_words``) and whose declared
     url host EQUALS the fetched host. Rejected: no claim, a name or host
     mismatch, or an UNRELATED host-bound organization under another name.
     Organizations explicitly linked to the matched one by parentOrganization /
     subOrganization / brand (nesting or resolved references) are related, not
     conflicting; they never become aliases. The evidence carries the basis and
-    the names the matched organization itself asserts.
+    the names the matched organization itself asserts, except after a match on
+    the first words: "Harris" would then stand for any company of that name.
     """
     expected = normalize_company_name(company)
     host = _corporate_host(url)
@@ -594,25 +618,27 @@ def corporate_brand_evidence(html, company, url, encodings=('A_jsonld', 'A_micro
     bound_others = []
     for node, declared_url, encoding, claim_key in claims:
         organizations = True
+        declared_url = stated_address(declared_url, url)
         bound = (isinstance(declared_url, str) and public_https_url(declared_url)
                  and _corporate_host(declared_url) == host)
         identity = {normalize_company_name(str(node.get(p) or '')) for p in ('name', 'legalName')} - {''}
-        if not expected or expected not in identity:
+        full_name = expected in identity
+        if not expected or not (full_name or site_uses_first_words(identity, expected, host)):
             if bound and node.get('@type') != 'WebSite':
                 bound_others.append(claim_key)
             continue
         named = True
-        if bound and match is None:
-            match = (node, encoding, claim_key)
+        if bound and (match is None or full_name and not match[3]):
+            match = (node, encoding, claim_key, full_name)
     if match is None:
         if not organizations:
             return 'organization_data_missing', None
         return ('organization_host_mismatch' if named else 'organization_name_mismatch'), None
-    node, encoding, match_key = match
+    node, encoding, match_key, full_name = match
     if any(groups.find(other) != groups.find(match_key) for other in bound_others):
         return 'organization_conflict', None
     aliases = [{'key': normalize_company_name(value), 'property': prop, 'display': value}
-               for prop, value in _claim_names(node)]
+               for prop, value in _claim_names(node)] if full_name else []
     return None, {'corporate_basis': encoding, 'organization_name': node.get('name') or node.get('legalName'),
                   'organization_aliases': aliases}
 
@@ -714,6 +740,38 @@ def remember_verified_careers(job):
     attested earlier in this process (see cache_attested_careers) is reused.
     """
     return cached_attested_careers(normalize_company_name(job.get('company_name')))
+
+
+# "open roles" and "job listings" count as whole phrases only.
+_BOARD_LINK = re.compile(r'view all jobs|search jobs|open positions|job openings|\b(?:open roles|job listings)\b', re.I)
+_OTHER_PAGE_KINDS = frozenset({'blog', 'blogs', 'news', 'newsroom', 'press', 'partner', 'partners',
+                               'customer', 'customers', 'client', 'clients'})
+
+
+def _site_path(value):
+    """Path segments of an address, without a leading locale such as en-US."""
+    path = urlsplit(value).path.strip('/').split('/')
+    return path[1:] if path and re.fullmatch(r'[a-z]{2}-[a-z]{2}', path[0], re.I) else path
+
+
+def board_address(url):
+    """(host, tenant or site) naming exactly one company's known job board, else None."""
+    from src.enrichment.official_job_resolver import ats_type_for_url
+    from src.verified_posting_identity import recruitment_scope
+    host = (urlsplit(url).hostname or '').casefold()
+    provider, tenant = ats_type_for_url(url), recruitment_scope(url)[1]
+    if provider == 'workday':
+        # One tenant can publish several sites; myworkdaysite.com hosts many tenants.
+        tenant = '' if host.endswith('myworkdaysite.com') else ''.join(_site_path(url)[:1]).casefold()
+    if not provider or not tenant or tenant == 'embed':
+        return None
+    return host, tenant
+
+
+def is_other_kind_of_page(url):
+    """A blog, news, partner or customer page: a board linked there may be another company's."""
+    parts = urlsplit(url)
+    return not _OTHER_PAGE_KINDS.isdisjoint(re.split(r'[^a-z0-9]+', f'{parts.hostname}/{parts.path}'.casefold()))
 
 
 def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=(), search_postings=()):
@@ -903,6 +961,7 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
     queue = [proof['careers_url']] if proof else [
         p['published_destination'] for p in registry_proofs.values() if p.get('published_destination')]
     published_links = set(queue)
+    careers_page_boards = {}   # link on the employer's own careers page -> the exact board it names
     published_inventories = {}
     # recruitment scope -> fetched destination of a published careers link
     # (after redirects). Only these destinations bind an ATS tenant.
@@ -945,13 +1004,12 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
         branded = key in normalize_company_name(soup.title.get_text() if soup.title else '')
         backlink = any(urlsplit(urljoin(final, a['href'])).hostname == corporate_host
                        for a in soup.find_all('a', href=True))
-        def site_path(value):
-            path = urlsplit(value).path.strip('/').split('/')
-            return path[1:] if path and re.fullmatch(r'[a-z]{2}-[a-z]{2}', path[0], re.I) else path
         known_tenant = (ats_type_for_url(final) and urlsplit(final).hostname == urlsplit(current['careers_url']).hostname
-                        and site_path(final)[:1] == site_path(current['careers_url'])[:1])
+                        and _site_path(final)[:1] == _site_path(current['careers_url'])[:1])
+        linked_board = careers_page_boards.get(url)
+        own_board = linked_board is not None and board_address(final) == linked_board
         # A registry-covered destination's relationship IS the recorded B chain.
-        if not registry_proofs and not branded and not backlink and not known_tenant:
+        if not registry_proofs and not branded and not backlink and not known_tenant and not own_board:
             trace.append(dict(url=final, reason='careers_employer_relationship_unconfirmed'))
             continue
         final_host = urlsplit(final).hostname
@@ -1027,6 +1085,8 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
             hosted = hosted_tenant_posting_scope(candidate.url)
             if hosted and not hosted_tenant_url_matches(final, hosted[0], hosted[1]):
                 continue
+            if own_board and (board_address(candidate.url) or ('', ''))[1] != linked_board[1]:
+                continue   # another tenant or site on the same host
             published, _ = published_inventories.get(final_host, (None, None))
             evidence = dict(current, careers_url=published or current['careers_url'],
                             inventory_url=final, posting_url=candidate.url)
@@ -1050,18 +1110,22 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
             break
         if current.get('rendered_careers_board'):
             continue
+        own_careers_page = (on_corporate_site and current is proof and url == proof['careers_url']
+                            and not is_other_kind_of_page(url) and not is_other_kind_of_page(final))
         queue.extend(inventory_search_urls(soup, final, str(job['title'])))
         for a in soup.find_all('a', href=True):
             target = urljoin(final, a['href'])
             if target in visited or not public_https_url(target) or is_aggregator_domain(target):
                 continue
             label = a.get_text(' ', strip=True)
-            if re.search(r'view all jobs|search jobs|open positions|job openings', label, re.I):
+            if _BOARD_LINK.search(label):
                 target_host = urlsplit(target).hostname
                 if target_host == final_host or ats_type_for_url(target):
                     if on_corporate_site:
                         # Published on the employer's own verified domain.
                         published_links.add(target)
+                        if own_careers_page and (board := board_address(target)):
+                            careers_page_boards[target] = board
                     queue.append(target)
                 elif target_host in search_hosts and not excluded_corporate_lead(target) and on_corporate_site:
                     # Only a verified same-domain careers page can publish
