@@ -195,3 +195,123 @@ def test_another_organization_stating_a_path_is_a_conflict():
         {"@type": "Organization", "name": "Alder & Flint", "url": "/"}) + "</script>"
     assert careers.corporate_brand_failure_reason(
         page("harris_home.html") + other, "Harris Computer", HARRIS) == "organization_conflict"
+
+
+# The employer's own careers page links to its job board.
+
+CAREERS = HARRIS + "careers"
+VIA = "https://boards.greenhouse.io/via"
+
+
+def real_site(**changed):
+    """The real home and careers pages, cut down. Workday refused to be read, so its pages are made up."""
+    return site(**{HARRIS: page("harris_home_real.html"), CAREERS: page("harris_careers_real.html"), **changed})
+
+
+def linking(board, words="See our open roles"):
+    return f'<title>Careers</title><a href="{HARRIS}">Home</a><a href="{board}">{words}</a>'
+
+
+def greenhouse(*postings):
+    return "<title>Open positions</title>" + "".join(f'<a href="{url}">Data Engineer</a>' for url in postings)
+
+
+def discover(pages, job=None):
+    job, asked = job or harris_job(), []
+    with client(pages, asked) as opened:
+        found = careers.discover_employer_candidates(job, opened)
+    return [candidate.url for candidate in found], asked, job
+
+
+def test_the_real_careers_page_leads_to_the_employers_board(monkeypatch):
+    result, asked = resolve(harris_job(), real_site(), monkeypatch)
+    assert BOARD in asked
+    assert (result.status, result.official_job_url) == ("FOUND_VERIFIED", POSTING)
+
+
+@pytest.mark.parametrize("words, followed", [
+    ("See our open roles", True), ("OPEN ROLES", True), ("See Our Job Listings", True), ("job listings", True),
+    ("Reopen roles", False), ("Open rolesheet", False), ("Our job listing service", False), ("Our roles", False),
+])
+def test_open_roles_and_job_listings_are_followed_as_whole_phrases(words, followed):
+    found, asked, _ = discover(real_site(**{CAREERS: linking(BOARD, words)}))
+    assert (BOARD in asked, found) == ((True, [POSTING]) if followed else (False, []))
+
+
+def test_the_same_tenant_is_accepted_and_another_on_the_same_host_is_not():
+    own, other = VIA + "/jobs/4000001", VIA + "99/jobs/4000002"
+    found, _, _ = discover(real_site(**{CAREERS: linking(VIA), VIA: greenhouse(own, other)}))
+    assert found == [own]
+
+
+def test_a_link_that_ends_at_another_tenant_is_not_accepted():
+    other = VIA + "99"
+    found, asked, job = discover(real_site(**{
+        CAREERS: linking(VIA), VIA: httpx.Response(302, headers={"location": other}),
+        other: greenhouse(other + "/jobs/4000002")}))
+    assert other in asked and found == []
+    assert ("careers_employer_relationship_unconfirmed", None) in outcomes(job)
+
+
+def test_another_site_of_the_same_workday_host_is_not_accepted():
+    other = BOARD[:-1] + "Other"
+    found, asked, _ = discover(real_site(**{
+        BOARD: httpx.Response(302, headers={"location": other}), other: page("workday_board.html"),
+        LISTING.replace("/1/", "/Other/"): site()[LISTING]}))
+    assert other in asked and found == []
+    posting = other + "/job/Remote/Data-Engineer_R0999999"
+    found, _, _ = discover(real_site(**{BOARD: greenhouse(POSTING, posting)}))
+    assert found == [POSTING]
+
+
+@pytest.mark.parametrize("board", [
+    "https://boards.greenhouse.io/embed/job_board?for=via",         # the address path does not name the tenant
+    "https://wd5.myworkdaysite.com/en-US/recruiting/via/Careers",   # one host for many companies
+    "https://jobs.example-board.com/via",                           # not a known job board
+    "https://harriscomputer.wd3.myworkdayjobs.com/en-US",           # no site named
+])
+def test_a_board_whose_owner_the_address_does_not_show_is_not_accepted(board):
+    found, _, _ = discover(real_site(**{CAREERS: linking(board), board: greenhouse(board + "/jobs/4000001")}))
+    assert found == []
+
+
+@pytest.mark.parametrize("path", ["blog/careers-at-via", "news/jobs", "partners/careers", "customers/via-jobs",
+                                  "partner-careers", "press/careers"])
+def test_a_board_linked_only_from_another_kind_of_page_does_not_count(path):
+    """The home page's only careers link leads to a blog, news, partner or customer page."""
+    home = page("harris_home.html").replace(BOARD, HARRIS + path)
+    found, asked, job = discover(site(**{
+        HARRIS: home, HARRIS + path: linking(VIA), VIA: greenhouse(VIA + "/jobs/4000001")}))
+    assert VIA in asked and found == []
+    assert ("careers_employer_relationship_unconfirmed", None) in outcomes(job)
+
+
+def test_a_board_linked_from_a_page_after_the_careers_page_does_not_count():
+    blog = HARRIS + "blog"
+    found, asked, _ = discover(real_site(**{
+        CAREERS: linking(blog, "Job openings on our blog"), blog: linking(VIA),
+        VIA: greenhouse(VIA + "/jobs/4000001")}))
+    assert blog in asked and found == []
+
+
+def test_an_unconfirmed_site_cannot_vouch_for_a_board():
+    """The site belongs to another company, so its board is never opened."""
+    home = page("harris_home_real.html").replace('"name": "Harris"', '"name": "L3Harris"')
+    found, asked, job = discover(real_site(**{HARRIS: home}))
+    assert ("corporate_brand_unconfirmed", "organization_name_mismatch") in outcomes(job)
+    assert found == [] and CAREERS not in asked and BOARD not in asked
+
+
+@pytest.mark.parametrize("change", [
+    ("Data Engineer", "Payroll Specialist"), ("N. Harris Computer Corporation - USA", "L3Harris Technologies"),
+])
+def test_a_posting_on_the_linked_board_still_passes_the_existing_checks(monkeypatch, change):
+    pages = real_site(**{POSTING: page("workday_posting.html").replace(*change)})
+    result, asked = resolve(harris_job(), pages, monkeypatch)
+    assert POSTING in asked and not result.official_job_url
+
+
+def test_a_posting_in_another_place_on_the_linked_board_is_not_accepted(monkeypatch):
+    posting = page("workday_posting.html").replace("This is a remote position in the United States.", "")
+    result, asked = resolve(dict(harris_job(), location="San Diego, CA"), real_site(**{POSTING: posting}), monkeypatch)
+    assert POSTING in asked and not result.official_job_url

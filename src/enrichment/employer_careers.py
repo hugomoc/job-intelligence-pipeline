@@ -742,6 +742,38 @@ def remember_verified_careers(job):
     return cached_attested_careers(normalize_company_name(job.get('company_name')))
 
 
+# "open roles" and "job listings" count as whole phrases only.
+_BOARD_LINK = re.compile(r'view all jobs|search jobs|open positions|job openings|\b(?:open roles|job listings)\b', re.I)
+_OTHER_PAGE_KINDS = frozenset({'blog', 'blogs', 'news', 'newsroom', 'press', 'partner', 'partners',
+                               'customer', 'customers', 'client', 'clients'})
+
+
+def _site_path(value):
+    """Path segments of an address, without a leading locale such as en-US."""
+    path = urlsplit(value).path.strip('/').split('/')
+    return path[1:] if path and re.fullmatch(r'[a-z]{2}-[a-z]{2}', path[0], re.I) else path
+
+
+def board_address(url):
+    """(host, tenant or site) naming exactly one company's known job board, else None."""
+    from src.enrichment.official_job_resolver import ats_type_for_url
+    from src.verified_posting_identity import recruitment_scope
+    host = (urlsplit(url).hostname or '').casefold()
+    provider, tenant = ats_type_for_url(url), recruitment_scope(url)[1]
+    if provider == 'workday':
+        # One tenant can publish several sites; myworkdaysite.com hosts many tenants.
+        tenant = '' if host.endswith('myworkdaysite.com') else ''.join(_site_path(url)[:1]).casefold()
+    if not provider or not tenant or tenant == 'embed':
+        return None
+    return host, tenant
+
+
+def is_other_kind_of_page(url):
+    """A blog, news, partner or customer page: a board linked there may be another company's."""
+    parts = urlsplit(url)
+    return not _OTHER_PAGE_KINDS.isdisjoint(re.split(r'[^a-z0-9]+', f'{parts.hostname}/{parts.path}'.casefold()))
+
+
 def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=(), search_postings=()):
     from src.enrichment.official_job_resolver import (
         ats_type_for_url, is_aggregator_domain, looks_like_individual_posting_url,
@@ -929,6 +961,7 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
     queue = [proof['careers_url']] if proof else [
         p['published_destination'] for p in registry_proofs.values() if p.get('published_destination')]
     published_links = set(queue)
+    careers_page_boards = {}   # link on the employer's own careers page -> the exact board it names
     published_inventories = {}
     # recruitment scope -> fetched destination of a published careers link
     # (after redirects). Only these destinations bind an ATS tenant.
@@ -971,13 +1004,12 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
         branded = key in normalize_company_name(soup.title.get_text() if soup.title else '')
         backlink = any(urlsplit(urljoin(final, a['href'])).hostname == corporate_host
                        for a in soup.find_all('a', href=True))
-        def site_path(value):
-            path = urlsplit(value).path.strip('/').split('/')
-            return path[1:] if path and re.fullmatch(r'[a-z]{2}-[a-z]{2}', path[0], re.I) else path
         known_tenant = (ats_type_for_url(final) and urlsplit(final).hostname == urlsplit(current['careers_url']).hostname
-                        and site_path(final)[:1] == site_path(current['careers_url'])[:1])
+                        and _site_path(final)[:1] == _site_path(current['careers_url'])[:1])
+        linked_board = careers_page_boards.get(url)
+        own_board = linked_board is not None and board_address(final) == linked_board
         # A registry-covered destination's relationship IS the recorded B chain.
-        if not registry_proofs and not branded and not backlink and not known_tenant:
+        if not registry_proofs and not branded and not backlink and not known_tenant and not own_board:
             trace.append(dict(url=final, reason='careers_employer_relationship_unconfirmed'))
             continue
         final_host = urlsplit(final).hostname
@@ -1053,6 +1085,8 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
             hosted = hosted_tenant_posting_scope(candidate.url)
             if hosted and not hosted_tenant_url_matches(final, hosted[0], hosted[1]):
                 continue
+            if own_board and (board_address(candidate.url) or ('', ''))[1] != linked_board[1]:
+                continue   # another tenant or site on the same host
             published, _ = published_inventories.get(final_host, (None, None))
             evidence = dict(current, careers_url=published or current['careers_url'],
                             inventory_url=final, posting_url=candidate.url)
@@ -1076,18 +1110,22 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
             break
         if current.get('rendered_careers_board'):
             continue
+        own_careers_page = (on_corporate_site and current is proof and url == proof['careers_url']
+                            and not is_other_kind_of_page(url) and not is_other_kind_of_page(final))
         queue.extend(inventory_search_urls(soup, final, str(job['title'])))
         for a in soup.find_all('a', href=True):
             target = urljoin(final, a['href'])
             if target in visited or not public_https_url(target) or is_aggregator_domain(target):
                 continue
             label = a.get_text(' ', strip=True)
-            if re.search(r'view all jobs|search jobs|open positions|job openings', label, re.I):
+            if _BOARD_LINK.search(label):
                 target_host = urlsplit(target).hostname
                 if target_host == final_host or ats_type_for_url(target):
                     if on_corporate_site:
                         # Published on the employer's own verified domain.
                         published_links.add(target)
+                        if own_careers_page and (board := board_address(target)):
+                            careers_page_boards[target] = board
                     queue.append(target)
                 elif target_host in search_hosts and not excluded_corporate_lead(target) and on_corporate_site:
                     # Only a verified same-domain careers page can publish
