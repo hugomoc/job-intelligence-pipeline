@@ -448,16 +448,20 @@ def test_recent_retry_inside_its_cooldown_is_not_selected():
 
 def test_older_retries_keep_oldest_attempt_order():
     attempts = [NOW - timedelta(days=d) for d in (9, 30, 12, 20, 15)]
-    dated = [lookup_retry(f'old-{n}', discovered=NOW - timedelta(days=40 + n), attempted=a)
+    dated = [lookup_retry(f'old-{n}', discovered=NOW - timedelta(days=40), attempted=a)
              for n, a in enumerate(attempts)]
     expected = [j['record_key'] for j in sorted(dated, key=lambda j: j['previous_attempted_at'])]
     assert retry_order(dated)[0] == expected
     # Identical to the order the same postings get with no discovery dates (pre-change order).
     assert retry_order([dict(j, discovered_at=None) for j in dated])[0] == expected
+    # Found on different days: the newest goes first (user decision, December 23).
+    apart = [dict(j, discovered_at=NOW - timedelta(days=40 + n)) for n, j in enumerate(dated)]
+    assert retry_order(apart)[0] == [f'old-{n}' for n in range(5)]
 
 
 def test_strict_tiers_replace_the_round_robin():
-    fresh = [job(f'fresh-{n}') for n in range(4)]   # unknown discovery date: historical tier
+    # Historical tier, found when the stale retries were: the tiers decide between equal dates.
+    fresh = [job(f'fresh-{n}', discovered_at=NOW - timedelta(days=60)) for n in range(4)]
     recent = [lookup_retry(f'recent-{n}', discovered=NOW - timedelta(days=8 + n)) for n in range(3)]
     old = stale_retries(3)
     _, selected, _ = retry_order(fresh + old + recent)

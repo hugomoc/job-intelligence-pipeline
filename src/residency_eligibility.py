@@ -1,5 +1,6 @@
 """Conservative residency evidence for scoring and application recommendations."""
 from dataclasses import dataclass
+import hashlib
 import json
 import re
 
@@ -82,6 +83,10 @@ _NATIONWIDE = re.compile(
     r"|(?:united states|usa|us)\s*[-,:()]?\s*remote\)?)$",
     re.IGNORECASE,
 )
+
+# Every pattern above needs one of these words; most clauses of a description have none.
+_CLAUSE_KEYS = ("resid", "applicant", "candidate", "exclud", "except", "must", "required", "only", "restricted",
+                "limited", "remote", "work from")
 
 
 @dataclass(frozen=True)
@@ -177,6 +182,9 @@ def evaluate_residency(description, location, candidate, *, applicant_locations=
         clause = clause.strip(" \t*•.!?")
         if not clause:
             continue
+        lowered = clause.casefold()
+        if not any(word in lowered for word in _CLAUSE_KEYS):
+            continue
         denied = _EXCLUDED.search(clause) or _EXCLUDED_SUBJECT.search(clause)
         required = _REQUIRED.search(clause)
         if not required and (is_location or (remote and not _ON_SITE.search(clause))):
@@ -218,11 +226,22 @@ def evaluate_residency(description, location, candidate, *, applicant_locations=
     return ResidencyResult()
 
 
+_evaluated: dict = {}
+
+
 def job_residency(job, candidate):
+    """Read once per distinct description, location and candidate in one process: the Jobs page
+    reads every stored job at each load. Only a digest of the text is kept."""
     description = job.get("description")
     if job.get("enrichment_status") == "resolution_rejected" and not job.get("manual_description_active"):
         description = None
-    return evaluate_residency(description, job.get("location"), candidate)
+    digest = hashlib.blake2b(str(description).encode("utf-8", "replace"), digest_size=16).digest() if description else b""
+    key = digest, str(job.get("location") or ""), candidate
+    if key not in _evaluated:
+        if len(_evaluated) >= 100_000:
+            _evaluated.clear()
+        _evaluated[key] = evaluate_residency(description, job.get("location"), candidate)
+    return _evaluated[key]
 
 
 def residency_restriction(job):

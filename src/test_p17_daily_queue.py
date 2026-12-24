@@ -23,6 +23,7 @@ from src.ui import daily_workflow_service as service
 
 # P17B: a candidate whose active resume says San Diego, CA (resolved from Census data).
 SAN_DIEGO = resolve_home_area(ResumeLocation("San Diego", "CA"))
+US_CA = Residency("US", "CA")
 
 
 def keys(jobs):
@@ -47,9 +48,9 @@ def test_uneven_sources_and_stable_within_lane_priority():
 
 
 @pytest.mark.parametrize("location, expected", [
-    ("United States (Remote)", "remote_us"), ("Remote - US", "remote_us"),
-    ("Sacramento, CA (Remote)", "remote_us"), ("San Diego, CA (Hybrid)", "hybrid_local"),
-    ("Hybrid - Carlsbad, CA", "hybrid_local"), ("San Diego, TX (Hybrid)", "other"),
+    ("United States (Remote)", "remote_open"), ("Remote - US", "remote_open"),
+    ("Sacramento, CA (Remote)", "remote_open"), ("San Diego, CA (Hybrid)", "hybrid_local"),
+    ("Hybrid - Carlsbad, CA", "hybrid_local"), ("San Diego, TX (Hybrid)", "elsewhere"),
     ("San Diego, CA (On-site)", "onsite_local"),
     ("San Diego, CA (Onsite)", "onsite_local"),
     ("On site - Oceanside, CA", "onsite_local"),
@@ -57,16 +58,16 @@ def test_uneven_sources_and_stable_within_lane_priority():
     ("In-office - Greater San Diego Area", "onsite_local"),
     ("San Diego County (Hybrid)", "hybrid_local"),
     ("Escondido, CA (Hybrid)", "hybrid_local"),
-    ("Los Angeles, CA (On-site)", "other"), ("Los Angeles, CA (Hybrid)", "other"),
-    ("San Diego, TX (Onsite)", "other"), ("CA (Onsite)", "other"),
-    ("San Diego, CA", "other"), ("San Diego, CA (Not onsite)", "other"),
-    ("San Diego, CA (Hybrid / Onsite)", "other"),
-    ("San Diego, CA (Hybrid Onsite)", "other"),
-    ("San Diego, CA (Remote, Onsite)", "other"),
-    ("San Diego, CA (Onsite) / Los Angeles, CA", "other"),
-    ("San Diego or Los Angeles, CA (Hybrid)", "other"),
-    ("Remote", "other"), ("Remote - MX", "other"),
-    ("Remote US / Canada", "other"), ("", "other"), (None, "other"),
+    ("Los Angeles, CA (On-site)", "elsewhere"), ("Los Angeles, CA (Hybrid)", "elsewhere"),
+    ("San Diego, TX (Onsite)", "elsewhere"), ("CA (Onsite)", "unclear"),
+    ("San Diego, CA", "local_type_unknown"), ("San Diego, CA (Not onsite)", "local_type_unknown"),
+    ("San Diego, CA (Hybrid / Onsite)", "hybrid_local"),
+    ("San Diego, CA (Hybrid Onsite)", "hybrid_local"),
+    ("San Diego, CA (Remote, Onsite)", "unclear"),
+    ("San Diego, CA (Onsite) / Los Angeles, CA", "onsite_local"),
+    ("San Diego or Los Angeles, CA (Hybrid)", "hybrid_local"),
+    ("Remote", "remote_check"), ("Remote - MX", "not_open"),
+    ("Remote US / Canada", "remote_open"), ("", "unclear"), (None, "unclear"),
 ])
 def test_geography_never_filters(location, expected):
     row = job(location=location)
@@ -74,7 +75,7 @@ def test_geography_never_filters(location, expected):
     assert geographic_priority(row, candidate, SAN_DIEGO) == expected
     assert len(plan_daily_enrichment([row], residency=candidate, home=SAN_DIEGO)[0]) == 1
     row.update(description="Applicants must reside in Texas.")
-    assert geographic_priority(row, candidate, SAN_DIEGO) == "other"
+    assert geographic_priority(row, candidate, SAN_DIEGO) == "not_open"
 
 
 def test_geography_then_fresh_recent_retry_old_and_matched_backfill():
@@ -86,12 +87,13 @@ def test_geography_then_fresh_recent_retry_old_and_matched_backfill():
             retry("matched", full=True, status="MATCHED_UNVERIFIED", discovered_at=old)]
     for row in rows[2:]:
         row["location"] = "Remote - United States"
-    planned, stats = plan_daily_enrichment(rows, now=NOW, home=SAN_DIEGO)
-    assert keys(planned) == ["new", "recent", "retry", "old", "matched", "hybrid", "other"]
-    assert stats["selected_by_geography"] == {"remote_us": 5, "hybrid_local": 1, "other": 1}
+    planned, stats = plan_daily_enrichment(rows, now=NOW, residency=US_CA, home=SAN_DIEGO)
+    # "other" is a bare "Remote": remote, but it does not say where they hire.
+    assert keys(planned) == ["new", "recent", "retry", "old", "matched", "other", "hybrid"]
+    assert stats["selected_by_geography"] == {"remote_open": 5, "remote_check": 1, "hybrid_local": 1}
 
 
-def test_local_modes_share_source_turns_and_report_separately():
+def test_local_modes_are_ordered_and_reported_separately():
     rows = [
         job("first", source="a", location="San Diego, CA (Onsite)"),
         job("second", source="a", location="San Diego, CA (Hybrid)"),
@@ -101,13 +103,13 @@ def test_local_modes_share_source_turns_and_report_separately():
         job("remote", source="b", location="Remote - US"),
         job("other", source="b", location="Los Angeles, CA (Onsite)"),
     ]
-    # Both modes use the usual tie-breakers and share a single source turn.
+    # Hybrid before on-site (user decision, December 23); each keeps the usual tie-breakers and source turns.
     for score, row in enumerate(reversed(rows), 1):
         row["rule_score"] = score
     ledger = Coverage()
-    planned, stats = plan_daily_enrichment(rows, now=NOW, coverage=ledger, home=SAN_DIEGO)
-    assert keys(planned) == ["remote", "first", "second", "third", "peer", "fourth", "other"]
-    counts = {"remote_us": 1, "onsite_local": 2, "hybrid_local": 3, "other": 1}
+    planned, stats = plan_daily_enrichment(rows, now=NOW, coverage=ledger, residency=US_CA, home=SAN_DIEGO)
+    assert keys(planned) == ["remote", "second", "fourth", "peer", "first", "third", "other"]
+    counts = {"remote_open": 1, "onsite_local": 2, "hybrid_local": 3, "elsewhere": 1}
     assert stats["selected_by_geography"] == stats["eligible_by_geography"] == counts
     report = ledger.finish(SearchRequestBudget(0))
     for unit in ("records", "postings"):
@@ -119,7 +121,7 @@ def test_local_modes_share_source_turns_and_report_separately():
 def test_local_modes_respect_existing_residency_exclusion(location):
     row = job(location=location, residency_status="INELIGIBLE")
     planned, _ = plan_daily_enrichment([row], now=NOW, residency=Residency("US", "CA"), home=SAN_DIEGO)
-    assert len(planned) == 1 and planned[0]["geographic_priority"] == "other"
+    assert len(planned) == 1 and planned[0]["geographic_priority"] == "not_open"
 
 
 def test_repeated_interruptions_do_not_starve_backlog_or_reinstate_exclusions(tmp_path):
@@ -355,7 +357,7 @@ def test_global_stop_carries_into_another_chunk(monkeypatch):
 ])
 def test_revision2_negated_remote_keeps_eligibility(location):
     planned, _ = plan_daily_enrichment([job(location=location)], now=NOW)
-    assert len(planned) == 1 and planned[0]["geographic_priority"] == "other"
+    assert len(planned) == 1 and planned[0]["geographic_priority"] == "unclear"
 
 
 @pytest.mark.parametrize("state", ["applied", "removed", "expired", "new"])

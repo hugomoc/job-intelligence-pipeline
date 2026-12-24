@@ -70,6 +70,7 @@ from src.enrichment.queue_coverage import something_failed, status_text
 from src.ui import bulk_remove, job_search, run_logs
 from src.ui.pending_verification import description_evidence_label
 from src.ui.job_visibility import is_employer_verified
+from src.work_location import GROUP_NAMES, GROUPS, WORK_TYPES
 from src.description_attachment import (
     attachment_form_mode,
     save_attached_description,
@@ -508,13 +509,15 @@ def render_job_listing(job: dict, similar_role=None, select=None) -> None:
                     value
                     for value in [
                         job.get("company_name"),
-                        job.get("location"),
+                        job.get("work_location") or job.get("location"),
                         job.get("salary_text"),
                         ", ".join(job_sources(job)),
                     ]
                     if value
                 )
             )
+            if job.get("work_label"):
+                st.markdown(f"**{job['work_label']}**")
 
         card_state = job_card_state(job)
         with assessment:
@@ -1580,7 +1583,7 @@ with jobs_tab:
             ],
         )
 
-    extra_filter_cols = st.columns([1.4, 2, 2, 2])
+    extra_filter_cols = st.columns([1.4, 2, 2, 2, 1.4])
 
     with extra_filter_cols[0]:
         review_visibility_filter = st.selectbox(
@@ -1623,6 +1626,14 @@ with jobs_tab:
                 "All",
                 *DESCRIPTION_STATE_LABELS.values(),
             ],
+        )
+
+    with extra_filter_cols[4]:
+        work_type_filter = st.selectbox(
+            "Work type",
+            options=["All", *WORK_TYPES],
+            key="jobs-work-type",
+            help="Read from the location, title and full description. The employer's own posting wins.",
         )
 
     selected_title_fits = st.multiselect(
@@ -1726,6 +1737,10 @@ with jobs_tab:
         ]
     search_steps.append(("Description", filtered_jobs))
 
+    if work_type_filter != "All":
+        filtered_jobs = [job for job in filtered_jobs if job.get("work_type") == work_type_filter]
+    search_steps.append(("Work type", filtered_jobs))
+
     selected_title_categories = {
         category
         for category, label in TITLE_FIT_LABELS.items()
@@ -1809,6 +1824,7 @@ with jobs_tab:
         description_state_filter,
         tuple(selected_title_fits),
         search_text.strip(),
+        work_type_filter,
     )
 
     if st.session_state.get(JOBS_FILTER_STATE_KEY) != pagination_filter_state:
@@ -2032,7 +2048,9 @@ with operations_tab:
                 "full_jd_employer_pending", "fit_recommended_employer_pending", "cooldown",
                 "excluded", "retry_disabled", "runnable", "selected")})
             if "selected_by_geography" in queue_stats:
-                st.write("Selected by geographic priority", queue_stats["selected_by_geography"])
+                st.write("Selected by location", {
+                    GROUP_NAMES[group]: queue_stats["selected_by_geography"][group]
+                    for group in GROUPS if group in queue_stats["selected_by_geography"]})
                 st.write("Selected by source", queue_stats["selected_by_source"])
                 st.caption(f"Resuming {queue_stats['resumed']} unvisited turns. "
                            f"Deferred by manual limits {queue_stats['manual_deferrals']}.")

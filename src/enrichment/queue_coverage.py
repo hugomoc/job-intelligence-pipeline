@@ -70,8 +70,8 @@ class Coverage:
                 for name, count in counts.items():
                     row[unit][name] += count * n
 
-    def plan(self, groups, ordered, selected, residency, unhandled, representative, home=None):
-        from src.enrichment.daily_queue import geographic_priority
+    def plan(self, groups, ordered, selected, candidate, unhandled, representative):
+        from src.enrichment.daily_queue import location_group
         self.planned = True
         selected_keys = {j["record_key"] for j in selected}
         candidates = {job["record_key"]: job for job in ordered}
@@ -82,10 +82,11 @@ class Coverage:
             rep = job or representative(available or members)
             key = rep["record_key"]
             labels = {m["record_key"]: (str(m.get("source") or "unknown"),
-                                        geographic_priority(m, residency, home)) for m in members}
-            # Posting totals are attributed to the representative. Each raw
-            # observation keeps its own source and geographic classification.
-            self.members[key] = [("postings", *labels[key], 1)]
+                                        location_group([m], candidate)) for m in members}
+            # Posting totals: the representative's source and the location group of the whole
+            # job. Each raw observation keeps its own source and location group.
+            place = job.get("geographic_priority") if job else None
+            self.members[key] = [("postings", labels[key][0], place or location_group(members, candidate), 1)]
             raw = Counter(labels.values())
             self.members[key].extend(("records", *pair, n) for pair, n in raw.items())
             self._add(key, inventory=1)

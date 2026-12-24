@@ -835,9 +835,16 @@ _WEAK = re.compile(
     r"|office|hybrid|on[- ]?site|in[- ]person|not|cannot|can't|isn't|unavailable|ineligible)\b", re.I)
 
 
+# "Eligible for fully remote work from any location in the United States" says where the role can
+# be done (Manulife). "Eligible" alone ("telework eligible") stays WEAK.
+_ELIGIBLE_ANYWHERE = re.compile(
+    rf"\beligible\s+for\s+(?=(?:100\s*%|fully|entirely|completely)\s+{_REMOTE_WORDS}\b[^.]{{0,40}}?"
+    rf"\bfrom\s+(?:any\s+location|anywhere)\s+(?:in|within|across)\s+{_US}\b)", re.I)
+
+
 def remote_work_level(sentence) -> str | None:
     """'strong', 'weak' or None (no mention of remote work) for one sentence."""
-    text = re.sub(_US_DOTS, "US", str(sentence or ""))
+    text = _ELIGIBLE_ANYWHERE.sub("", re.sub(_US_DOTS, "US", str(sentence or "")))
     strong = _STRONG_ANYWHERE.search(text) or _STRONG_FULLY.search(text)
     if strong and not _WEAK.search(text):
         return "strong"

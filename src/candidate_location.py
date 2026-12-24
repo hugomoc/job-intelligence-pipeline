@@ -161,8 +161,7 @@ def _conflicting(city, state, zip_code) -> bool:
     return place_counties is not None and not (zip_counties & place_counties)
 
 
-def home_area_for_resume(resume_hash, connection=None) -> HomeArea | None:
-    """The active resume's home area; None when there is no reliable location."""
+def _active_resume_text(resume_hash, connection=None):
     if not resume_hash:
         return None
     from contextlib import nullcontext
@@ -178,4 +177,49 @@ def home_area_for_resume(resume_hash, connection=None) -> HomeArea | None:
                             [active]).fetchone()
         except Exception:
             return None
-    return resolve_home_area(parse_resume_location(row[0] if row else None))
+    return row[0] if row else None
+
+
+def home_area_for_resume(resume_hash, connection=None) -> HomeArea | None:
+    """The active resume's home area; None when there is no reliable location."""
+    return resolve_home_area(parse_resume_location(_active_resume_text(resume_hash, connection)))
+
+
+_COUNTRY_LINE_PARTS = 3
+
+
+def parse_resume_country(text) -> str:
+    """The country (ISO code) of an address outside the US in the contact header ("Toronto, ON, Canada"),
+    or an empty string. A US address needs no country: its state names it (``parse_resume_location``)."""
+    from src.geography.world_cities import COUNTRY_NAMES, fold
+    codes = {fold(name): code for code, name in COUNTRY_NAMES.items()} | {"uk": "GB", "usa": "US"}
+    found = set()
+    for number, line in enumerate(str(text or "").splitlines()):
+        if number >= _HEADER_LINES or (_SECTION.match(line) and number) or _DATE_RANGE.search(line):
+            break
+        for segment in _SEGMENTS.split(line.strip()):
+            if _NOT_RESIDENCE.search(segment):
+                break
+            parts = [part.strip() for part in segment.strip(" ,").split(",")]
+            if 2 <= len(parts) <= _COUNTRY_LINE_PARTS and fold(parts[-1]) in codes:
+                found.add(codes[fold(parts[-1])])
+    return next(iter(found)) if len(found) == 1 else ""
+
+
+def candidate_for_resume(resume_hash, connection=None):
+    """Home area, country and residency of the active resume (src/work_location.py).
+
+    A resume without an address gives no home area; its country and residency then stay the
+    configured ones, which the residency rules already use.
+    """
+    from src.geography.world_cities import COUNTRY_NAMES
+    from src.residency_eligibility import Residency, configured_residency
+    from src.work_location import Candidate
+    text = _active_resume_text(resume_hash, connection)
+    location = parse_resume_location(text)
+    if location is not None and location.state:
+        return Candidate.of(Residency("US", location.state), resolve_home_area(location))
+    home, country = resolve_home_area(location), parse_resume_country(text)
+    if country and country != "US":
+        return Candidate(home, country, Residency(COUNTRY_NAMES[country] if country != "GB" else "GB"))
+    return Candidate.of(configured_residency(), home)

@@ -2400,11 +2400,8 @@ def load_all_jobs(
     from src.actionability import settings as actionability_settings, now_utc
     actionability_config, actionability_now = evaluation or (actionability_settings(), now_utc())
     candidate_residency = configured_residency()
+    _attach_work_location(jobs, _candidate(selected_resume_hash, snapshot), candidate_residency)
     for job in jobs:
-        residency_description = job.pop("residency_description")
-        residency = job_residency(dict(job, description=residency_description), candidate_residency)
-        job["residency_status"] = residency.status
-        job["residency_evidence"] = residency.evidence
         job["has_current_complete_ai_assessment"] = (
             has_current_complete_ai_score(job)
         )
@@ -2422,6 +2419,86 @@ def load_all_jobs(
         job["enrichment_priority_reason"] = enrichment_priority.reason
 
     return jobs if for_session_snapshot else prepare_job_display(jobs)
+
+
+def _candidate(resume_hash, connection=None):
+    from src.candidate_location import candidate_for_resume
+    return candidate_for_resume(resume_hash, connection)
+
+
+def _attach_work_location(jobs, candidate, candidate_residency):
+    """Residency, work type and location group of every row, once per load.
+
+    The copies on one card are read together, so each of them carries the job's own type and
+    group whichever copy is shown. The description is dropped here, as before.
+    """
+    from src import work_location
+    cards, copies = {}, []
+    for job in jobs:
+        description = job.pop("residency_description")
+        described = dict(job, description=description)
+        residency = job_residency(described, candidate_residency)
+        job["residency_status"], job["residency_evidence"] = residency.status, residency.evidence
+        if candidate.residency != candidate_residency:
+            residency = job_residency(described, candidate.residency)
+        copy = work_location.evidence(dict(described, residency_status=residency.status))
+        copies.append(copy)
+        cards.setdefault(job.get("job_card") or "record:" + job["record_key"], []).append(copy)
+    work = {card: work_location.classify(members, candidate) for card, members in cards.items()}
+    for job, copy in zip(jobs, copies):
+        job.update(work_location.fields(copy, work[job.get("job_card") or "record:" + job["record_key"]],
+                                        candidate.country))
+
+
+def location_order(connection, record_keys, resume_hash) -> dict:
+    """{record key: sort key} for a list of jobs to score: location group, AI score, newest.
+
+    Every copy of each job is read together, as on the Jobs page. A copy with an unproven link
+    or another job's description adds nothing (see ``work_location.evidence``).
+    """
+    from src import job_groups, work_location
+    if not record_keys:
+        return {}
+    grouped = job_groups.active(connection)
+    has_attempts = _has_enrichment_attempts(connection)
+    known = {name for name, in connection.execute("""
+        SELECT column_name FROM information_schema.columns
+        WHERE table_schema = 'main' AND table_name = 'job_enrichment_attempts'""").fetchall()} if has_attempts else set()
+
+    def attempt(column, name=None):
+        return (f"e.{column}" if column in known else "NULL") + f" AS {name or column}"
+
+    copies_sql = """
+        SELECT DISTINCT g.record_key, g.job_group AS job, g.link_unproven, g.description_withheld
+        FROM job_groups g WHERE g.job_group IN (SELECT job_group FROM job_groups JOIN wanted USING(record_key))
+        UNION SELECT record_key, record_key, false, false FROM wanted
+        WHERE record_key NOT IN (SELECT record_key FROM job_groups)""" if grouped else """
+        SELECT record_key, record_key AS job, false AS link_unproven, false AS description_withheld FROM wanted"""
+    attempts_join = "LEFT JOIN job_enrichment_attempts e USING(record_key)" if has_attempts else ""
+    cursor = connection.execute(f"""
+        WITH wanted AS (SELECT unnest(?::VARCHAR[]) AS record_key), copies AS ({copies_sql})
+        SELECT r.record_key, c.job, c.link_unproven, c.description_withheld, r.title, r.location, r.description,
+               r.discovered_at, {attempt("status", "enrichment_status")}, {attempt("official_url_status")},
+               {attempt("official_resolved_title")}, {attempt("official_resolved_location")},
+               {attempt("resolved_candidate_location")}, {attempt("description_source")}
+        FROM copies c JOIN raw_jobs r USING(record_key)
+        {attempts_join}
+    """, [list(record_keys)])
+    columns = [column[0] for column in cursor.description]
+    rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+    from src.description_attachment import annotate_description_attachments
+    annotate_description_attachments(connection, rows)
+    candidate = _candidate(resume_hash, connection)
+    copies = {}
+    for row in rows:
+        copies.setdefault(row["job"], []).append(work_location.evidence(row, candidate.residency))
+    groups = {job: work_location.classify(members, candidate).group for job, members in copies.items()}
+    return {row["record_key"]: work_location.order_key(row, groups[row["job"]]) for row in rows}
+
+
+def _in_location_order(jobs, order):
+    """Ties keep the order the jobs came in."""
+    return sorted(jobs, key=lambda job: order[job["record_key"]])
 
 
 def verified_display_representative_rank(job: dict[str, Any]) -> tuple:
@@ -2606,15 +2683,17 @@ def prepare_job_display(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             job["job_copies"] = others
 
     from src.ui.date_filters import pacific_date
+    from src.work_location import GROUP_ORDER
     title_tier = {'STRONG_MATCH': 0, 'POSSIBLE_MATCH': 1}
 
     def display_order(job):
-        # Scored first by score; then newest Pacific discovery day, with strong
-        # title matches ahead of possible ones within the same day.
+        # The location group first (src/work_location.py). Within it scored first by score;
+        # then newest Pacific discovery day, with strong title matches ahead of possible ones
+        # within the same day.
         score = job.get('ai_score')
         ingested = normalize_datetime(job.get('discovered_at'))
         day = pacific_date(ingested)
-        return (score is None, -(score if score is not None else 0),
+        return (GROUP_ORDER.get(job.get('work_group'), 0), score is None, -(score if score is not None else 0),
                 -(day.toordinal() if day else 0),
                 title_tier.get(job.get('title_classification'), 2),
                 -(ingested.timestamp() if ingested else float('-inf')),
@@ -3318,6 +3397,7 @@ def load_candidate_jobs(
         columns = [description[0] for description in cursor.description]
         candidates = job_groups.usable(connection, [dict(zip(columns, row)) for row in cursor.fetchall()])
         aliases = _posting_group_aliases(connection, candidates)
+        order = location_order(connection, [job["record_key"] for job in candidates], resume_hash)
 
     candidate_residency = configured_residency()
     # Assessment eligibility (not UI visibility): trusted sources, or an
@@ -3330,7 +3410,7 @@ def load_candidate_jobs(
                if _posting_level_restriction(job)
                or classify_scoring_title(job["title"]).category == FILTERED_OUT
                or job_residency(job, candidate_residency).status == INELIGIBLE}
-    return _one_eligible_per_posting_group(candidates, assessable & admitted, blocked)[:limit]
+    return _in_location_order(_one_eligible_per_posting_group(candidates, assessable & admitted, blocked), order)[:limit]
 
 
 def count_cached_canonical_scores(
@@ -3552,6 +3632,7 @@ def load_unscreened_job_eligibility_candidates(
         columns = [description[0] for description in cursor.description]
         candidates = job_groups.usable(connection, [dict(zip(columns, row)) for row in cursor.fetchall()])
         aliases = _posting_group_aliases(connection, candidates)
+        order = location_order(connection, [job["record_key"] for job in candidates], resume_hash)
 
     # Assessment eligibility (not UI visibility): trusted sources, or an
     # unverified job whose own stored description is a FULL_JD.
@@ -3559,7 +3640,7 @@ def load_unscreened_job_eligibility_candidates(
     admitted = {job["record_key"] for job in apply_admission_gate(jobs=candidates, resume_hash=resume_hash)}
     apply_admission_gate(jobs=aliases, resume_hash=resume_hash)        # attaches critical gaps only
     blocked = {job["posting_group"] for job in [*candidates, *aliases] if _posting_level_restriction(job)}
-    return _one_eligible_per_posting_group(candidates, assessable & admitted, blocked)[:limit]
+    return _in_location_order(_one_eligible_per_posting_group(candidates, assessable & admitted, blocked), order)[:limit]
 
 
 def reviewable_job_metrics(reviewable_jobs: list[dict[str, Any]]) -> dict[str, Any]:
