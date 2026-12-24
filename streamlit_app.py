@@ -22,6 +22,7 @@ from src.repositories.recommendation_repository import (
     derive_fit_priority,
     load_all_jobs,
     load_pipeline_operation_metrics,
+    resolve_display_resume_hash,
     update_application_status,
 )
 from src.resume.extractor import ResumeExtractionError, create_resume_hash
@@ -36,6 +37,7 @@ from src.ui.daily_workflow_service import (
     requested_score_limit,
     run_description_enrichment,
     run_email_ingestion,
+    run_missing_requirements_check,
     run_unscored_job_backlog,
 )
 from src.job_screening import (
@@ -49,7 +51,7 @@ from src.ui.job_recommendation_service import (
     prepare_resume_upload,
     process_resume_upload,
 )
-from src import closed_jobs, run_lock, run_summary, text_results
+from src import closed_jobs, missing_requirements, run_lock, run_summary, text_results
 from src.database import database_kept_open, locked_message, wait_for_lock
 from src.ui.job_copies import (LINK_WARNING, applied_note, closed_note, job_sources, matches_status, render_copies, render_repeats,
     render_waiting, split_jobs)
@@ -541,6 +543,8 @@ def render_job_listing(job: dict, similar_role=None, select=None) -> None:
         card_state = job_card_state(job)
         with assessment:
             render_assessment_badges(job, pipeline_state.label)
+            if missing_line := missing_requirements.card_markdown(job):
+                st.caption(missing_line)
             st.markdown(f"**{card_state}**")
             st.caption(APPLICATION_STATUS_LABELS.get(application_status, application_status))
             if job.get("application_status_conflict"):
@@ -2039,6 +2043,19 @@ with pending_verification_tab:
         render_pending_verification(st, pending_cached["rows"])
 
 
+def check_missing_requirements(jobs):
+    def work():
+        try:
+            with st.spinner(f"Checking {len(jobs)} jobs…"):
+                st.session_state["missing_requirements_result"] = run_missing_requirements_check(
+                    jobs, resolve_display_resume_hash(st.session_state.get("resume_hash"))).line()
+        except DailyWorkflowError as error:
+            st.session_state["missing_requirements_result"] = str(error)
+        invalidate_data(st.session_state, "missing requirements checked")
+    run_lock.run_to_the_end(work)
+    st.rerun()
+
+
 with operations_tab:
     with preserve_workflow_on_error():
         st.subheader("Run summary")
@@ -2118,6 +2135,18 @@ with operations_tab:
             ], hide_index=True)
         except Exception:
             st.caption("Runnable queue diagnostics unavailable; ingest jobs and refresh the saved view.")
+
+        st.subheader("Missing requirements")
+        if missing_result := st.session_state.pop("missing_requirements_result", None):
+            st.info(missing_result)
+        not_checked = missing_requirements.unchecked(saved_jobs)
+        next_checked = not_checked[:missing_requirements.MAX_JOBS_PER_RUN]
+        st.caption(f"{len(not_checked)} open jobs scoring {missing_requirements.REVIEW_MIN_SCORE} or more are not checked yet. One click checks at most "
+                   f"{missing_requirements.MAX_JOBS_PER_RUN}. The cost is an estimate; the AI's thinking can change it.")
+        if may_start(st.button(
+                f"Check {len(next_checked)} jobs (about ${missing_requirements.estimated_cost(next_checked):.2f})",
+                key="check-missing-requirements", disabled=not next_checked)):
+            check_missing_requirements(next_checked)
 
         st.caption(
             "Use the sidebar daily run controls to ingest email folders "

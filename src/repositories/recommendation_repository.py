@@ -2345,7 +2345,8 @@ def load_all_jobs(
     from src.description_attachment import annotate_description_attachments
     with (nullcontext(snapshot) if snapshot is not None else get_connection()) as connection:
         annotate_description_attachments(connection, jobs)
-
+        from src import missing_requirements
+        missing_requirements.attach(connection, jobs, selected_resume_hash)
 
     for job in jobs:
         if not job.get("title_classification"):

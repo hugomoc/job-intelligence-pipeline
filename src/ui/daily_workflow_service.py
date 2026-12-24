@@ -23,11 +23,13 @@ from src.run_summary import RunSummary
 from src.drain_enrichment_backlog import RateLimitGuard
 from src.enrichment.official_job_resolver import PublicSearchCircuit
 
+from src import missing_requirements
 from src.config_loader import load_searches, load_sources
 from src.database import (
     database_kept_open,
     get_processed_email_count,
     get_raw_jobs,
+    locked_message,
     waits_for_database,
 )
 from src.enrich_jobs import (
@@ -587,6 +589,26 @@ def _scoring_limit_lines(mode, requested, effective, eligible, cap):
     return (f"Scoring limit: {requested} (explicit selection); effective limit: {effective}",)
 
 
+def check_missing_after_scoring(record_keys, resume_hash) -> str:
+    """The daily run's last step. It reports a problem and never stops the run."""
+    try:
+        return missing_requirements.check_new_scores(record_keys, resume_hash).line()
+    except Exception as error:
+        return f"Missing requirements: not checked ({type(error).__name__})."
+
+
+@waits_for_database(DailyWorkflowError)
+def run_missing_requirements_check(jobs, resume_hash) -> missing_requirements.CheckSummary:
+    """The Operations button: at most 250 open jobs that were not checked yet."""
+    try:
+        return missing_requirements.check(jobs, resume_hash)
+    except Exception as error:
+        if locked_message(error):
+            raise
+        print(f"Missing requirements check failed: {type(error).__name__}")
+        raise DailyWorkflowError("Missing requirements could not be checked. Please try again later.") from error
+
+
 @waits_for_database(DailyWorkflowError)
 @stage("backlog")
 def run_unscored_job_backlog(
@@ -742,6 +764,9 @@ def run_unscored_job_backlog(
             + enrichment_summary.log_lines
             + ("",)
         )
+        if workflow == "ingest_enrich_score":
+            log_lines += (check_missing_after_scoring(
+                getattr(summary, "saved_record_keys", ()), summary.resume_hash),)
         combined_log_lines = (
             enrichment_log_lines
             + ("AI scoring",)
