@@ -5,6 +5,7 @@ import copy
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
+from src.score_labels import cutoffs
 from src.repositories import recommendation_repository as repo
 from src.ui import jobs_snapshot as session
 from src.ui.daily_workflow_service import ScoringBacklogStatus
@@ -26,7 +27,7 @@ def sample(key='a', **extra):
 
 def initialize_session(rows):
     return {'jobs_snapshot':rows,'jobs_snapshot_resume_hash':'resume-1',
-        'jobs_snapshot_version':1,'jobs_snapshot_dirty':False,
+        'jobs_snapshot_version':1,'jobs_snapshot_dirty':False,'jobs_label_cutoffs':cutoffs(),
         'scoring_backlog_snapshot':{'key':('resume-1',0,0),'status':ScoringBacklogStatus(
             'resume-1',10,len(rows),tuple(j['canonical_job_key'] for j in rows))}}
 

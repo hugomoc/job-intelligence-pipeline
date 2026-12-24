@@ -16,6 +16,13 @@ clean-targets:
   - target
   - dbt_packages
 
+# The same values as src/score_labels.py (checked by src/test_score_cutoffs.py).
+vars:
+  apply_min_score: 85
+  review_min_score: 75
+  old_review_floor: 50
+  unknown_eligibility: "Needs confirmation (UNKNOWN personal eligibility)"
+
 models:
   job_intelligence:
     staging:

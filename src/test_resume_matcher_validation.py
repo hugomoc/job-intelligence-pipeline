@@ -543,7 +543,7 @@ def test_databricks_operational_ownership_is_central_without_explicit_required_l
     match = scored_match(profile, "Senior Analytics Engineer", description)
 
     assert match.recommendation == "review"
-    assert match.overall_score == 74
+    assert match.overall_score == 84
     assert any(
         "Databricks" in risk for risk in match.analysis.risk_factors
     )
@@ -668,7 +668,7 @@ def test_nonmandatory_central_specialization_caps_to_review_not_skip() -> None:
     )
 
     assert match.recommendation == "review"
-    assert match.overall_score == 74
+    assert match.overall_score == 84
     assert match.analysis.hard_requirements_missing == []
     assert any(
         "healthcare claims" in risk
@@ -885,7 +885,7 @@ def test_incomplete_description_can_still_be_skip() -> None:
 def test_ai_first_score_is_not_recomputed_from_components() -> None:
     analysis = make_analysis([], score=95).model_copy(
         update={
-            "overall_score": 63,
+            "overall_score": 78,
             "recommendation": "review",
             "summary": (
                 "Strong generic BI fit, but a central hands-on technology "
@@ -902,7 +902,7 @@ def test_ai_first_score_is_not_recomputed_from_components() -> None:
         ) * 12,
         analysis=analysis,
     )
-    assert match.overall_score == 63
+    assert match.overall_score == 78
     assert match.recommendation == "review"
 
 
@@ -981,7 +981,7 @@ def test_unknown_location_gap_cannot_force_skip() -> None:
         analysis=analysis,
     )
 
-    assert match.overall_score == 50
+    assert match.overall_score == 75
     assert match.recommendation == "review"
     assert match.analysis.hard_requirements_missing == []
     assert not any(
@@ -1025,7 +1025,7 @@ def test_explicit_california_location_removes_location_gap() -> None:
         analysis=analysis,
     )
 
-    assert match.overall_score == 50
+    assert match.overall_score == 75
     assert match.recommendation == "review"
     assert match.analysis.hard_requirements_missing == []
 
@@ -1146,7 +1146,7 @@ def test_openai_schema_makes_nested_requirement_rows_strict() -> None:
 def test_requirement_matches_are_explanatory_only() -> None:
     analysis = make_analysis([], score=95).model_copy(
         update={
-            "overall_score": 82,
+            "overall_score": 92,
             "recommendation": "apply",
             "requirement_matches": [
                 RequirementMatch(
@@ -1173,7 +1173,7 @@ def test_requirement_matches_are_explanatory_only() -> None:
         analysis=analysis,
     )
 
-    assert match.overall_score == 82
+    assert match.overall_score == 92
     assert match.recommendation == "apply"
     assert len(match.analysis.requirement_matches) == 2
     assert match.analysis.requirement_matches[1].match == "gap"
@@ -1301,16 +1301,16 @@ def test_v8_score_only_result_maps_directly_to_durable_score() -> None:
 
 def test_v8_score_only_recommendation_uses_score_band_only() -> None:
     assert fit_score_to_job_match_analysis(
-        FitScore(fit_score=49)
+        FitScore(fit_score=74)
     ).recommendation == "skip"
     assert fit_score_to_job_match_analysis(
-        FitScore(fit_score=50)
-    ).recommendation == "review"
-    assert fit_score_to_job_match_analysis(
-        FitScore(fit_score=74)
-    ).recommendation == "review"
-    assert fit_score_to_job_match_analysis(
         FitScore(fit_score=75)
+    ).recommendation == "review"
+    assert fit_score_to_job_match_analysis(
+        FitScore(fit_score=84)
+    ).recommendation == "review"
+    assert fit_score_to_job_match_analysis(
+        FitScore(fit_score=85)
     ).recommendation == "apply"
 
 

@@ -1,5 +1,6 @@
 """Explicit per-session ownership; no global or cross-user recommendation cache."""
 from dataclasses import replace
+from src import score_labels
 from src.similar_role_history import HistoryIndex, HistorySummary, read_history_records, role_key
 from src.repositories.recommendation_repository import (
     classify_job_review_bucket, calculate_enrichment_priority, reviewable_job_metrics,
@@ -21,11 +22,13 @@ def invalidate_data(state, reason):
 def jobs_snapshot(state, resume_hash, loader, dataset_token=None):
     if ('jobs_snapshot' not in state or state.get('jobs_snapshot_dirty')
             or state.get('jobs_snapshot_resume_hash') != resume_hash
-            or state.get('jobs_candidate_token') != dataset_token):
+            or state.get('jobs_candidate_token') != dataset_token
+            or state.get('jobs_label_cutoffs') != score_labels.cutoffs()):
         jobs = loader(resume_hash=resume_hash)
         state.pop('similar_role_snapshot', None)
         state['jobs_candidate_token'] = dataset_token
         state['jobs_snapshot'] = jobs
+        state['jobs_label_cutoffs'] = score_labels.cutoffs()
         state['jobs_snapshot_resume_hash'] = resume_hash
         state['jobs_snapshot_dirty'] = False
         state['jobs_snapshot_version'] = state.get('jobs_snapshot_version', 0) + 1

@@ -78,6 +78,7 @@ from src.ai.resume_profiler import (
 
 from src.description_quality import MINIMUM_FULL_DESCRIPTION_WORDS, assess_description_quality
 from src.ai.scoring_input_fingerprint import build_receipt, effective_input_sha256
+from src.score_labels import APPLY_MIN_SCORE, REVIEW_MIN_SCORE, UNKNOWN_ELIGIBILITY, label_for_score
 
 
 
@@ -903,7 +904,7 @@ def validate_missing_qualifications(
             if decision["keep_hard_gap"]:
                 hard_missing.append(gap)
             elif decision.get("personal_evidence", {}).get("state") == "UNKNOWN":
-                risks.append(f"Needs confirmation (UNKNOWN personal eligibility): {decision['personal_evidence']['kind']}; no explicit candidate fact supplied.")
+                risks.append(f"{UNKNOWN_ELIGIBILITY}: {decision['personal_evidence']['kind']}; no explicit candidate fact supplied.")
             elif decision["reason"] in {"mandatory status not established", "vendor examples not mandatory; broader capability needs review"}:
                 risks.append(f"Unconfirmed qualification (mandatory JD evidence unavailable): {gap}")
     preferred_missing = remove_demonstrated_missing_items(
@@ -942,28 +943,21 @@ def determine_recommendation(
     # Incomplete postings must not be approved from title
     # or email metadata alone. They can still be skipped
     # when the limited evidence is clearly weak.
-    if not description_complete:
-        if overall_score < 50:
-            return "skip"
+    label = label_for_score(overall_score)
 
-        return "review"
+    if not description_complete:
+        return "skip" if label == "skip" else "review"
 
     if analysis.hard_requirements_missing:
         return "skip"
 
-    if overall_score < 50:
-        return "skip"
+    if label == "apply" and analysis.confidence not in {
+        "high",
+        "medium",
+    }:
+        return "review"
 
-    if (
-        overall_score >= 75
-        and analysis.confidence in {
-            "high",
-            "medium",
-        }
-    ):
-        return "apply"
-
-    return "review"
+    return label
 
 
 FIT_SUMMARY_NEGATIONS = (
@@ -1291,16 +1285,12 @@ def _legacy_recommendation_for_fit(
     analysis: FitAnalysis,
 ) -> Literal["apply", "review", "skip"]:
     """Map the direct AI fit score to the existing UI recommendation labels."""
-    if analysis.fit_score < 50:
-        return "skip"
+    label = label_for_score(analysis.fit_score)
 
-    if analysis.required_gaps:
+    if label == "apply" and analysis.required_gaps:
         return "review"
 
-    if analysis.fit_score >= 75:
-        return "apply"
-
-    return "review"
+    return label
 
 
 def fit_score_to_job_match_analysis(
@@ -1308,13 +1298,6 @@ def fit_score_to_job_match_analysis(
 ) -> JobMatchAnalysis:
     """Adapt a v8 score-only result to the existing durable storage schema."""
     score = result.fit_score
-
-    if score < 50:
-        recommendation: Literal["apply", "review", "skip"] = "skip"
-    elif score >= 75:
-        recommendation = "apply"
-    else:
-        recommendation = "review"
 
     return JobMatchAnalysis(
         title_fit=score,
@@ -1324,7 +1307,7 @@ def fit_score_to_job_match_analysis(
         industry_fit=score,
         location_fit=100,
         overall_score=score,
-        recommendation=recommendation,
+        recommendation=label_for_score(score),
         confidence="high",
         matching_strengths=[],
         hard_requirements_missing=[],
@@ -1785,8 +1768,7 @@ def normalize_personal_eligibility(
         elif state == "UNKNOWN":
             saw_nonfailing_personal = True
             risks.append(
-                "Needs confirmation (UNKNOWN personal eligibility): "
-                f"{evidence['kind']}; no explicit candidate fact supplied."
+                f"{UNKNOWN_ELIGIBILITY}: {evidence['kind']}; no explicit candidate fact supplied."
             )
         elif state == "MEETS":
             saw_nonfailing_personal = True
@@ -1903,13 +1885,15 @@ def build_resume_job_match(
             and saw_nonfailing_personal
             and not analysis.hard_requirements_missing
         ):
-            overall_score = max(overall_score, 50)
+            overall_score = max(overall_score, REVIEW_MIN_SCORE)
             recommendation = "review"
 
+        # REVIEW may stand on a higher score (another reason can lower a label);
+        # no label may stand on a score below its own cut-off.
+        score_label = label_for_score(overall_score)
         invalid_score_band = (
-            (recommendation == "apply" and overall_score < 75)
-            or (recommendation == "review" and overall_score < 50)
-            or (recommendation == "skip" and overall_score >= 50)
+            (recommendation == "skip") != (score_label == "skip")
+            or (recommendation == "apply" and score_label != "apply")
         )
         if invalid_score_band:
             raise ResumeMatcherError(
@@ -2127,7 +2111,7 @@ def build_resume_job_match(
     ):
         overall_score = min(
             overall_score,
-            74,
+            APPLY_MIN_SCORE - 1,
         )
 
     # A title-only or partial posting must never appear
@@ -2146,7 +2130,7 @@ def build_resume_job_match(
     clean_risks = []
     for risk in analysis.risk_factors:
         personal = personal_requirement_evidence(risk, str(job.get("description") or ""), resume_profile)
-        clean_risks.append(f"Needs confirmation (UNKNOWN personal eligibility): {personal['kind']}; no explicit candidate fact supplied." if personal and personal["state"] == "UNKNOWN" else risk)
+        clean_risks.append(f"{UNKNOWN_ELIGIBILITY}: {personal['kind']}; no explicit candidate fact supplied." if personal and personal["state"] == "UNKNOWN" else risk)
     analysis = analysis.model_copy(update={"risk_factors": list(dict.fromkeys(clean_risks))})
     recommendation = determine_recommendation(
         overall_score=overall_score,
@@ -2156,7 +2140,7 @@ def build_resume_job_match(
         ),
     )
 
-    if recommendation == "apply" and any(risk.startswith("Needs confirmation (UNKNOWN personal eligibility)") for risk in analysis.risk_factors):
+    if recommendation == "apply" and any(risk.startswith(UNKNOWN_ELIGIBILITY) for risk in analysis.risk_factors):
         recommendation = "review"
 
     return ResumeJobMatch(

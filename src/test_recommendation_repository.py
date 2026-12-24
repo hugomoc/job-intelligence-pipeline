@@ -2660,7 +2660,7 @@ def test_load_all_jobs_reads_current_exact_score_without_mart_refresh() -> None:
             )
             connection.execute(
                 """
-                UPDATE resume_job_scores SET overall_score=82,
+                UPDATE resume_job_scores SET overall_score=92,
                     recommendation='apply',hard_requirements_missing='[]',
                     risk_factors='["review domain"]',summary='corrected summary'
                 WHERE record_key='current-exact'
@@ -2669,7 +2669,7 @@ def test_load_all_jobs_reads_current_exact_score_without_mart_refresh() -> None:
 
         jobs = {j['record_key']: j for j in load_all_jobs('resume-1', for_session_snapshot=True)}
         exact = jobs['current-exact']
-        assert exact['ai_score'] == 82
+        assert exact['ai_score'] == 92
         assert exact['recommendation'] == 'apply'
         assert exact['hard_requirements_missing'] == []
         assert exact['risk_factors'] == ['review domain']
@@ -2691,7 +2691,7 @@ def test_load_all_jobs_reads_current_exact_score_without_mart_refresh() -> None:
             connection.execute('DELETE FROM job_enrichment_attempts')
 
         assert next(j for j in load_all_jobs('resume-1', for_session_snapshot=True)
-                    if j['record_key']=='current-exact')['ai_score'] == 82
+                    if j['record_key']=='current-exact')['ai_score'] == 92
         for assignment in (
             "description_complete=false",
             "prompt_version='old'",

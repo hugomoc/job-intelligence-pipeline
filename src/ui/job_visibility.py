@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import Any
 from src.job_title_filter import classify_job_title
 from src.residency_eligibility import INELIGIBLE
+from src.score_labels import label_for_score
 
 from src.enrichment.official_job_resolver import (
     OFFICIAL_FOUND_VERIFIED,
@@ -169,25 +170,17 @@ def classify_job_fit_bucket(
 
     score = _score_value(job.get("ai_score"))
     recommendation = _normalized(job.get("recommendation"))
-    confidence = _normalized(job.get("confidence"))
     fit_priority = _normalized(job.get("fit_priority_label"))
     priority_source = _normalized(job.get("fit_priority_source"))
 
-    if recommendation == "apply":
-        return REVIEW_BUCKET_RECOMMENDED
-
-    if recommendation in {"consider", "review"} and (
-        score is not None and score >= 50
-    ):
-        return REVIEW_BUCKET_RECOMMENDED
-
-    if score is not None and score >= 60:
-        return REVIEW_BUCKET_RECOMMENDED
-
-    if recommendation == "skip" and confidence == "high":
+    # The label already follows the cut-offs (src/score_labels.py); no second set of limits here.
+    if recommendation == "skip":
         return REVIEW_BUCKET_LOW_FIT
 
-    if score is not None and score < 50:
+    if recommendation in {"apply", "consider", "review"}:
+        return REVIEW_BUCKET_RECOMMENDED
+
+    if score is not None and label_for_score(score) == "skip":
         return REVIEW_BUCKET_LOW_FIT
 
     if fit_priority == "low" and priority_source == "ai assessment":

@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from urllib.parse import unquote, urlsplit
 
 from src import database
+from src.score_labels import current_label
 
 
 class CandidateIdentityError(ValueError):
@@ -497,6 +498,9 @@ def overlay_saved_scores(connection,resume_hash,jobs):
     if not candidate:
         if tables_exist(connection) and connection.execute('SELECT count(*) FROM candidates').fetchone()[0]:
             raise CandidateIdentityError('Select a registered candidate; this resume has not been confirmed')
+        for job in jobs:
+            if job.get('recommendation'):
+                job['recommendation'] = current_label(job.get('ai_score'), job['recommendation'], job.get('risk_factors'))
         return
     active = assessment_lookup(connection,candidate)
     identities = _completion_identities(connection)
@@ -512,6 +516,7 @@ def overlay_saved_scores(connection,resume_hash,jobs):
         score = saved['score']
         for field in ['recommendation','confidence','title_fit','skills_fit','experience_fit','seniority_fit','industry_fit','location_fit','requirement_matches','matching_strengths','hard_requirements_missing','preferred_qualifications_missing','risk_factors','summary','description_word_count','description_complete']:
             job[field] = score.get(field)
+        job['recommendation'] = current_label(score['overall_score'], score['recommendation'], score.get('risk_factors'))
         job.update(ai_score=score['overall_score'], ai_prompt_version=score['prompt_version'],
             ai_scored_at=score['scored_at'], ai_model_name=score['model_name'],
             ai_score_scope='same_job' if from_copy else 'exact' if saved['record_key']==job['record_key'] else 'verified_posting',

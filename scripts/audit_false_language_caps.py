@@ -17,6 +17,7 @@ import duckdb
 from src.ai.resume_matcher import confirmed_mandatory_personal_mismatches
 from src.ai.resume_profiler import ResumeProfile
 from src.database import DATABASE_PATH
+from src.score_labels import label_for_score
 
 
 def audit(database_path: Path) -> dict:
@@ -91,7 +92,7 @@ def audit(database_path: Path) -> dict:
                     item["status"] = "candidate_restore"
                     item["proposed_score"] = raw_score
                     item["proposed_recommendation"] = (
-                        "apply" if raw_score >= 75 else "review"
+                        label_for_score(raw_score)
                     )
                     item["reason"] = (
                         "No mandatory personal mismatch remains; proposed only, "

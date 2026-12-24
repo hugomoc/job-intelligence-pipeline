@@ -40,6 +40,7 @@ from src.posting_association import (
     shared_matched_scope, excluded_observations,
 )
 from src.residency_eligibility import INELIGIBLE, configured_residency, job_residency
+from src.score_labels import current_label
 from src.ui.job_visibility import (
     classify_job_review_bucket,
     filter_assessment_eligible_jobs,
@@ -3848,6 +3849,9 @@ def load_recommendations(
     recommendations = [dict(zip(columns, row)) for row in rows]
 
     for recommendation in recommendations:
+        # The mart may still hold the labels of its last build.
+        recommendation["recommendation"] = current_label(
+            recommendation["ai_score"], recommendation["recommendation"], recommendation.get("risk_factors"))
         recommendation["requirement_matches"] = parse_requirement_matches(
             recommendation.get("requirement_matches")
         )
