@@ -21,8 +21,14 @@ class LocationTests(unittest.TestCase):
                 v=self.validation(original,resolved);self.assertFalse(v.accepted);self.assertIn('location mismatch',v.reason);self.assertEqual(v.confidence,1)
 
     def test_unknown_does_not_veto(self):
-        for original,resolved,source in [('Remote',None,'jobposting_json_ld'),('Remote','Remote - GB','jobposting_json_ld'),('US','London, UK','search_snippet'),('US','London, UK',None),('US','London', 'jobposting_json_ld')]:
+        for original,resolved,source in [('Remote',None,'jobposting_json_ld'),('Remote','Remote - GB','jobposting_json_ld'),('US','London, UK','search_snippet'),('US','London, UK',None),('US','Kingston', 'jobposting_json_ld')]:
             v=self.validation(original,resolved,source);self.assertTrue(v.accepted);self.assertEqual(v.location_compatibility,'unknown')
+
+    def test_a_major_foreign_city_alone_is_outside_the_us(self):
+        # User decision, December 23, 2026: a US alert never matches a posting outside the US.
+        v = self.validation('US', 'London', 'jobposting_json_ld')
+        self.assertFalse(v.accepted)
+        self.assertEqual(v.location_compatibility, 'mismatch')
 
     def test_p2_multi_location_delimiters_and_order(self):
         from src.enrichment.job_identity import AUTHORITATIVE_CITY_MATCH

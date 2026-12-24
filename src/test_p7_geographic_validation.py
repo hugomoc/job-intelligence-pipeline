@@ -193,7 +193,9 @@ def test_existing_city_and_state_validation_is_unchanged():
 
 
 def test_regions_named_like_countries_are_not_countries():
-    assert location_compatibility("Remote USA", "Sydney, New South Wales", JSON_LD)[0] != "mismatch"
+    assert location_compatibility("Remote USA", "Newcastle, New South Wales", JSON_LD)[0] != "mismatch"
+    # A major foreign city is recognised by itself (user decision, December 23, 2026).
+    assert location_compatibility("Remote USA", "Sydney, New South Wales", JSON_LD)[0] == "mismatch"
     assert location_compatibility("Boston, MA", "New England", JSON_LD)[0] != "mismatch"
     assert location_compatibility("Remote USA", "Belfast, Northern Ireland", JSON_LD)[0] == "mismatch"
 

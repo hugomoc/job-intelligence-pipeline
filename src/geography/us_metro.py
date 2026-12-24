@@ -182,3 +182,16 @@ def cbsa_for_metro_label(label):
     match = _METRO_LABEL.match(text)
     name = (match["name"] or match["greater"] or match["area"]).strip() if match else text
     return cbsa_for_name(name)
+
+
+@lru_cache(maxsize=1)
+def _place_states() -> dict:
+    states: dict = {}
+    for name, state in tables().place_counties:
+        states.setdefault(name, set()).add(state)
+    return states
+
+
+def place_states(name) -> frozenset:
+    """Every state with a Census place of this exact (normalized) name; empty if none."""
+    return frozenset(_place_states().get(normalize_place(name), ()))

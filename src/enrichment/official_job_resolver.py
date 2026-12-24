@@ -1125,6 +1125,20 @@ def validate_candidate_result(
     if not validation.accepted:
         return None
 
+    if candidate.guessed_board:
+        from src.enrichment.guessed_boards import alert_own_description
+        from src.enrichment.job_identity import guessed_board_rejection
+        rejection = guessed_board_rejection(
+            original_title=job.get("title"), original_location=job.get("location"),
+            original_description=alert_own_description(job),
+            resolved_title=result.resolved_title, resolved_location=result.resolved_location,
+            resolved_location_source=result.resolved_location_source,
+            resolved_description=result.description)
+        if rejection:
+            if diagnostic is not None:
+                diagnostic.update(stage="guessed_board_rejection", match_to_original="failed", reason=rejection)
+            return None
+
     # Posting identity is not employer ownership. An ATS-hosted posting whose
     # tenant ownership is not attested needs exact agreement with the company
     # the ATS itself reports; it can then only be a matched posting.

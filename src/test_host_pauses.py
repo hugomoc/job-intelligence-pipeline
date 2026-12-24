@@ -20,7 +20,13 @@ from src.enrichment import ats, employer_careers, public_search
 from src.enrichment.job_description import create_http_client, fetch_job_description
 from src.enrichment.rate_limit_cooldown import RATE_LIMIT_DEFERRED
 from src.test_daily_workflow_service import disposable_enrichment_database
-from src.test_p16_independent_budgets import FULL_TEXT, attempt, new_job, pending, planned, seed, seed_attempt
+from src.test_p16_independent_budgets import FULL_TEXT, attempt, pending, planned, seed, seed_attempt
+from src.test_p16_independent_budgets import new_job as _new_job
+
+
+def new_job(n, **extra):
+    """A guessed job board needs a confirmed location: remote in the same country (December 23, 2026)."""
+    return _new_job(n, **{"location": "Remote, US", **extra})
 from src.ui import daily_workflow_service as service
 
 GREENHOUSE = "boards-api.greenhouse.io"
@@ -32,7 +38,8 @@ def posting(title, company):
     import json
     data = json.dumps({"@context": "https://schema.org", "@type": "JobPosting", "title": title, "description": FULL_TEXT,
                        "hiringOrganization": {"@type": "Organization", "name": company},
-                       "jobLocationType": "TELECOMMUTE"})
+                       "jobLocationType": "TELECOMMUTE",
+                       "applicantLocationRequirements": {"@type": "Country", "name": "US"}})
     return (f'<html><head><script type="application/ld+json">{data}</script></head>'
             f"<body><h1>{title}</h1><p>{FULL_TEXT}</p></body></html>")
 

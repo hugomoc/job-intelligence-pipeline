@@ -318,8 +318,39 @@ def _geography(text, city_state=None):
     }
     if regions:
         countries.add("US")
+    elif not countries:
+        countries |= _foreign_city_countries(raw)
     remote = bool(re.search(r"\bremote\b", normalized))
     return countries, regions, remote
+
+
+_WORK_MODE = re.compile(r"\b(?:remote|hybrid|on[- ]?site|in[- ]office|office)\b", re.I)
+
+
+def _location_parts(text):
+    """The comma, dash and bracket separated parts of one location, without work-mode words."""
+    parts = re.split(r"[,()\[\]]|\s[-–—]\s|[–—]", str(text or ""))
+    return [part for part in (" ".join(_WORK_MODE.sub(" ", part).split()) for part in parts) if part]
+
+
+def _foreign_city_countries(text) -> set[str]:
+    """Countries of major foreign cities named without a country ("Tel Aviv", "Shenzhen")."""
+    from src.geography.world_cities import country_of_city
+    return {country for country in map(country_of_city, _location_parts(text)) if country}
+
+
+def _us_place_alone(text) -> bool:
+    """A location that is only the name of a US Census place or metro area ("Somerville",
+    "Greater Boston Area"), with no state, country or work mode, and not a major foreign city."""
+    from src.geography import us_metro
+    from src.geography.world_cities import country_of_city
+    text = str(text or "").strip()
+    if not text or _WORK_MODE.search(text) or "," in text or country_of_city(text):
+        return False
+    try:
+        return bool(us_metro.place_states(text) or us_metro.cbsa_for_metro_label(text))
+    except Exception:
+        return False
 
 
 def _countries(text) -> set[str]:
@@ -342,6 +373,9 @@ def _compare_location_options(original, resolved):
     rc, rs, remote_resolved = _geography(resolved, resolved_city)
     if oc and rc and not oc.intersection(rc):
         return "mismatch", "authoritative country conflicts with original posting geography"
+    # A US alert never matches a posting outside the US, also when it names only a US city.
+    if not oc and rc and "US" not in rc and _us_place_alone(original):
+        return "mismatch", "original posting names a US place; authoritative location is outside the US"
     if remote_original and not oc:
         if rc == {"US"} and remote_resolved:
             return "compatible", "remote posting with authoritative US remote scope"
@@ -624,3 +658,135 @@ def validate_job_identity(
         location_compatibility=location_status,
         location_reason=location_reason,
     )
+
+
+# Guessed job boards (user decision, December 23, 2026). A board address guessed from the
+# company name, not published by the employer, can belong to another company with the same
+# name. A posting on it is accepted only when the title has the same main words and the
+# location is confirmed, unless the alert's own full description is nearly the same.
+GUESSED_BOARD_DESCRIPTION_SIMILARITY = 0.8
+_TITLE_VARIANTS = (
+    (r"\bsnr\b", "senior"), (r"\b(?:eng|engr)\b", "engineer"), (r"\bmgr\b", "manager"),
+    (r"\bdev\b", "developer"), (r"\bassoc\b", "associate"), (r"\bml\b", "machine learning"),
+    (r"\b1\b", "i"), (r"\b2\b", "ii"), (r"\b3\b", "iii"), (r"\b4\b", "iv"), (r"\b5\b", "v"),
+)
+_TITLE_NOISE = re.compile(r"\b(?:full[- ]?time|on[- ]?site|in[- ]office|remote|hybrid|onsite|"
+                          r"united states|usa|us)\b")
+_TITLE_FILLER = frozenset({"and", "of", "the", "a", "an", "for", "in", "at", "to", "with"})
+
+
+def title_main_words(title, locations=()) -> frozenset:
+    """Words that name the job: seniority, field and role. Sr/Senior, BI/Business
+    Intelligence and similar variants are the same word; filler, work mode, requisition
+    numbers and words of the job's own locations are not counted."""
+    text = normalize_job_title(title)
+    text = re.sub(r"[-'’+]", " ", text)
+    for pattern, replacement in _TITLE_VARIANTS:
+        text = re.sub(pattern, replacement, text)
+    text = _TITLE_NOISE.sub(" ", text)
+    place_words = {word for location in locations for word in re.findall(r"[a-z]+", str(location or "").casefold())
+                   if len(word) > 1}
+    return frozenset(word for word in text.split()
+                     if word not in _TITLE_FILLER and word not in place_words
+                     and not re.fullmatch(r"[a-z]*\d{3,}[a-z0-9]*", word))
+
+
+def same_title_main_words(original, resolved, locations=()) -> bool:
+    left, right = title_main_words(original, locations), title_main_words(resolved, locations)
+    return bool(left) and left == right
+
+
+def _confirmed_location_option(original, resolved):
+    """Same city, state or metro, or both remote in the same country."""
+    from src.geography import us_metro
+    status, reason = _compare_location_options(original, resolved)
+    if status == "mismatch":
+        return False
+    if reason in (AUTHORITATIVE_CITY_MATCH, "same state; city identity not established"):
+        return True
+    left_pair, right_pair = _city_state(original), _city_state(resolved)
+    left_countries, _, left_remote = _geography(original, left_pair)
+    right_countries, _, right_remote = _geography(resolved, right_pair)
+    if left_remote and right_remote:
+        return bool(left_countries & right_countries)
+    if left_remote or right_remote:
+        return False
+    # A city named alone on one side: the same Census place in the other side's state,
+    # or the same metro area.
+    for alone, pair in ((original, right_pair), (resolved, left_pair)):
+        if pair and _us_place_alone(alone):
+            if us_metro.normalize_place(alone) == pair[0] and pair[1] in us_metro.place_states(alone):
+                return True
+            metro = us_metro.cbsa_for_metro_label(alone)
+            if metro and metro == us_metro.cbsa_for_place(*pair):
+                return True
+    if not left_pair and not right_pair and _us_place_alone(original):
+        return us_metro.normalize_place(original) == us_metro.normalize_place(resolved)
+    return False
+
+
+_US_ONLY = re.compile(r"(?:united states(?: of america)?|usa|us|u s a?)", re.I)
+
+
+def _anchor(text):
+    """(city, states) a location names: "City, ST", or a US Census place alone."""
+    from src.geography import us_metro
+    pair = _city_state(text)
+    if pair:
+        return pair[0], {pair[1]}
+    if _us_place_alone(text):
+        return us_metro.normalize_place(text), set(us_metro.place_states(text))
+    return None
+
+
+def _names_city(text, city, states) -> bool:
+    """The other location names this city in one of these states: "Dallas, Texas" inside a list
+    of locations, or the city alone beside only the country ("US - Dallas")."""
+    from src.geography import us_metro
+    parts = [us_metro.normalize_place(_WORK_MODE.sub(" ", part)) for part in re.split(r"[,;|/()]|\s[-–—]\s", text)]
+    parts = [part for part in parts if part]
+    labels = {label for state in states for label in (state.casefold(), US_REGIONS[state])}
+    if any(left == city and right in labels for left, right in zip(parts, parts[1:])):
+        return True
+    places = [part for part in parts if not _US_ONLY.fullmatch(part)]
+    return places == [city] and len(parts) > 1 and bool(states & set(us_metro.place_states(city)))
+
+
+def location_confirmed(original, resolved, source, description=None) -> tuple[bool, str]:
+    """True when the posting's own location confirms the alert's. Unknown is not a match."""
+    from html import unescape
+    if source not in AUTHORITATIVE_LOCATION_SOURCES or not resolved or not str(resolved).strip():
+        return False, "posting location unknown"
+    if not original or not str(original).strip():
+        return False, "alert location unknown"
+    original, resolved = unescape(str(original)).strip(), unescape(str(resolved)).strip()
+    status, reason = geographic_compatibility(original, resolved, source, description)
+    if status in ("mismatch", "disputed"):
+        return False, reason
+    if any(_confirmed_location_option(left.strip(), right.strip())
+           for left in _LOCATION_SEPARATOR.split(original)
+           for right in _LOCATION_SEPARATOR.split(resolved)):
+        return True, "location confirmed"
+    for anchor_text, other in ((original, resolved), (resolved, original)):
+        anchor = _anchor(anchor_text)
+        if anchor and anchor[1] and _names_city(other, *anchor):
+            return True, "location confirmed"
+    return False, f"not the same city, state or metro ({original} / {resolved})"
+
+
+def guessed_board_rejection(*, original_title, original_location, original_description,
+                            resolved_title, resolved_location, resolved_location_source,
+                            resolved_description) -> str:
+    """Why a posting on a guessed board is not this job ('' when it is accepted)."""
+    from src.description_quality import MINIMUM_FULL_DESCRIPTION_WORDS
+    if len(str(original_description or "").split()) >= MINIMUM_FULL_DESCRIPTION_WORDS:
+        alike = description_similarity(original_description, resolved_description)
+        if alike is not None and alike >= GUESSED_BOARD_DESCRIPTION_SIMILARITY:
+            return ""
+    if not same_title_main_words(original_title, resolved_title, (original_location, resolved_location)):
+        return f"guessed job board: title main words differ ({original_title} / {resolved_title})"
+    confirmed, reason = location_confirmed(original_location, resolved_location, resolved_location_source,
+                                           resolved_description)
+    if not confirmed:
+        return f"guessed job board: location not confirmed: {reason}"
+    return ""

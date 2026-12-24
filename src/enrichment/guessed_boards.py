@@ -95,3 +95,59 @@ class GuessedBoards:
 def guessed_boards_of(client) -> GuessedBoards | None:
     memory = getattr(client, "guessed_boards", None)
     return memory if isinstance(memory, GuessedBoards) else None
+
+
+def established_boards(job: dict) -> set[tuple[str, str]]:
+    """Board addresses (platform, tenant) that are not a guess for this job: published by the
+    employer's page, in the ownership registry, its verified link or its own alert link.
+
+    A posting found earlier on a guessed board does not make that board established.
+    """
+    from src.employer_ownership_registry import CONTRADICTED
+    from src.verified_posting_identity import recruitment_scope
+    proof = job.get("employer_careers_provenance") or {}
+    links = [job.get("official_job_url"), proof.get("careers_url"), proof.get("published_destination"),
+             None if job.get("link_unproven") else job.get("apply_url")]
+    boards = {recruitment_scope(str(link)) for link in links if link}
+    boards |= {(lead.get("provider"), str(lead.get("tenant") or "").casefold())
+               for lead in job.get("untrusted_ats_leads") or ()}
+    boards |= {(entry.get("scope_provider"), str(entry.get("scope_id") or "").casefold())
+               for entry in (job.get("employer_registry_snapshot") or {}).get("entries", ())
+               if entry.get("validity_state") != CONTRADICTED}
+    return {(platform, tenant) for platform, tenant in boards
+            if platform and tenant and platform not in ("host", "shared_platform")}
+
+
+def is_guessed_board(job: dict, url, platform: str) -> bool:
+    """A posting address on a board that only a guess from the company name led to.
+    Workday is only asked at an address that is already known, so it is never a guess."""
+    from src.verified_posting_identity import recruitment_scope
+    return platform != "workday" and recruitment_scope(str(url)) not in established_boards(job)
+
+
+def alert_own_description(job: dict) -> str | None:
+    """The alert's own description: the stored text, unless enrichment has replaced it."""
+    if job.get("description_updated_at") or job.get("manual_description_active"):
+        return None
+    return job.get("description") or job.get("raw_description") or None
+
+
+def guessed_listing_rejected(job: dict, candidate) -> str:
+    """Why a guessed board's listing is dropped before it is opened ('' to keep it).
+
+    Only what the listing itself shows: a title with other main words, or a location that
+    conflicts. When the alert has its own full description, the listing is kept so the
+    posting's text can still be compared.
+    """
+    from src.description_quality import MINIMUM_FULL_DESCRIPTION_WORDS
+    from src.enrichment.job_identity import location_compatibility, same_title_main_words
+    if len(str(alert_own_description(job) or "").split()) >= MINIMUM_FULL_DESCRIPTION_WORDS:
+        return ""
+    if candidate.title and not same_title_main_words(job.get("title"), candidate.title,
+                                                     (job.get("location"), candidate.location)):
+        return "title main words differ"
+    # The listing's location is a hint, used here only to drop a clear conflict.
+    if candidate.location and location_compatibility(
+            job.get("location"), candidate.location, "jobposting_json_ld")[0] == "mismatch":
+        return "location conflicts"
+    return ""

@@ -278,7 +278,7 @@ def acme_web():
 
 def acme_job(title):
     return {"record_key": title, "source": "linkedin", "title": title, "company_name": "Acme Analytics",
-            "location": "Remote", "apply_url": "https://www.linkedin.com/jobs/view/1/"}
+            "location": "Remote, US", "apply_url": "https://www.linkedin.com/jobs/view/1/"}
 
 
 class CareersCacheTests(unittest.TestCase):
