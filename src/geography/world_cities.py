@@ -40,3 +40,21 @@ def _cities() -> dict:
 def country_of_city(name) -> str | None:
     """The country of a major foreign city named exactly, or None."""
     return _cities().get(fold(name))
+
+
+# Country names for the codes the location checks use, to save a posting's real country.
+COUNTRY_NAMES = dict(pair.split(":") for pair in (
+    "US:United States|CA:Canada|MX:Mexico|GB:United Kingdom|IE:Ireland|FR:France|DE:Germany|NL:Netherlands|"
+    "BE:Belgium|LU:Luxembourg|CH:Switzerland|AT:Austria|ES:Spain|PT:Portugal|IT:Italy|SE:Sweden|NO:Norway|"
+    "DK:Denmark|FI:Finland|IS:Iceland|PL:Poland|CZ:Czechia|HU:Hungary|RO:Romania|BG:Bulgaria|RS:Serbia|"
+    "HR:Croatia|SI:Slovenia|SK:Slovakia|UA:Ukraine|BY:Belarus|LT:Lithuania|LV:Latvia|EE:Estonia|GR:Greece|"
+    "CY:Cyprus|MT:Malta|RU:Russia|GE:Georgia|AM:Armenia|AZ:Azerbaijan|KZ:Kazakhstan|UZ:Uzbekistan|TR:Turkey|"
+    "IL:Israel|AE:United Arab Emirates|SA:Saudi Arabia|QA:Qatar|KW:Kuwait|BH:Bahrain|OM:Oman|JO:Jordan|"
+    "LB:Lebanon|EG:Egypt|IR:Iran|IN:India|PK:Pakistan|BD:Bangladesh|LK:Sri Lanka|NP:Nepal|CN:China|"
+    "HK:Hong Kong|MO:Macau|TW:Taiwan|JP:Japan|KR:South Korea|SG:Singapore|MY:Malaysia|TH:Thailand|"
+    "ID:Indonesia|PH:Philippines|VN:Vietnam|AU:Australia|NZ:New Zealand|BR:Brazil|AR:Argentina|CL:Chile|"
+    "PE:Peru|CO:Colombia|EC:Ecuador|VE:Venezuela|UY:Uruguay|PY:Paraguay|BO:Bolivia|CR:Costa Rica|PA:Panama|"
+    "GT:Guatemala|SV:El Salvador|HN:Honduras|NI:Nicaragua|DO:Dominican Republic|JM:Jamaica|CU:Cuba|"
+    "ZA:South Africa|NG:Nigeria|KE:Kenya|GH:Ghana|RW:Rwanda|ET:Ethiopia|MA:Morocco|TN:Tunisia|DZ:Algeria|"
+    "UG:Uganda|TZ:Tanzania"
+).split("|"))

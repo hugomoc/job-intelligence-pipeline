@@ -206,8 +206,7 @@ def test_guessed_board_rejects_other_main_title_words(alert_title, posting_title
 @pytest.mark.parametrize("posting_location,source", [
     (None, None),                                   # no location on the posting
     ("Boston, MA", "html_text"),                    # not from the posting's structured data
-    ("United States", "jobposting_json_ld"),        # only the country
-    ("Remote", "jobposting_json_ld"),               # remote vs an office alert
+    ("United States", "jobposting_json_ld"),        # only the country, for a city alert
 ])
 def test_guessed_board_rejects_an_unconfirmed_location(posting_location, source):
     alert = dict(title="Data Engineer", company_name="VIA", location="Boston, MA")
@@ -216,7 +215,7 @@ def test_guessed_board_rejects_an_unconfirmed_location(posting_location, source)
     result = _result(url, "Data Engineer", "VIA", posting_location, source=source or "jobposting_json_ld")
     assert validate_candidate_result(job, _candidate(url, True), result) is None
     # Known or published boards keep today's rules: an unknown location does not reject.
-    if source != "jobposting_json_ld" or posting_location in (None, "United States", "Remote"):
+    if source != "jobposting_json_ld" or posting_location in (None, "United States"):
         assert validate_candidate_result(job, _candidate(url, False), result) is not None
 
 
@@ -313,3 +312,117 @@ def test_title_main_words_helpers():
     assert not location_confirmed("San Diego", "Goleta, California, United States", "greenhouse_job_board_api")[0]
     assert not location_confirmed("Boston, MA", "Remote", "greenhouse_job_board_api")[0]
     assert not location_confirmed("Remote", "Remote, US", "greenhouse_job_board_api")[0]   # alert country unknown
+
+
+# --- location decisions of December 23, 2026 (second round) -------------------------------------
+
+def _decide(alert_title, alert_location, posting_location, *, posting_title=None, description=TEXT,
+            company="Acme Analytics", posting_company=None, guessed=True):
+    url = "https://job-boards.greenhouse.io/acmeanalytics/jobs/101"
+    job = {"record_key": "k", "source": "linkedin", "title": alert_title, "company_name": company,
+           "location": alert_location, "apply_url": "https://www.linkedin.com/jobs/view/1/"}
+    result = _result(url, posting_title or alert_title, posting_company or company, posting_location,
+                     description=description)
+    return validate_candidate_result(job, _candidate(url, guessed), result)
+
+
+# 1. Remote in the US (or a list with remote US, or the Americas), for any US alert, "US" or "Remote".
+@pytest.mark.parametrize("company,alert,posting", [
+    ("SmithRx", "Miami, FL", "Remote"),
+    ("SmithRx", "Philadelphia, PA (Remote)", "Remote"),
+    ("Robots and Pencils", "Seattle, WA", "US Remote"),
+    ("Formation Bio", "San Francisco, CA", "Boston, Massachusetts, United States; Remote - United States"),
+    ("AppFolio", "San Diego", "Goleta, California, United States; Remote - United States"),
+    ("Alpaca", "New York, NY", "Remote - Americas"),
+    ("Overstory", "San Diego", "United States; Remote - Sweden, Canada, Ireland, France, Portugal, "
+                               "United Kingdom, Netherlands, Denmark, Switzerland, United States"),
+])
+def test_rule1_remote_in_the_us_matches_a_us_alert(company, alert, posting):
+    assert _decide("Senior Data Engineer", alert, posting, company=company) is not None
+
+
+# 2. An alert of only "US" or "Remote", a posting in the US that is not on-site only.
+@pytest.mark.parametrize("company,alert,posting", [
+    ("Reddit", "US", "Remote - United States"),
+    ("Toast, Inc.", "United States", "Remote, USA"),
+    ("Elastic", "United States", "United States"),
+    ("SoFi", "Remote", "United States"),
+    ("Extend", "US", "Remote"),
+    ("Block", "Remote", "Bay Area, CA, United States of America"),
+    ("Jobgether", "United States (Remote)", "US"),
+])
+def test_rule2_us_or_remote_alert_matches_a_posting_in_the_us(company, alert, posting):
+    assert _decide("Analytics Engineer", alert, posting, company=company) is not None
+
+
+def test_rule2_a_posting_on_site_only_is_not_matched_to_a_us_or_remote_alert():
+    on_site = TEXT + " This role is fully on-site in our Austin office."
+    assert _decide("Analytics Engineer", "US", "Austin, TX", description=on_site) is None
+    assert _decide("Analytics Engineer", "Remote", "Austin, TX (On-site)") is None
+
+
+# 3. The same city name, also when it is not a Census place.
+def test_rule3_the_same_city_name_matches():
+    assert _decide("Data Analyst", "La Jolla, CA", "La Jolla ", company="StepStone Group") is not None
+
+
+# 4. "Remote" alert, the same title abroad: the right posting, saved with its real place and countries.
+@pytest.mark.parametrize("company,posting,description,countries", [
+    ("Practice Better", "Remote - Canada",
+     TEXT + " This role is open to candidates residing in Canada or the United States.", "Canada, United States"),
+    ("AeroVect", "Toronto , Ontario, Canada", TEXT, "Canada"),
+    ("Oportun", "Remote - MX", TEXT, "Mexico"),
+    ("Acme Analytics", "Tel Aviv", TEXT, "Israel"),
+])
+def test_rule4_remote_alert_keeps_the_posting_abroad_with_its_countries(company, posting, description, countries):
+    verified = _decide("Analytics Engineer", "Remote", posting, description=description, company=company)
+    assert verified is not None
+    assert verified.result.resolved_location == f"{posting} (countries: {countries})"
+    assert not verified.official_eligible          # a guessed board stays "not verified"
+
+
+def test_rule4_through_the_resolver_saves_the_real_location_and_stays_unverified():
+    routes = _greenhouse_board("practicebetter", [(4001, "Analytics Engineer", "Remote - Canada", _posting(
+        "Analytics Engineer", "Practice Better", "Remote",
+        country="Canada", description=TEXT + " Open to candidates residing in Canada or the United States."))])
+    job = {"record_key": "pb", "source": "linkedin", "title": "Analytics Engineer", "company_name": "Practice Better",
+           "location": "Remote", "apply_url": "https://www.linkedin.com/jobs/view/2/"}
+    result, _, _ = _resolve(job, routes)
+    assert result.status == OFFICIAL_MATCHED_UNVERIFIED, result.official_url_validation_reason
+    assert "Canada" in result.resolved_location and "United States" in result.resolved_location
+    assert result.description_result.resolved_location == result.resolved_location
+
+
+# 5. No alert location, or a different US city with no remote option: still not a match.
+def test_rule5_a_different_us_city_without_remote_is_not_a_match():
+    assert _decide("Senior Data Engineer", "New York, NY", "Bay Area, CA, United States of America",
+                   company="Block") is None
+    assert _decide("Senior Data Engineer", None, "Remote - United States") is None
+    assert _decide("Senior Data Engineer", "Austin, TX", "Dallas, TX") is None
+
+
+# 6. Rule 2 stays for alerts that name the US or a US place.
+@pytest.mark.parametrize("alert,posting", [
+    ("United States (Remote)", "India"), ("US", "Remote - Canada"), ("Somerville", "Tel Aviv"),
+    ("Seattle, WA", "Remote - Americas; Toronto, Canada"),
+])
+def test_rule6_a_us_alert_still_never_matches_abroad(alert, posting):
+    verified = _decide("Analytics Engineer", alert, posting)
+    if posting.startswith("Remote - Americas"):
+        assert verified is not None      # the Americas include the US; Toronto is only one option
+    else:
+        assert verified is None
+
+
+def test_via_stays_rejected_when_its_alert_says_only_remote():
+    routes = _greenhouse_board("via", [(8986373002, "Analytics Engineer", "Tel Aviv",
+                                        _posting("Analytics Engineer", "Via", "Tel Aviv"))])
+    job = dict(_via_job("Senior Data Analytics Engineer"), location="Remote")
+    result, requests, _ = _resolve(job, routes)
+    assert result.status != OFFICIAL_MATCHED_UNVERIFIED
+    assert VIA_POST not in requests
+
+
+def test_the_company_shown_on_a_guessed_board_posting_must_match():
+    assert _decide("Analytics Engineer", "Remote", "Remote - United States", posting_company="Acme Analytic") is None
+    assert _decide("Analytics Engineer", "Remote", "Remote - United States") is not None

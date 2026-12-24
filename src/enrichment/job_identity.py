@@ -774,19 +774,126 @@ def location_confirmed(original, resolved, source, description=None) -> tuple[bo
     return False, f"not the same city, state or metro ({original} / {resolved})"
 
 
-def guessed_board_rejection(*, original_title, original_location, original_description,
-                            resolved_title, resolved_location, resolved_location_source,
-                            resolved_description) -> str:
-    """Why a posting on a guessed board is not this job ('' when it is accepted)."""
+_COUNTRY_ONLY_US = re.compile(r"(?:united states(?: of america)?|usa|us|u s a?)", re.I)
+_ON_SITE_ONLY = re.compile(
+    r"\b(?:100%|fully|entirely|exclusively)\s+(?:on[- ]?site|in[- ]office|in[- ]person)\b"
+    r"|\b(?:on[- ]?site|in[- ]office|in[- ]person)\s+only\b|\bnot\s+(?:a\s+)?remote\b|\bno\s+remote\b"
+    r"|\bthis\s+(?:role|position|job)\s+is\s+(?:an?\s+)?(?:fully\s+)?on[- ]?site\b", re.I)
+
+
+def _alert_says_only_us_or_remote(text) -> bool:
+    """"US", "United States", "Remote", "United States (Remote)": no state, city or other country."""
+    from src.geography.world_cities import fold
+    rest = fold(_WORK_MODE.sub(" ", str(text or "")))
+    return not rest or bool(_COUNTRY_ONLY_US.fullmatch(rest))
+
+
+def _alert_is_us(text) -> bool:
+    return "US" in _countries(text) or _us_place_alone(text) or _alert_says_only_us_or_remote(text)
+
+
+def _remote_alternatives(text):
+    """The posting's remote places: each ';', '/' or '|' alternative that says remote."""
+    return [option for option in _LOCATION_SEPARATOR.split(str(text)) if re.search(r"\bremote\b", option, re.I)]
+
+
+def _remote_in_us(posting) -> bool:
+    """Remote in the US, remote with no country named, or remote across the Americas."""
+    for option in _remote_alternatives(posting):
+        countries = _geography(option)[0]
+        if not countries or "US" in countries or re.search(r"\bamericas\b", option, re.I):
+            return True
+    return False
+
+
+def _in_us(posting, description) -> bool:
+    return "US" in _countries(posting) or "US" in posting_location_statement(description)
+
+
+def _on_site_only(posting, description) -> bool:
+    text = str(posting or "")
+    said_on_site = re.search(r"\b(?:on[- ]?site|onsite|in[- ]office)\b", text, re.I) and not re.search(
+        r"\b(?:remote|hybrid)\b", text, re.I)
+    return bool(said_on_site or _ON_SITE_ONLY.search(str(description or "")))
+
+
+def _city_name(text):
+    """The city a single location names: "La Jolla, CA" and "La Jolla" both name "la jolla"."""
+    from src.geography.world_cities import fold
+    pair = _city_state(text)
+    if pair:
+        return fold(pair[0])
+    parts = _location_parts(text)
+    if not parts or _alert_says_only_us_or_remote(text):
+        return None
+    first = fold(parts[0])
+    return None if not first or _COUNTRY_ONLY_US.fullmatch(first) or first in {
+        name.casefold() for name in US_REGIONS.values()} else first
+
+
+def _abroad_with_country(posting, description):
+    """The posting's location with its real countries named, when it lies outside the US."""
+    from src.geography.world_cities import COUNTRY_NAMES
+    countries = _countries(posting)
+    if not countries or "US" in countries:
+        return None
+    named = sorted(countries | posting_location_statement(description),
+                   key=lambda code: (code == "US", COUNTRY_NAMES.get(code, code)))
+    return f"{posting} (countries: {', '.join(COUNTRY_NAMES.get(code, code) for code in named)})"
+
+
+def guessed_board_location(original, resolved, source, description=None) -> tuple[str, str | None]:
+    """('', location to save) when a guessed board's posting is in the alert's place, else (reason, None).
+
+    User decisions, December 23, 2026. Accepted: the same city, state or metro; both remote in the
+    same country; a posting remote in the US, remote without a country or across the Americas,
+    for any US alert, "US" or "Remote"; an alert of only "US" or "Remote" and a posting in the US
+    that is not on-site only; the same city name. An alert of only "Remote" and a posting abroad
+    with the same title is the right posting: its real location and countries are saved. Not
+    accepted: no location on either side, or a different US city with no remote option. A US
+    alert never matches a posting abroad (``geographic_compatibility``).
+    """
+    from html import unescape
+    if source not in AUTHORITATIVE_LOCATION_SOURCES or not resolved or not str(resolved).strip():
+        return "posting location unknown", None
+    if not original or not str(original).strip():
+        return "alert location unknown", None
+    original, resolved = unescape(str(original)).strip(), unescape(str(resolved)).strip()
+    status, reason = geographic_compatibility(original, resolved, source, description)
+    if status in ("mismatch", "disputed"):
+        return reason, None
+    if location_confirmed(original, resolved, source, description)[0]:
+        return "", resolved
+    if re.fullmatch(r"remote", original.strip(), re.I):
+        abroad = _abroad_with_country(resolved, description)
+        if abroad:
+            return "", abroad
+    if _alert_is_us(original) and _remote_in_us(resolved):
+        return "", resolved
+    if (_alert_says_only_us_or_remote(original) and _in_us(resolved, description)
+            and not _on_site_only(resolved, description)):
+        return "", resolved
+    names = {_city_name(option) for option in _LOCATION_SEPARATOR.split(resolved)} - {None}
+    if any(_city_name(option) in names for option in _LOCATION_SEPARATOR.split(original)):
+        return "", resolved
+    return f"not the same city, state or metro, and no remote option in the US ({original} / {resolved})", None
+
+
+def guessed_board_decision(*, original_title, original_company, original_location, original_description,
+                           resolved_title, resolved_company_agrees, resolved_location,
+                           resolved_location_source, resolved_description) -> tuple[str, str | None]:
+    """('', location to save) when a posting on a guessed board is this job, else (reason, None)."""
     from src.description_quality import MINIMUM_FULL_DESCRIPTION_WORDS
+    if not resolved_company_agrees:
+        return f"guessed job board: the company on the posting is not {original_company}", None
     if len(str(original_description or "").split()) >= MINIMUM_FULL_DESCRIPTION_WORDS:
         alike = description_similarity(original_description, resolved_description)
         if alike is not None and alike >= GUESSED_BOARD_DESCRIPTION_SIMILARITY:
-            return ""
+            return "", resolved_location
     if not same_title_main_words(original_title, resolved_title, (original_location, resolved_location)):
-        return f"guessed job board: title main words differ ({original_title} / {resolved_title})"
-    confirmed, reason = location_confirmed(original_location, resolved_location, resolved_location_source,
+        return f"guessed job board: title main words differ ({original_title} / {resolved_title})", None
+    reason, saved = guessed_board_location(original_location, resolved_location, resolved_location_source,
                                            resolved_description)
-    if not confirmed:
-        return f"guessed job board: location not confirmed: {reason}"
-    return ""
+    if reason:
+        return f"guessed job board: location not confirmed: {reason}", None
+    return "", saved
