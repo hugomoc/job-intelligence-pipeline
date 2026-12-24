@@ -393,6 +393,43 @@ def _assessment_indices(connection, candidate_id, current, exact, proofs, attemp
     return active, original, aliases
 
 
+def retire_scores_of_emptied_descriptions(connection) -> int:
+    """Make a score history when the description it was made from belonged to another job.
+
+    Such a description is emptied together with the search result that brought it, so the record
+    reads as never searched. The score then stops being the job's current one, and the right
+    description is scored like any new job. The assessment itself is never changed or deleted.
+    The next search replaces the emptied result, so this must run before it (``job_groups.refresh``).
+    Any other change of the text (an edit, a longer text, a removed paste) keeps the score.
+    """
+    tables = {name for name, in connection.execute(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'").fetchall()}
+    if not {'candidate_active_assessments', 'job_enrichment_attempts', 'raw_jobs'} <= tables:
+        return 0
+    retired = connection.execute("""
+        SELECT a.assessment_id, a.candidate_id
+        FROM candidate_active_assessments p
+        JOIN candidate_assessments a USING (assessment_id)
+        JOIN raw_jobs r ON r.record_key = a.record_key
+        JOIN job_enrichment_attempts e ON e.record_key = a.record_key
+        WHERE e.status = '' AND e.attempt_count = 0
+          AND trim(coalesce(r.description, '')) = '' AND r.description_updated_at > a.completed_at
+    """).fetchall()
+    if not retired:
+        return 0
+    connection.execute('BEGIN TRANSACTION')
+    try:
+        connection.execute('DELETE FROM candidate_active_assessments WHERE assessment_id IN (SELECT unnest(?::VARCHAR[]))',
+                           [[assessment for assessment, _ in retired]])
+        connection.execute('UPDATE candidates SET revision=revision+1 WHERE candidate_id IN (SELECT unnest(?::VARCHAR[]))',
+                           [sorted({candidate for _, candidate in retired})])
+        connection.execute('COMMIT')
+    except Exception:
+        connection.execute('ROLLBACK')
+        raise
+    return len(retired)
+
+
 def _active_projections(connection, candidate_id):
     raw, attempts, contested, withheld, isolated = _identity_inputs(connection)
     current, exact, proofs = _posting_identities(raw, attempts, contested, withheld, isolated)

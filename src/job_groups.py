@@ -342,11 +342,12 @@ def _stored(connection):
 
 def refresh(*, now=None, force=False):
     """Bring the stored groups up to date. Returns the matching result, or None if current."""
-    from src import closed_jobs
+    from src import candidate_assessments, closed_jobs
     now = now or _now()
     with _REFRESH, database.get_connection() as connection:
         initialize(connection)
         closed_jobs.initialize(connection)
+        candidate_assessments.retire_scores_of_emptied_descriptions(connection)
         if not force and is_current(connection, now):
             closed_jobs.read_saved_descriptions(connection, now)
             return None
