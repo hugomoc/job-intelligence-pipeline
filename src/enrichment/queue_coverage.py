@@ -12,6 +12,38 @@ OUTSTANDING = ("pending_paid_search", "provider_deferred", "host_cooldown", "rat
 FIELDS = ("inventory", "policy_excluded", "eligible", "selected", "attempted",
           "recovered", "remaining", *OUTCOMES)
 
+WAITS_FOR = (("a search", ("pending_paid_search",)), ("the search provider", ("provider_deferred",)),
+             ("a limited site", ("host_cooldown",)), ("a later run", ("rate_limit", "manual_limit", "unfinished")))
+STOPPED = {"time_limit": "the time limit was reached", "interruption": "the run was interrupted",
+           "global_rate_limit": "several sites limited us, so the run stopped early"}
+
+
+def waiting_text(postings) -> str:
+    """For example "26 jobs wait for a search, 16 for a limited site". Empty when none waits."""
+    parts = []
+    for what, names in WAITS_FOR:
+        if count := sum(postings.get(name, 0) for name in names):
+            verb = "" if parts else " job waits" if count == 1 else " jobs wait"
+            parts.append(f"{count}{verb} for {what}")
+    if count := postings.get("persistence_error", 0):
+        parts.append(f"{count}{'' if parts else ' job' if count == 1 else ' jobs'} could not be saved")
+    return ", ".join(parts)
+
+
+def status_text(report) -> str:
+    """The queue's status in plain words."""
+    if report["status"] == "complete":
+        return "complete"
+    parts = [STOPPED.get(report["stop_reason"]), waiting_text(report["postings"])]
+    return ", ".join(filter(None, parts)) or "the jobs still waiting could not be counted"
+
+
+def something_failed(report) -> bool:
+    """Jobs that wait for a later run are not a failure, and neither is a time limit."""
+    return report["status"] != "complete" and bool(
+        report["postings"]["persistence_error"] or report["stop_reason"] in ("global_rate_limit", "interruption")
+        or not (report["stop_reason"] or report["postings"]["remaining"]))
+
 
 class Coverage:
     """Raw counts measure represented records, never the number of writes."""

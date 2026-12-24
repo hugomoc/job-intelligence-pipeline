@@ -30,6 +30,7 @@ REPO = Path(__file__).resolve().parents[1]
 EVENT_LIMIT = 8192
 STREAM_LIMIT = 16 * 1024 * 1024
 SUMMARY_LIMIT = 1024 * 1024
+LOG_LIMIT = 16 * 1024 * 1024      # each .log file; one long run writes several thousand diagnostic lines
 SOURCES = frozenset("linkedin indeed builtin glassdoor bebee jobleads joblookup jobright jobot ladders levels lensa remotehunter welcometothejungle wellfound ziprecruiter".split())
 OBSERVED_POSTING_SOURCES = frozenset({"glassdoor", "jobright", "linkedin"})
 STAGES = frozenset("ingestion enrichment enrichment_batch screening scoring backlog actionability resume_preparation jobs_display".split())
@@ -189,9 +190,37 @@ def _key(root):
     return value
 
 
+def _reason(error) -> str:
+    """Why something could not be saved, for the person who runs this."""
+    if isinstance(error, OSError) and error.strerror:
+        return error.strerror
+    return str(error) if type(error) is ValueError and str(error) else f"{type(error).__name__}: {error}"
+
+
+def fit_log(before, lines, after=(), what="lines") -> str:
+    """The log as text. Over ``LOG_LIMIT`` the oldest of ``lines`` are cut, and a note says how many."""
+    def size(rows):
+        return sum(len(row.encode("utf-8", "replace")) + 1 for row in rows)
+    note = ()
+    room = LOG_LIMIT - size(before) - size(after)
+    if size(lines) > room:
+        def cut_note(count):
+            return f"{count} older {what} were cut here to keep this log under its size limit."
+        room -= size([cut_note(len(lines))])
+        kept = len(lines)
+        for row in reversed(lines):
+            room -= size([row])
+            if room < 0:
+                break
+            kept -= 1
+        note, lines = (cut_note(kept),), lines[kept:]
+    return "\n".join([*before, *note, *lines, *after]) + "\n"
+
+
 def _publish(path, data):
-    if len(data) > SUMMARY_LIMIT:
-        raise ValueError("summary limit")
+    limit = LOG_LIMIT if path.suffix == ".log" else SUMMARY_LIMIT
+    if len(data) > limit:
+        raise ValueError(f"larger than the {limit // SUMMARY_LIMIT} MB limit")
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         try:
             tmp.write(data)
@@ -200,6 +229,34 @@ def _publish(path, data):
             os.replace(tmp.name,path)
         finally:
             Path(tmp.name).unlink(missing_ok=True)
+
+
+def _root() -> Path:
+    default = Path.home()/".local/state/job-intelligence/observability"
+    return Path(os.getenv("JOB_OBSERVABILITY_DIR", str(default))).expanduser().absolute()
+
+
+def saved_runs(limit=10) -> list[dict]:
+    """The latest runs that saved a log, newest first: id, kind, start time and log files."""
+    if os.getenv("JOB_INTELLIGENCE_FORBID_DEFAULT_DB") == "1" and not os.getenv("JOB_OBSERVABILITY_DIR"):
+        return []
+    found = []
+    try:
+        folders = sorted(_root().glob("run-*"), key=lambda folder: folder.stat().st_mtime, reverse=True)
+    except OSError:
+        return found
+    for folder in folders:
+        if len(found) == limit:
+            break
+        try:
+            logs = {path.stem: path for path in folder.glob("*.log")}
+            if logs:
+                with (folder / "events.jsonl").open("rb") as file:
+                    first = _decode(file.readline(EVENT_LIMIT + 1))
+                found.append(dict(id=first["workflow_id"], kind=first["kind"], started=first["utc"], logs=logs))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return sorted(found, key=lambda run: run["started"], reverse=True)
 
 
 def _payload_is_valid(name, payload):
@@ -411,13 +468,15 @@ class Workflow(_RecordedEvents):
         self.publication_ms = None
         self.scored_keys = None
         self.consolidated_log = None
+        self.problem = None         # why the daily log was not saved
+        self.log_problems = {}      # the same for the other logs, by name
         self.consolidated_publication = "pending" if self.kind == "daily" else "not_applicable"
         try:
             if os.getenv("JOB_OBSERVABILITY_ENABLED","1").lower() in {"0","off","false"}:
                 self.health = "disabled"
+                self.problem = "workflow recording is turned off"
                 return
-            default = Path.home()/".local/state/job-intelligence/observability"
-            root = Path(os.getenv("JOB_OBSERVABILITY_DIR", str(default))).expanduser().absolute()
+            root = _root()
             if root.resolve() != root and not (root.is_relative_to("/tmp") and root.resolve() == Path("/private") / root.relative_to("/")):
                 raise ValueError("indirect destination")
             root = root.resolve()
@@ -443,8 +502,9 @@ class Workflow(_RecordedEvents):
             except (OSError, subprocess.SubprocessError):
                 pass
             self.event("workflow_started",kind=kind, revision=self.revision,dirty=self.dirty,recent_hidden=recent_hidden)
-        except Exception:
+        except Exception as error:
             self.health = "unavailable"
+            self.problem = _reason(error)
 
     def token(self, domain, *parts):
         body = json.dumps([domain,*parts], ensure_ascii=True,separators=(",",":")).encode()
@@ -549,12 +609,14 @@ class Workflow(_RecordedEvents):
             if self.kind == "daily":
                 try:
                     self._publish_consolidated()
-                except Exception:
+                except Exception as error:
                     self.consolidated_publication = "failed"
+                    self.problem = _reason(error)
             self.publication_ms = (time.monotonic()-started)*1000
             return f"Workflow recording {self.health}. Summary saved to {self.directory / 'summary.json'}"
-        except Exception:
+        except Exception as error:
             self.health = "degraded"
+            self.problem = _reason(error)
             return "Workflow recording degraded. Complete durable summary unavailable."
         finally:
             try:
@@ -566,10 +628,25 @@ class Workflow(_RecordedEvents):
     def _publish_consolidated(self):
         from src.workflow_diagnostics import consolidated_log
         content = consolidated_log(self, utc())
-        _publish(self.directory / "workflow.log", content.encode())
+        _publish(self.directory / "workflow.log", content.encode("utf-8", "replace"))
         _sync_directory(self.directory)
         self.consolidated_log = content
         self.consolidated_publication = "published"
+
+    def save_log(self, name, lines):
+        """Save one step's full log in the run folder. A failure is noted and never fails the run."""
+        if self.directory is None:
+            return
+        try:
+            _publish(self.directory / f"{name}.log", fit_log((), list(lines)).encode("utf-8", "replace"))
+        except Exception as error:
+            self.log_problems[name] = _reason(error)
+
+
+def save_run_log(name, lines):
+    run = CURRENT.get()
+    if run is not None:
+        run.save_log(name, lines)
 
 
 def observe(callback, *args, **kwargs):

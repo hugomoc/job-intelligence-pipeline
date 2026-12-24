@@ -199,7 +199,8 @@ def capture_stdout_lines(function, *args, **kwargs):
     return result, log_lines
 
 
-from src.workflow_observability import CURRENT, stage, stage_counts
+from src.enrichment.queue_coverage import status_text
+from src.workflow_observability import CURRENT, save_run_log, stage, stage_counts
 
 
 @stage("ingestion")
@@ -261,6 +262,7 @@ def run_email_ingestion() -> IngestionSummary:
         if counters["outstanding_unfinished"]:
             log_lines.append(f"Outstanding unfinished emails: {counters['outstanding_unfinished']} "
                              "(they stay eligible)")
+        save_run_log("ingestion", log_lines)
 
         return IngestionSummary(
             inserted_jobs=inserted_jobs,
@@ -514,7 +516,9 @@ def run_description_enrichment(
             if remaining is not None:
                 stage_counts("enrichment", queue_due_records=remaining["records"],
                              queue_due_postings=remaining["postings"])
-            log_lines.append("Daily queue coverage " + json.dumps(report, sort_keys=True))
+            log_lines.append("Daily queue coverage "
+                             + json.dumps({**report, "status": status_text(report)}, sort_keys=True))
+        save_run_log("enrichment", log_lines)
         return EnrichmentSummary(
             jobs_selected=len(jobs),
             jobs_processed=batch_summary.jobs_processed,
@@ -740,6 +744,7 @@ def run_unscored_job_backlog(
             + ("",)
             + run_report.lines()
         )
+        save_run_log("scoring", combined_log_lines)
 
         result = UiBacklogSummary(
             resume_hash=summary.resume_hash,

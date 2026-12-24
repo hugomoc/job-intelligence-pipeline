@@ -343,7 +343,8 @@ def observe_cohort(run, jobs, evaluation):
 
 
 def consolidated_log(run, finished):
-    from src.workflow_observability import EXPECTED_STAGES, _stage_coverage
+    from src.enrichment.queue_coverage import waiting_text
+    from src.workflow_observability import EXPECTED_STAGES, _stage_coverage, fit_log
 
     def display(val):
         return "unavailable" if val is None else str(val)
@@ -430,16 +431,18 @@ def consolidated_log(run, finished):
     if queue:
         status = ("interrupted" if queue.get("interrupted") else
                   "observed only" if not stage_has_totals("enrichment") else
-                  "incomplete" if queue.get("incomplete") else "complete")
+                  (waiting_text({k[9:]: v for k, v in queue.items() if k.startswith("postings_")})
+                   or "the jobs still waiting could not be counted") if queue.get("incomplete") else "complete")
         lines.append(line("Enrichment coverage", {"status": status, **queue}))
     hosts = [event["detail"] for event in run.diagnostics if event["detail"].get("kind") == RATE_LIMITED_HOST]
     lines.extend(line(RATE_LIMITED_HOST, {key: value for key, value in host.items() if key != "kind"}) for host in hosts)
     lines += ["", "Candidate identity, ownership and selection"]
-    lines.extend(line(event["detail"].get("kind", "Diagnostic"), {
+    before, lines = lines, []
+    diagnostics = [line(event["detail"].get("kind", "Diagnostic"), {
         "source":event["source"], "record":event["record"], **{
             key:value for key,value in event["detail"].items() if key != "kind"
         }
-    }) for event in run.diagnostics if event["detail"].get("kind") != RATE_LIMITED_HOST)
+    }) for event in run.diagnostics if event["detail"].get("kind") != RATE_LIMITED_HOST]
     if not run.diagnostics:
         lines.append("Candidate evidence unavailable")
     saved = scoring.get("scores_saved", backlog.get("scores_saved"))
@@ -472,4 +475,4 @@ def consolidated_log(run, finished):
     for stage in ("enrichment_batch", "enrichment", "screening", "scoring", "backlog"):
         if not stage_has_totals(stage) and (observed := observed_metrics(stage)):
             lines.append(line(f"Observed stage counters ({stage})", observed))
-    return "\n".join(lines) + "\n"
+    return fit_log(before, diagnostics, lines, "diagnostic lines")
