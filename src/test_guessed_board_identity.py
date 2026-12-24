@@ -317,10 +317,11 @@ def test_title_main_words_helpers():
 # --- location decisions of December 23, 2026 (second round) -------------------------------------
 
 def _decide(alert_title, alert_location, posting_location, *, posting_title=None, description=TEXT,
-            company="Acme Analytics", posting_company=None, guessed=True):
+            company="Acme Analytics", posting_company=None, guessed=True, alert_description=None, **alert):
     url = "https://job-boards.greenhouse.io/acmeanalytics/jobs/101"
     job = {"record_key": "k", "source": "linkedin", "title": alert_title, "company_name": company,
-           "location": alert_location, "apply_url": "https://www.linkedin.com/jobs/view/1/"}
+           "location": alert_location, "apply_url": "https://www.linkedin.com/jobs/view/1/",
+           "description": alert_description, **alert}
     result = _result(url, posting_title or alert_title, posting_company or company, posting_location,
                      description=description)
     return validate_candidate_result(job, _candidate(url, guessed), result)
@@ -426,3 +427,64 @@ def test_via_stays_rejected_when_its_alert_says_only_remote():
 def test_the_company_shown_on_a_guessed_board_posting_must_match():
     assert _decide("Analytics Engineer", "Remote", "Remote - United States", posting_company="Acme Analytic") is None
     assert _decide("Analytics Engineer", "Remote", "Remote - United States") is not None
+
+
+# --- remote work stated in the text (Cincinnati Children's, December 23, 2026) -------------------
+
+CCHMC = ("Cincinnati Children's Hospital Medical Center Title: Senior Data Engineer Worksite Location: Reports to "
+         "3333 Burnet Avenue, Cincinnati, Ohio 45229. Telecommuting Optional - May work from any location in the "
+         "U.S. subject to Cincinnati Children's Hospital Medical Center's remote work policy. Duties: design and "
+         "operate data pipelines for research and clinical analytics teams. ") * 3
+OTHER = "Partner with clinicians on reporting, own the warehouse models and review SQL for quality. " * 12
+
+
+@pytest.mark.parametrize("alert", ["San Diego, CA", "Remote", "US", "Cincinnati, OH"])
+def test_cincinnati_childrens_posting_is_remote_in_the_us(alert):
+    """Group 1: the posting's own text makes "Cincinnati, OH" only the office it reports to."""
+    assert _decide("Senior Data Engineer", alert, "Cincinnati, OH", description=CCHMC,
+                   company="Cincinnati Children's") is not None
+
+
+def test_cincinnati_childrens_alert_text_is_remote_in_the_us():
+    """The alert's own text (here read from its own link) makes the alert remote in the US too."""
+    read = dict(description_updated_at="2026-12-23T10:00:00+00:00",
+                resolved_candidate_url="https://www.linkedin.com/jobs/view/1/")
+    for posting in ("United States", "Remote - United States", "Austin, TX"):
+        assert _decide("Senior Data Engineer", "Cincinnati, OH", posting, description=OTHER,
+                       company="Cincinnati Children's", alert_description=CCHMC, **read) is not None, posting
+    # Text taken from another page is not the alert's own.
+    other_page = dict(read, resolved_candidate_url="https://www.indeed.com/viewjob?jk=1")
+    assert _decide("Senior Data Engineer", "Cincinnati, OH", "Austin, TX", description=OTHER,
+                   company="Cincinnati Children's", alert_description=CCHMC, **other_page) is None
+
+
+@pytest.mark.parametrize("statement", [
+    "This position allows telecommuting.", "Employees may telecommute.", "Telework eligible.",
+    "You may work from any location in the U.S.", "You can work from anywhere in the US.",
+    "This role is work from home.",
+])
+def test_remote_work_phrases_make_a_posting_remote_in_the_us(statement):
+    assert _decide("Senior Data Engineer", "Seattle, WA", "Austin, TX", description=TEXT + " " + statement) is not None
+
+
+@pytest.mark.parametrize("statement", [
+    "Telecommuting not available.", "Occasional telework is allowed.", "Telework 2 days per week.",
+    "We offer a work from home stipend.", "Reports to 3333 Burnet Avenue, Cincinnati, Ohio 45229.",
+])
+def test_statements_that_are_not_remote_work(statement):
+    assert _decide("Senior Data Engineer", "Seattle, WA", "Austin, TX", description=TEXT + " " + statement) is None
+
+
+def test_remote_work_text_never_moves_a_posting_abroad_into_the_us():
+    assert _decide("Senior Data Engineer", "Seattle, WA", "Toronto, Ontario, Canada",
+                   description=TEXT + " You can work from home.") is None
+    assert _decide("Senior Data Engineer", "US", "Toronto, Ontario, Canada",
+                   description=TEXT + " Telework anywhere in Canada.") is None
+
+
+def test_remote_work_text_also_counts_on_a_known_board():
+    """The general location check reads the same statement: the reporting office is no conflict."""
+    assert _decide("Senior Data Engineer", "San Diego, CA", "Cincinnati, OH", description=CCHMC,
+                   company="Cincinnati Children's", guessed=False) is not None
+    assert _decide("Senior Data Engineer", "San Diego, CA", "Cincinnati, OH",
+                   description=TEXT + " Telecommuting not available.", guessed=False) is None

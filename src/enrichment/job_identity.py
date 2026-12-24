@@ -481,7 +481,7 @@ def posting_location_statement(description: str | None) -> set[str]:
     return countries
 
 
-def geographic_compatibility(original, resolved, source, description=None):
+def geographic_compatibility(original, resolved, source, description=None, original_description=None):
     """``location_compatibility`` plus explicit location statements in the posting.
 
     The original alert's geography is compared with the RESOLVED posting's own
@@ -496,6 +496,8 @@ def geographic_compatibility(original, resolved, source, description=None):
     automatically. Missing evidence is ``unknown``, never ``disputed``.
     """
     status, reason = location_compatibility(original, resolved, source)
+    if status == "mismatch" and _remote_us_overrides_office(original, resolved, description, original_description):
+        return "compatible", "remote in the US by the role's own text; the city named is the office it reports to"
     statement = posting_location_statement(description)
     if status == "mismatch" or not statement:
         return status, reason
@@ -515,6 +517,15 @@ def geographic_compatibility(original, resolved, source, description=None):
     return status, reason
 
 
+def _remote_us_overrides_office(original, resolved, description, original_description) -> bool:
+    """A US city or state conflict does not count when either role's own text says it can be
+    done from anywhere in the US (user decision, December 23, 2026). A country conflict does."""
+    if not _alert_is_us(original) or _countries(resolved) - {"US"}:
+        return False
+    return (_remote_in_us_by_text(resolved, description)
+            or _remote_in_us_by_text(original, original_description))
+
+
 def validate_job_identity(
     original_title: str | None,
     original_company: str | None,
@@ -527,6 +538,7 @@ def validate_job_identity(
     resolved_posting_key: str | None = None,
     company_aliases=(),
     resolved_description: str | None = None,
+    original_description: str | None = None,
 ) -> JobIdentityValidation:
     """``company_aliases``: normalized aliases INDEPENDENTLY established for the
     original employer (P1c-2 registry). An exact alias satisfies the company
@@ -536,7 +548,8 @@ def validate_job_identity(
     ``resolved_description``: the resolved posting's own text, read only for
     explicit location statements (``geographic_compatibility``)."""
     location_status, location_reason = geographic_compatibility(
-        original_location, resolved_location, resolved_location_source, resolved_description
+        original_location, resolved_location, resolved_location_source, resolved_description,
+        original_description,
     )
 
     normalized_original_title = normalize_job_title(original_title)
@@ -781,6 +794,45 @@ _ON_SITE_ONLY = re.compile(
     r"|\bthis\s+(?:role|position|job)\s+is\s+(?:an?\s+)?(?:fully\s+)?on[- ]?site\b", re.I)
 
 
+_REMOTE_WORK = re.compile(
+    r"\b(?:telecommut\w*|telework\w*|work(?:ing)?\s+from\s+(?:home|anywhere|any\s+location))\b", re.I)
+# Not remote: "Telecommuting not available", "occasional telework", hybrid days, or a benefit.
+_NOT_REMOTE_WORK = re.compile(
+    r"\b(?:not|no|unavailable|ineligible|cannot|occasional(?:ly)?|hybrid|partial(?:ly)?|some\s+days|"
+    r"\d+\s+days?|days?\s+(?:a|per)\s+week|stipend|allowance|reimburse\w*|equipment|perks?)\b", re.I)
+_REMOTE_SCOPE = re.compile(r"\b(?:in|within|across)\s+(?:the\s+)?(?P<place>.{2,60})", re.I)
+
+
+def remote_work_statement(description) -> set[str] | None:
+    """Countries a statement that this role can be done remotely names; empty when it names none;
+    None when the text makes no such statement.
+
+    "Telecommuting Optional - May work from any location in the U.S." is remote in the US. An
+    address the role "reports to" beside it is the reporting office, not where the work is.
+    """
+    text = re.sub(r"\bU\.\s?S\.(?:\s?A\.)?", "US", str(description or ""))
+    found = None
+    for segment in re.split(r"[.!?;\n]+", text):
+        if not _REMOTE_WORK.search(segment) or _NOT_REMOTE_WORK.search(segment):
+            continue
+        found = set() if found is None else found
+        for match in _REMOTE_SCOPE.finditer(segment):
+            found |= _statement_countries(match["place"])
+    return found
+
+
+def _remote_in_us_by_text(location, description) -> bool:
+    """The role's text says it can be done remotely, in the US or with no country named, and its
+    location names no other country."""
+    scope = remote_work_statement(description)
+    if scope is None:
+        return False
+    if scope:
+        return "US" in scope
+    countries = _countries(location)
+    return not countries or "US" in countries
+
+
 def _alert_says_only_us_or_remote(text) -> bool:
     """"US", "United States", "Remote", "United States (Remote)": no state, city or other country."""
     from src.geography.world_cities import fold
@@ -842,7 +894,8 @@ def _abroad_with_country(posting, description):
     return f"{posting} (countries: {', '.join(COUNTRY_NAMES.get(code, code) for code in named)})"
 
 
-def guessed_board_location(original, resolved, source, description=None) -> tuple[str, str | None]:
+def guessed_board_location(original, resolved, source, description=None,
+                           original_description=None) -> tuple[str, str | None]:
     """('', location to save) when a guessed board's posting is in the alert's place, else (reason, None).
 
     User decisions, December 23, 2026. Accepted: the same city, state or metro; both remote in the
@@ -859,6 +912,14 @@ def guessed_board_location(original, resolved, source, description=None) -> tupl
     if not original or not str(original).strip():
         return "alert location unknown", None
     original, resolved = unescape(str(original)).strip(), unescape(str(resolved)).strip()
+    # A role whose text says it can be done from anywhere in the US is remote in the US; the
+    # city it names is then only the office it reports to (rule 1, and rule 2 for the alert).
+    posting_remote_us = _remote_in_us_by_text(resolved, description)
+    alert_remote_us = _alert_is_us(original) and _remote_in_us_by_text(original, original_description)
+    if posting_remote_us and (_alert_is_us(original) or alert_remote_us):
+        return "", resolved
+    if alert_remote_us and _in_us(resolved, description) and not _on_site_only(resolved, description):
+        return "", resolved
     status, reason = geographic_compatibility(original, resolved, source, description)
     if status in ("mismatch", "disputed"):
         return reason, None
@@ -893,7 +954,7 @@ def guessed_board_decision(*, original_title, original_company, original_locatio
     if not same_title_main_words(original_title, resolved_title, (original_location, resolved_location)):
         return f"guessed job board: title main words differ ({original_title} / {resolved_title})", None
     reason, saved = guessed_board_location(original_location, resolved_location, resolved_location_source,
-                                           resolved_description)
+                                           resolved_description, original_description)
     if reason:
         return f"guessed job board: location not confirmed: {reason}", None
     return "", saved

@@ -1107,6 +1107,7 @@ def validate_candidate_result(
     # values supplied by ATS adapters. Only fetched posting metadata is evidence.
     from src.enrich_jobs import trusted_identity_proof
     identity_proof = trusted_identity_proof(job, result)
+    from src.enrichment.guessed_boards import alert_own_description
     validation = validate_job_identity(
         original_title=job.get("title"),
         original_company=job.get("company_name"),
@@ -1117,6 +1118,7 @@ def validate_candidate_result(
         resolved_location_source=result.resolved_location_source,
         resolved_description=result.description,
         company_aliases=snapshot_aliases(job),
+        original_description=alert_own_description(job),
         **identity_proof,
     )
     if diagnostic is not None:

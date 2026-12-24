@@ -126,10 +126,15 @@ def is_guessed_board(job: dict, url, platform: str) -> bool:
 
 
 def alert_own_description(job: dict) -> str | None:
-    """The alert's own description: the stored text, unless enrichment has replaced it."""
-    if job.get("description_updated_at") or job.get("manual_description_active"):
+    """The alert's own description: the text the alert came with, or the text later read from
+    the alert's own link. Not a description taken from another page or pasted by hand."""
+    if job.get("manual_description_active"):
         return None
-    return job.get("description") or job.get("raw_description") or None
+    text = job.get("description") or job.get("raw_description") or None
+    if not job.get("description_updated_at"):
+        return text
+    read_from, own = job.get("resolved_candidate_url"), job.get("apply_url")
+    return text if read_from and own and _address(read_from) == _address(own) else None
 
 
 def guessed_listing_rejected(job: dict, candidate) -> str:
