@@ -11,6 +11,7 @@ import contextlib
 import io
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ from src.ai.resume_profiler import (
     get_model_name,
     profile_resume,
 )
+from src.database import LOCK_WAIT_SECONDS, waits_for_database
 from src.resume.extractor import ExtractedResume, ResumeExtractionError, extract_resume
 from src.job_screening import (
     ScreeningBudget,
@@ -199,13 +201,20 @@ def run_dbt_build() -> None:
         "build",
     ]
 
-    result = subprocess.run(
-        command,
-        cwd=PROJECT_ROOT,
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    started = time.monotonic()
+    while True:
+        result = subprocess.run(
+            command,
+            cwd=PROJECT_ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        # A page that reads the database at this moment keeps dbt out for an instant.
+        locked = result.returncode != 0 and "could not set lock" in (result.stdout + result.stderr).casefold()
+        if not locked or time.monotonic() - started >= LOCK_WAIT_SECONDS:
+            break
+        time.sleep(1)
 
     if result.returncode != 0:
         print("dbt build failed.")
@@ -236,6 +245,7 @@ def is_openai_quota_exhausted(error: ResumeMatcherError) -> bool:
     )
 
 
+@waits_for_database(JobRecommendationServiceError)
 def process_resume_upload(
     uploaded_file: Any,
     limit: int,

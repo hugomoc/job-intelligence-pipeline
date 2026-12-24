@@ -7,6 +7,10 @@ should never recreate or mutate the operational tables defined here.
 import hashlib
 import os
 import re
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +43,90 @@ def _is_default_database(path: Path) -> bool:
     return Path(path).expanduser().resolve() == DEFAULT_DATABASE_PATH.resolve()
 
 
+LOCK_WAIT_SECONDS = 60
+LOCKED_MESSAGE = ("Another program had the job database open for more than 60 seconds, so this could not be "
+                  "completed. What was saved before that is kept. Wait for that program to finish or close it, "
+                  "then try again.")
+
+
+class DatabaseLockedError(duckdb.IOException):
+    """Another process kept the database locked for the whole wait."""
+
+
+class _LockWait:
+    since: float | None = None       # when the database was first found locked; None after it opened
+
+
+_lock_wait: ContextVar[_LockWait | None] = ContextVar("database_lock_wait", default=None)
+
+
+def is_lock_error(error) -> bool:
+    return isinstance(error, duckdb.IOException) and "could not set lock" in str(error).casefold()
+
+
+def wait_for_lock() -> None:
+    """From here on, get_connection() in this context waits while another process has the database
+    locked: up to LOCK_WAIT_SECONDS in all until it opens again, not for each call."""
+    if _lock_wait.get() is None:
+        _lock_wait.set(_LockWait())
+
+
+@contextmanager
+def waiting_for_lock():
+    before = _lock_wait.get()
+    wait_for_lock()
+    try:
+        yield
+    finally:
+        _lock_wait.set(before)
+
+
+def locked_message(error) -> str | None:
+    """The plain message when a locked database is behind this error."""
+    while error is not None:
+        if isinstance(error, DatabaseLockedError):
+            return str(error)
+        error = error.__cause__ or error.__context__
+    return None
+
+
+def waits_for_database(error_type):
+    """For a run: wait for a locked database, and end with ``error_type`` and a plain message if it stays locked."""
+    def decorate(function):
+        @wraps(function)
+        def wrapped(*args, **kwargs):
+            with waiting_for_lock():
+                try:
+                    return function(*args, **kwargs)
+                except Exception as error:
+                    message = locked_message(error)
+                    if message is None:
+                        raise
+                    raise error_type(message) from error
+        return wrapped
+    return decorate
+
+
+def _connect(path: Path) -> duckdb.DuckDBPyConnection:
+    wait = _lock_wait.get()
+    while True:
+        try:
+            connection = duckdb.connect(str(path))
+        except duckdb.IOException as error:
+            if wait is None or not is_lock_error(error):
+                raise
+            now = time.monotonic()
+            if wait.since is None:
+                wait.since = now
+            if now - wait.since >= LOCK_WAIT_SECONDS:
+                raise DatabaseLockedError(LOCKED_MESSAGE) from error
+            time.sleep(0.5)
+        else:
+            if wait is not None:
+                wait.since = None
+            return connection
+
+
 def get_connection() -> duckdb.DuckDBPyConnection:
     """Open a DuckDB connection to the configured application database."""
     path = Path(DATABASE_PATH)
@@ -48,7 +136,7 @@ def get_connection() -> duckdb.DuckDBPyConnection:
             f"{FORBID_DEFAULT_DATABASE_ENV}=1; set {DATABASE_PATH_ENV} to a disposable path."
         )
     path.parent.mkdir(parents=True, exist_ok=True)
-    return duckdb.connect(str(path))
+    return _connect(path)
 
 
 def initialize_database() -> None:

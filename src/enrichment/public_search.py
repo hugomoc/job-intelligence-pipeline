@@ -1,11 +1,18 @@
 """Discovery-only public search. Never promote snippets to posting identity."""
 from dataclasses import dataclass
+import math
 import os
+import re
+import time
 import httpx
 from src.enrichment.retrieval_policy import protected_alert_url
 
 SERPER_URL = "https://google.serper.dev/search"
+SERPER_RESOLVE_URL = "https://google.serper.dev/resolve"
 TAVILY_URL = "https://api.tavily.com/search"
+RESOLVE_TIMEOUT_SECONDS = 45      # one /resolve request; Serper needs about 30 seconds
+RESOLVE_TOTAL_SECONDS = 90        # all /resolve requests and waits of one search
+_GOTO = re.compile(r"\s*(?:(?:https?:)?//)?(?:(?:[\w-]+\.)*google(?:\.[a-z]{2,3}){1,2}(?::\d+)?)?/goto/?(?:[?#]|$)", re.I)
 
 class PublicSearchError(RuntimeError):
     def __init__(self, provider, category):
@@ -103,27 +110,86 @@ def save_cached_response(client, provider, query, response):
     cache[cache_key(provider, query)] = response
 
 
-def metric(client, provider, name):
+def is_goto_link(url) -> bool:
+    """Google's own link that hides the result's real address. It is never opened."""
+    return isinstance(url, str) and _GOTO.match(url) is not None
+
+
+def metric(client, provider, name, count=1):
     counters = provider_metrics(client).setdefault(provider, {name: 0 for name in (
         "search_requests", "successful_responses", "no_result_searches",
         "auth_configuration", "quota_exhausted", "rate_limit", "transient_error",
         "verified_official_resolutions", "descriptions_recovered")})
-    counters[name] = counters.get(name, 0) + 1
+    counters[name] = counters.get(name, 0) + count
 
 
 def _search_hits(rows, url_field):
-    """Protected destinations stay as sanitized audit entries, never actionable URLs."""
+    """Protected destinations stay as sanitized audit entries, never actionable URLs.
+    A goto link is in neither list: later steps open audit entries as employer leads."""
     audit = []
     actionable = []
     for row in rows:
         if not isinstance(row, dict):
             continue
         url = row.get(url_field, "")
+        if is_goto_link(url):
+            continue
         protected = protected_alert_url(url)
         audit.append({"url": protected or url, "title": "" if protected else row.get("title", "")})
         if isinstance(url, str) and url and not protected:
             actionable.append(url)
     return SearchResponse(tuple(dict.fromkeys(actionable)), len(rows), tuple(audit))
+
+
+def _goto_count(rows) -> int:
+    return sum(isinstance(row, dict) and is_goto_link(row.get("link")) for row in rows)
+
+
+def _resolved_reply(client, key, payload, timeout):
+    """Serper's reply to /resolve, or None when it failed or does not match the search."""
+    try:
+        # As for /search: request-scoped key, and no redirect may carry it elsewhere.
+        response = client.post(SERPER_RESOLVE_URL, headers={"X-API-KEY": key}, json=payload,
+                               timeout=timeout, follow_redirects=False)
+        reply = response.json() if response.status_code == 200 else None
+    except (httpx.HTTPError, ValueError):
+        return None
+    rows = reply.get("organic") if isinstance(reply, dict) else None
+    if not isinstance(rows, list) or len(rows) != len(payload["organic"]):
+        return None
+    usable = all(isinstance(row, dict) and isinstance(row.get("link"), str) for row in rows)
+    return reply if usable else None
+
+
+def _resolve_goto_links(client, key, payload) -> list:
+    """The organic results, with real addresses for as many goto links as Serper has ready.
+
+    Free, with its own rate limit, so it uses no search budget. It never fails the search:
+    whatever goes wrong, the results so far are kept.
+    """
+    started = time.monotonic()
+    timeout = RESOLVE_TIMEOUT_SECONDS
+    while _goto_count(payload["organic"]):
+        reply = _resolved_reply(client, key, payload, timeout)
+        if reply is None:
+            break
+        payload = reply
+        wait = payload.get("retryAfter")
+        if (not _goto_count(payload["organic"]) or isinstance(wait, bool)
+                or not isinstance(wait, (int, float)) or not math.isfinite(wait) or wait < 0):
+            break
+        wait = max(wait, 1)
+        left = RESOLVE_TOTAL_SECONDS - (time.monotonic() - started) - wait
+        if left <= 0:
+            break
+        time.sleep(wait)
+        timeout = min(RESOLVE_TIMEOUT_SECONDS, left)
+    from src.enrichment.host_pauses import guard_of
+    guard = guard_of(client)
+    if guard is not None:
+        # Not this job's own work: its time limit must leave room to read the links found here.
+        guard.waited += time.monotonic() - started
+    return payload["organic"]
 
 
 def serper_search(query, client):
@@ -171,6 +237,9 @@ def serper_search(query, client):
     organic = payload["organic"]
     if not organic:
         metric(client, "serper", "no_result_searches")
+    if _goto_count(organic):
+        organic = _resolve_goto_links(client, key, payload)
+        metric(client, "serper", "goto_links_dropped", _goto_count(organic))
     output = _search_hits(organic, "link")
     save_cached_response(client, "serper", query, output)
     return output

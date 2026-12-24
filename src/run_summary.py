@@ -15,8 +15,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from src.enrichment.rate_limit_cooldown import is_linkedin_url
+from src.run_lock import still_running
 
 NOT_FINISHED = "The run has not finished: it is still running, or the app or this computer stopped."
+STILL_RUNNING = "The run is still in progress."
+INTERRUPTED = "The run was interrupted: the app or this computer stopped before it finished."
 PUT_OFF = {
     "pending_paid_search": "Search limit used up",
     "provider_deferred": "Search provider unavailable",
@@ -103,6 +106,7 @@ class RunSummary:
         outside = coverage["postings"]["manual_limit"] if coverage else 0
         stopped = (sum(counts[name] for name in NOT_REACHED) if coverage else max(selected - processed, 0))
         self.cooldown = getattr(client, "linkedin_cooldown", None)
+        search_counts = getattr(client, "public_search_metrics", {}).get("serper", {})
         self.data.update(
             finished=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             why=why_ended(reason, selected=selected, outside_limit=outside, error=error),
@@ -111,6 +115,7 @@ class RunSummary:
             not_reached=stopped + outside,
             descriptions=dict(sorted(guard.descriptions.items(), key=lambda item: (-item[1], item[0]))),
             searches=dict(used=budget.attempted, limit=budget.maximum),
+            search_links_dropped=int(search_counts.get("goto_links_dropped", 0)),
             boards=dict(sorted(guard.boards.items(), key=lambda item: (-item[1], item[0]))),
             **_sites(guard, self.cooldown))
         self.save()
@@ -141,6 +146,12 @@ def saved_runs(limit=10) -> list[dict]:
     return runs
 
 
+def why_text(run) -> str:
+    if run.get("finished"):
+        return run["why"]
+    return STILL_RUNNING if still_running(datetime.fromisoformat(run["started"])) else INTERRUPTED
+
+
 KINDS = {"daily": "Daily enrichment", "recent_hidden": "Recovery of hidden jobs", "posting_check": "Lookups before posting checks"}
 
 
@@ -150,7 +161,7 @@ def run_label(run) -> str:
 
 def render(st, run) -> None:
     """``st``: the Streamlit module or any container."""
-    st.markdown(f"**Why the run ended:** {run['why']}")
+    st.markdown(f"**Why the run ended:** {why_text(run)}")
     if "processed" not in run:
         return
     columns = st.columns(4)
@@ -160,6 +171,8 @@ def render(st, run) -> None:
     columns[3].metric("Searches used", f"{run['searches']['used']} of {run['searches']['limit']}")
     if run["put_off"]:
         st.write("Put off until a later run: " + "; ".join(f"{why}: {count}" for why, count in run["put_off"].items()))
+    if run.get("search_links_dropped"):
+        st.write(f"Search results left out because Google hid the real link: {run['search_links_dropped']}")
     st.markdown("**Sites that limited us**")
     if run["limited_sites"]:
         st.dataframe([{"Site": row["site"], "Times limited": row["times_limited"], "Jobs put off": row["jobs_put_off"],
