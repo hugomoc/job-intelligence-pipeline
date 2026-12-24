@@ -28,6 +28,7 @@ from src.config_loader import load_searches, load_sources
 from src.database import (
     get_processed_email_count,
     get_raw_jobs,
+    waits_for_database,
 )
 from src.enrich_jobs import (
     create_http_client,
@@ -203,6 +204,7 @@ from src.enrichment.queue_coverage import status_text
 from src.workflow_observability import CURRENT, save_run_log, stage, stage_counts
 
 
+@waits_for_database(DailyWorkflowError)
 @stage("ingestion")
 def run_email_ingestion() -> IngestionSummary:
     """Read configured folders, parse emails, store jobs, and refresh rules."""
@@ -367,6 +369,7 @@ def load_daily_enrichment_plan(*, limit=None, minimum_words=80, source=None,
     return selected, stats
 
 
+@waits_for_database(DailyWorkflowError)
 @stage("enrichment")
 def run_description_enrichment(
     limit: int | None = None,
@@ -583,6 +586,7 @@ def _scoring_limit_lines(mode, requested, effective, eligible, cap):
     return (f"Scoring limit: {requested} (explicit selection); effective limit: {effective}",)
 
 
+@waits_for_database(DailyWorkflowError)
 @stage("backlog")
 def run_unscored_job_backlog(
     resume_hash: str | None,

@@ -13,6 +13,7 @@ from datetime import date, timedelta
 from html import escape
 
 import streamlit as st
+from streamlit.runtime.scriptrunner import StopException
 
 from src.enrich_jobs import DEFAULT_ENRICHMENT_LIMIT
 from src.residency_eligibility import effective_recommendation, residency_restriction
@@ -47,7 +48,8 @@ from src.ui.job_recommendation_service import (
     prepare_resume_upload,
     process_resume_upload,
 )
-from src import closed_jobs, run_summary
+from src import closed_jobs, run_lock, run_summary
+from src.database import locked_message, wait_for_lock
 from src.ui.job_copies import (LINK_WARNING, applied_note, closed_note, job_sources, matches_status, render_copies, render_repeats,
     render_waiting, split_jobs)
 from src.ui.job_links import select_job_open_target
@@ -763,6 +765,16 @@ if st.session_state.get("status_change_error"):
     st.error(st.session_state.pop("status_change_error"))
 show_closed_result()
 
+wait_for_lock()      # for this page's own reads too, for example while a run's dbt step has the database
+
+
+def explain_locked_database(error):
+    """End the page with a plain message when the database stayed locked: nothing more could be read."""
+    if locked_message(error):
+        st.error(locked_message(error))
+        raise StopException()                                # st.stop() does nothing in a run's own thread
+
+
 if "show_saved_jobs" not in st.session_state:
     st.session_state["show_saved_jobs"] = False
 
@@ -800,11 +812,15 @@ with st.sidebar:
         help="Hard limit per workflow, including failed and fallback searches. ATS/page fetches are separate.",
     )
     backlog_status_placeholder = st.empty()
-    backlog_status = render_scoring_backlog_status(
-        placeholder=backlog_status_placeholder,
-        resume_hash=st.session_state.get("resume_hash"),
-        minimum_rule_score=int(daily_minimum_rule_score),
-    )
+    try:
+        backlog_status = render_scoring_backlog_status(
+            placeholder=backlog_status_placeholder,
+            resume_hash=st.session_state.get("resume_hash"),
+            minimum_rule_score=int(daily_minimum_rule_score),
+        )
+    except Exception as error:
+        explain_locked_database(error)
+        raise
     score_limit_choice = st.selectbox(
         "Unscored jobs to process",
         options=[
@@ -849,6 +865,28 @@ run_daily_clicked = st.sidebar.button(
     type="primary",
     disabled=not screening_config_valid,
 )
+
+
+def may_start(clicked):
+    """Whether this click starts a run. During another run it only says so."""
+    if clicked and not run_lock.acquire():
+        st.warning(run_lock.MESSAGE)
+        return False
+    return clicked
+
+
+if not may_start(run_ingestion_clicked or score_backlog_clicked or enrich_descriptions_clicked or run_daily_clicked):
+    run_ingestion_clicked = score_backlog_clicked = enrich_descriptions_clicked = run_daily_clicked = False
+run_steps_finished = False
+
+
+def show_run_error(error, text):
+    if locked_message(error):
+        show_workflow_recording()
+    explain_locked_database(error)
+    st.error(text)
+
+
 from src.workflow_observability import Workflow, bind, stage
 workflow_kind = next((kind for clicked, kind in (
     (run_daily_clicked, "daily"), (run_ingestion_clicked, "ingestion"),
@@ -882,11 +920,13 @@ def preserve_workflow_on_error(stage_name=None, *, handled=()):
     except BaseException as error:
         if observed_workflow is not None:
             outcome = "failed" if isinstance(error, Exception) else "interrupted"
-            observed_workflow.outcome = outcome
+            if outcome == "failed" or not run_steps_finished:     # else only its page was replaced
+                observed_workflow.outcome = outcome
             if stage_name:
                 observed_workflow.event("stage_finished", stage=stage_name, outcome=outcome, metrics={})
             observed_workflow.projection = {"status": "unavailable", "reason": "ui_workflow_incomplete"}
             show_workflow_recording()
+        explain_locked_database(error)
         raise
 
 
@@ -907,7 +947,7 @@ if show_saved_jobs_clicked:
     st.session_state["show_saved_jobs"] = True
 
 actionability_requested = False
-check_current_postings_clicked = st.sidebar.button("Check current postings")
+check_current_postings_clicked = may_start(st.sidebar.button("Check current postings"))
 
 from src.ui.candidate_identity import candidates as registered_candidates, cache_token as candidate_cache_token
 with preserve_workflow_on_error("resume_preparation"):
@@ -950,11 +990,11 @@ with preserve_workflow_on_error("resume_preparation"):
     score_uploaded_clicked = False
 
     if uploaded_file:
-        score_uploaded_clicked = st.button(
+        score_uploaded_clicked = may_start(st.button(
             "Score jobs",
             type="primary",
             disabled=not screening_config_valid,
-        )
+        ))
 
         uploaded_resume_hash = create_resume_hash(
             uploaded_file.getvalue()
@@ -1041,7 +1081,8 @@ with preserve_workflow_on_error("resume_preparation"):
                     "Something went wrong while preparing the resume."
                 )
 
-if uploaded_file and score_uploaded_clicked:
+def score_uploaded_resume():
+    global actionability_requested
     try:
         with st.status("Processing resume...", expanded=True) as status:
             result = process_resume_upload(
@@ -1090,20 +1131,26 @@ if uploaded_file and score_uploaded_clicked:
     except ResumeExtractionError:
         st.error("The resume could not be read. Please upload a readable PDF or DOCX.")
 
-    except JobRecommendationServiceError:
+    except JobRecommendationServiceError as error:
         invalidate_data(st.session_state, "scoring workflow error; possible partial writes")
-        st.error("The scoring workflow could not be completed. Please try again later.")
+        show_run_error(error, "The scoring workflow could not be completed. Please try again later.")
 
-    except Exception:
+    except Exception as error:
         invalidate_data(st.session_state, "scoring error; possible partial writes")
-        st.error("Something went wrong while processing the resume.")
+        show_run_error(error, "Something went wrong while processing the resume.")
+
+
+if uploaded_file and score_uploaded_clicked:
+    run_lock.run_to_the_end(score_uploaded_resume)
 
 ingestion_succeeded = True
 enrichment_succeeded = True
 enrichment_result = None
 recovery_activity_keys = () if recent_hidden_recovery else None
 
-if run_ingestion_clicked or run_daily_clicked:
+
+def ingestion_step():
+    global ingestion_succeeded
     ingestion_succeeded = False
 
     try:
@@ -1129,13 +1176,15 @@ if run_ingestion_clicked or run_daily_clicked:
                 minimum_rule_score=int(daily_minimum_rule_score),
             )
 
-    except DailyWorkflowError:
+    except DailyWorkflowError as error:
         if observed_workflow is not None:
             observed_workflow.outcome = "failed"
         invalidate_data(st.session_state, "pipeline workflow error; possible partial writes")
-        st.error("Email ingestion could not be completed. Please try again later.")
+        show_run_error(error, "Email ingestion could not be completed. Please try again later.")
 
-if enrich_descriptions_clicked or (run_daily_clicked and ingestion_succeeded):
+
+def enrichment_step():
+    global enrichment_succeeded, enrichment_result, recovery_activity_keys, actionability_requested
     enrichment_succeeded = False
 
     try:
@@ -1227,20 +1276,15 @@ if enrich_descriptions_clicked or (run_daily_clicked and ingestion_succeeded):
                 minimum_rule_score=int(daily_minimum_rule_score),
             )
 
-    except DailyWorkflowError:
+    except DailyWorkflowError as error:
         if observed_workflow is not None:
             observed_workflow.outcome = "failed"
         invalidate_data(st.session_state, "pipeline workflow error; possible partial writes")
-        st.error("Job descriptions could not be enriched. Please try again later.")
+        show_run_error(error, "Job descriptions could not be enriched. Please try again later.")
 
-if resume_preparation_succeeded and (
-    score_backlog_clicked
-    or (
-        run_daily_clicked
-        and ingestion_succeeded
-        and enrichment_succeeded
-    )
-):
+
+def scoring_step():
+    global recovery_activity_keys, actionability_requested
     try:
         with preserve_workflow_on_error(handled=(DailyWorkflowError,)), bind(observed_workflow), \
                 st.status("Scoring unscored jobs...", expanded=True) as status:
@@ -1298,18 +1342,34 @@ if resume_preparation_succeeded and (
                 minimum_rule_score=int(daily_minimum_rule_score),
             )
 
-    except DailyWorkflowError:
+    except DailyWorkflowError as error:
         if observed_workflow is not None:
             observed_workflow.outcome = "failed"
         invalidate_data(st.session_state, "pipeline workflow error; possible partial writes")
-        st.error("Unscored jobs could not be scored. Please try again later.")
+        show_run_error(error, "Unscored jobs could not be scored. Please try again later.")
+
+
+def clicked_steps():
+    if run_ingestion_clicked or run_daily_clicked:
+        ingestion_step()
+    if enrich_descriptions_clicked or (run_daily_clicked and ingestion_succeeded):
+        enrichment_step()
+    if resume_preparation_succeeded and (
+            score_backlog_clicked or (run_daily_clicked and ingestion_succeeded and enrichment_succeeded)):
+        scoring_step()
+
+
+if workflow_kind:
+    run_lock.run_to_the_end(clicked_steps)
+    run_steps_finished = True
 
 with preserve_workflow_on_error():
     render_persisted_scoring_log(st.session_state.get("resume_hash"))
 
 # A manual posting check first resolves missing trusted identities using the
 # SAME bounded queue, then reloads saved metadata before checking activity.
-if check_current_postings_clicked and enrichment_result is None:
+def employer_lookup_step():
+    global enrichment_result, recovery_activity_keys
     try:
         with st.spinner("Resolving eligible employer identities before activity checks…"):
             enrichment_result = run_description_enrichment(
@@ -1323,9 +1383,14 @@ if check_current_postings_clicked and enrichment_result is None:
             invalidate_data(st.session_state, "employer lookup before activity checks")
         st.caption(f"Employer lookups processed: {enrichment_result.jobs_processed}; "
                    f"search requests: {enrichment_result.search_requests}/{enrichment_result.search_request_limit}")
-    except DailyWorkflowError:
+    except DailyWorkflowError as error:
         invalidate_data(st.session_state, "employer lookup error; possible partial writes")
+        explain_locked_database(error)
         st.warning("Employer lookups could not complete. Unresolved postings remain unconfirmed.")
+
+
+if check_current_postings_clicked and enrichment_result is None:
+    run_lock.run_to_the_end(employer_lookup_step)
 
 jobs_tab, waiting_tab, repeats_tab, pending_verification_tab, operations_tab = st.tabs(
     [
@@ -1365,7 +1430,7 @@ with jobs_tab:
                     with st.spinner("Checking current posting actionability…"):
                         activity_jobs = (all_jobs if recovery_activity_keys is None else
                             [job for job in all_jobs if job["record_key"] in recovery_activity_keys])
-                        with bind(observed_workflow):
+                        with run_lock.held(), bind(observed_workflow):
                             actionability_metrics = stage("actionability")(refresh_daily)(
                                 activity_jobs, guard=getattr(enrichment_result, "rate_limit_guard", None))
                     if getattr(enrichment_result, "run_summary", None) is not None:

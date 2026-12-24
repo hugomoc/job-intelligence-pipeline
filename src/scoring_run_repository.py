@@ -14,6 +14,7 @@ import uuid
 
 from src.ai.resume_matcher import MATCHER_PROMPT_VERSION
 from src.database import get_connection
+from src.run_lock import still_running
 
 
 @dataclass(frozen=True)
@@ -148,6 +149,11 @@ def finish_scoring_run(
         )
 
 
+def _shown_status(status: str, started_at: datetime) -> str:
+    """A run still stored as "running" after its app crashed or stopped was interrupted."""
+    return "interrupted" if status == "running" and not still_running(started_at) else status
+
+
 def load_latest_scoring_run(
     resume_hash: str | None = None,
 ) -> ScoringRunRecord | None:
@@ -207,7 +213,7 @@ def load_latest_scoring_run(
         run_id=str(row[0]),
         resume_hash=str(row[1]),
         workflow=str(row[2]),
-        status=str(row[3]),
+        status=_shown_status(str(row[3]), row[4]),
         started_at=row[4],
         completed_at=row[5],
         model_name=(str(row[6]) if row[6] else None),
