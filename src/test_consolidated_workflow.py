@@ -505,6 +505,7 @@ def test_consolidated_publication_unavailable_when_recorder_disabled(monkeypatch
 
 def test_p2_last_published_daily_log_survives_streamlit_reruns():
     import ast
+    from src.ui import run_logs
 
     tree = ast.parse(Path("streamlit_app.py").read_text())
     record = next(node for node in tree.body
@@ -512,27 +513,29 @@ def test_p2_last_published_daily_log_survives_streamlit_reruns():
     jobs_tab = next(node for node in tree.body if isinstance(node, ast.With) and
                     any(ast.unparse(item.context_expr) == "jobs_tab" for item in node.items))
     render = [node for node in jobs_tab.body if isinstance(node, ast.Expr)
-              and ast.unparse(node).startswith("render_run_log('Consolidated daily workflow log'")]
+              and ast.unparse(node).startswith("run_logs.show_log(st, 'workflow'")]
     ui = SimpleNamespace(session_state={}, warning=Mock(), caption=Mock())
     renderer = Mock()
     record_code = compile(ast.Module(body=[record], type_ignores=[]), "streamlit_app.py", "exec")
     render_code = compile(ast.Module(body=render, type_ignores=[]), "streamlit_app.py", "exec")
 
     def rerun(workflow):
-        scope = {"st": ui, "observed_workflow": workflow, "render_run_log": renderer}
+        scope = {"st": ui, "observed_workflow": workflow,
+                 "run_logs": SimpleNamespace(show_log=renderer, run_file_name=run_logs.run_file_name)}
         exec(record_code, scope)
         scope["show_workflow_recording"]()
         exec(render_code, scope)
 
     lines = ("Daily workflow | run_id=retained | started_utc=2026-12-13T03:33:31+00:00", "Daily results")
-    daily = SimpleNamespace(kind="daily", health="available", consolidated_publication="published",
+    daily = SimpleNamespace(id="retained", log_problems={}, kind="daily", health="available", consolidated_publication="published",
                             consolidated_log="\n".join(lines), finish=Mock(return_value="saved"))
     rerun(daily)
     rerun(None)  # Filter-only rerun
-    rerun(SimpleNamespace(kind="scoring", health="available", consolidated_publication="not_applicable",
+    rerun(SimpleNamespace(log_problems={}, kind="scoring", health="available", consolidated_publication="not_applicable",
                           consolidated_log=None, finish=Mock(return_value="scoring saved")))
-    rerun(SimpleNamespace(kind="daily", health="available", consolidated_publication="failed",
+    rerun(SimpleNamespace(log_problems={}, problem="disk full", kind="daily", health="available", consolidated_publication="failed",
                           consolidated_log=None, finish=Mock(return_value="daily report unavailable")))
     assert renderer.call_count == 4
-    assert all(call.args == ("Consolidated daily workflow log", lines) for call in renderer.call_args_list)
+    assert all(call.args == (ui, "workflow", lines) for call in renderer.call_args_list)
+    assert all(call.kwargs["file_name"] == "workflow-retained.log" for call in renderer.call_args_list)
     ui.warning.assert_called_once()

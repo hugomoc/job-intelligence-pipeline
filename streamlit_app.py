@@ -64,7 +64,8 @@ from src.ui.job_visibility import (
     filter_jobs_by_review_filter,
 )
 from src.ui.pagination import PAGE_SIZE_OPTIONS, paginate_items
-from src.ui import bulk_remove, job_search
+from src.enrichment.queue_coverage import something_failed, status_text
+from src.ui import bulk_remove, job_search, run_logs
 from src.ui.pending_verification import description_evidence_label
 from src.ui.job_visibility import is_employer_verified
 from src.description_attachment import (
@@ -368,17 +369,6 @@ def render_list(title: str, items: list[str]) -> None:
         st.markdown(f"- {item}")
 
 
-def render_run_log(
-    title: str,
-    log_lines: tuple[str, ...],
-) -> None:
-    if not log_lines:
-        return
-
-    with st.expander(title):
-        st.code("\n".join(log_lines), language="text")
-
-
 def render_persisted_scoring_log(
     resume_hash: str | None,
 ) -> None:
@@ -397,28 +387,23 @@ def render_persisted_scoring_log(
         "%Y-%m-%d %H:%M:%S %Z"
     )
 
-    with st.expander(
-        f"AI scoring log — {completed_text}"
-    ):
-        st.caption(
-            " | ".join(
-                [
-                    f"Workflow: {latest_run.workflow}",
-                    f"Status: {latest_run.status}",
-                    f"Prompt: {latest_run.prompt_version}",
-                    f"Gemini: {latest_run.gemini_scores_saved}",
-                    f"OpenAI: {latest_run.openai_scores_saved}",
-                    f"Failed: {latest_run.jobs_failed}",
-                ]
-            )
-        )
-
-        if latest_run.log_lines:
-            st.code(
-                "\n".join(latest_run.log_lines),
-                language="text",
-            )
-        else:
+    title = f"AI scoring log — {completed_text}"
+    facts = " | ".join(
+        [
+            f"Workflow: {latest_run.workflow}",
+            f"Status: {latest_run.status}",
+            f"Prompt: {latest_run.prompt_version}",
+            f"Gemini: {latest_run.gemini_scores_saved}",
+            f"OpenAI: {latest_run.openai_scores_saved}",
+            f"Failed: {latest_run.jobs_failed}",
+        ]
+    )
+    if latest_run.log_lines:
+        run_logs.show_log(st, "scoring", latest_run.log_lines, place="results", title=title, note=facts,
+                          file_name=f"scoring-{completed.astimezone():%Y%m%d-%H%M}.log")
+    else:
+        with st.expander(title):
+            st.caption(facts)
             st.caption(
                 "No detailed log lines were recorded for this run."
             )
@@ -881,8 +866,11 @@ def show_workflow_recording(evaluation=None, jobs=None):
         st.caption(status)
     if observed_workflow.kind == "daily" and observed_workflow.consolidated_publication == "published":
         st.session_state["last_consolidated_daily_log"] = tuple(observed_workflow.consolidated_log.splitlines())
+        st.session_state["last_consolidated_daily_file"] = run_logs.run_file_name("workflow", observed_workflow)
     elif observed_workflow.consolidated_publication in {"failed", "unavailable"}:
-        st.warning(f"Consolidated daily workflow log publication {observed_workflow.consolidated_publication}.")
+        st.warning(f"The daily workflow log was not saved: {observed_workflow.problem or 'the reason is unknown'}.")
+    for name, problem in observed_workflow.log_problems.items():
+        st.warning(f"The {run_logs.NAMES[name]} log was not saved: {problem}.")
 
 
 @contextmanager
@@ -1130,10 +1118,8 @@ if run_ingestion_clicked or run_daily_clicked:
             st.write(f"Rule matches refreshed: {ingestion_result.rule_matches}")
             st.write(f"Processed emails recorded: {ingestion_result.processed_emails}")
             st.write(f"Total jobs stored: {ingestion_result.total_jobs}")
-            render_run_log(
-                "Email ingestion log",
-                ingestion_result.log_lines,
-            )
+            run_logs.show_log(st, "ingestion", ingestion_result.log_lines, place="results",
+                              file_name=run_logs.run_file_name("ingestion", observed_workflow))
             status.update(label="Email ingestion complete", state="complete")
             ingestion_succeeded = True
             st.session_state["show_saved_jobs"] = True
@@ -1188,13 +1174,13 @@ if enrich_descriptions_clicked or (run_daily_clicked and ingestion_succeeded):
             st.write(f"Search circuit: {enrichment_result.search_circuit}")
             coverage = getattr(enrichment_result, "queue_coverage", {})
             if coverage:
-                st.write(f"Queue coverage {coverage['status']} · remaining {coverage['postings']['remaining']}")
+                st.write(f"Queue: {status_text(coverage)}")
                 remaining = coverage["remaining_eligible"]
                 st.write("Still eligible in the original cohort", remaining if remaining is not None else "Unknown")
                 if coverage["continuation_warning"]:
                     st.warning("Queue restart order could not be reliably checkpointed.")
                 with st.expander("Daily queue reconciliation"):
-                    st.json(coverage)
+                    st.json({**coverage, "status": status_text(coverage)})
             if enrichment_result.queue_statistics:
                 st.write(enrichment_result.queue_statistics)
             st.write(
@@ -1226,13 +1212,12 @@ if enrich_descriptions_clicked or (run_daily_clicked and ingestion_succeeded):
             if enrichment_result.stopped_for_time_budget:
                 st.write("Stopped because the time budget was reached.")
             st.write(f"Rule matches refreshed: {enrichment_result.rule_matches_refreshed}")
-            render_run_log(
-                "Description enrichment log",
-                enrichment_result.log_lines,
-            )
+            run_logs.show_log(st, "enrichment", enrichment_result.log_lines, place="results",
+                              file_name=run_logs.run_file_name("enrichment", observed_workflow))
+            waiting = coverage and coverage["status"] != "complete"
             status.update(
-                label=(f"Description enrichment {coverage['status']}" if coverage else "Description enrichment complete"),
-                state="error" if coverage and coverage["status"] != "complete" else "complete",
+                label=f"Description enrichment: {status_text(coverage)}" if waiting else "Description enrichment complete",
+                state="error" if waiting and something_failed(coverage) else "complete",
             )
             enrichment_succeeded = True
             st.session_state["show_saved_jobs"] = True
@@ -1360,8 +1345,8 @@ with jobs_tab:
             st.session_state["show_saved_jobs"] = True
         if not st.session_state["show_saved_jobs"]:
             st.info(
-                "Start with the sidebar daily run controls, upload a resume, "
-                "or choose Show saved jobs."
+                "Load your jobs first: choose Show saved jobs in the sidebar, "
+                "start a daily run, or upload a resume."
             )
             all_jobs = []
         else:
@@ -1405,7 +1390,8 @@ with jobs_tab:
             if not failed:
                 observed_workflow.outcome = "partial" if workflow_kind == "daily" else "failed"
         show_workflow_recording(review_evaluation, all_jobs)
-    render_run_log("Consolidated daily workflow log", st.session_state.get("last_consolidated_daily_log", ()))
+    run_logs.show_log(st, "workflow", st.session_state.get("last_consolidated_daily_log", ()), place="results",
+                      file_name=st.session_state.get("last_consolidated_daily_file"))
 
     # From here on the Jobs tab holds only jobs with a full description; the rest wait in their own tab.
     saved_jobs = all_jobs
@@ -1695,7 +1681,7 @@ with jobs_tab:
         review_visibility_filter, evaluation=review_evaluation,
     )
     search_steps.append(("Review view", filtered_jobs))
-    if search_text.strip():
+    if search_text.strip() and st.session_state["show_saved_jobs"]:
         elsewhere = job_search.hidden_note(
             search_steps, job_search.search_jobs(waiting_jobs, search_text),
             job_search.search_jobs(archived_jobs, search_text), evaluation=review_evaluation)
@@ -1848,7 +1834,7 @@ with jobs_tab:
         f"Title-classified as filtered out: {title_filtered_count}"
     )
 
-    if not filtered_jobs:
+    if not filtered_jobs and st.session_state["show_saved_jobs"]:
         st.info("No jobs match the selected filters.")
 
     page_history = similar_role_summaries(st.session_state, page.items)
@@ -1859,9 +1845,15 @@ with jobs_tab:
 with waiting_tab:
     st.subheader("Waiting for description")
     if not st.session_state["show_saved_jobs"]:
-        st.info("Choose Show saved jobs to load jobs without a description.")
+        st.info("Load your jobs first: choose Show saved jobs in the sidebar.")
     else:
-        render_waiting(st, waiting_jobs, archived_jobs, render_job_listing, PAGE_SIZE_OPTIONS, paginate_items,
+        if search_text.strip():
+            st.caption(f'Only jobs that match "{search_text.strip()}", typed in the search box of the Jobs tab.')
+        if st.session_state.get("waiting-search") != search_text.strip():
+            st.session_state["waiting-search"] = search_text.strip()
+            st.session_state["waiting-page"] = 1
+        render_waiting(st, job_search.search_jobs(waiting_jobs, search_text),
+                       job_search.search_jobs(archived_jobs, search_text), render_job_listing, PAGE_SIZE_OPTIONS, paginate_items,
                        lambda jobs: similar_role_summaries(st.session_state, jobs),
                        lambda jobs: filter_jobs_by_review_filter(jobs, REVIEW_FILTER_ALL_RELEVANT))
 
@@ -1907,6 +1899,8 @@ with operations_tab:
             run_summary.render(st, saved_runs[chosen_run or 0])
         else:
             st.caption("No run has been saved yet.")
+        st.subheader("Run logs")
+        run_logs.show_saved_logs(st)
 
     if not st.session_state["show_saved_jobs"]:
         st.info("Choose Show saved jobs to load pipeline diagnostics.")
