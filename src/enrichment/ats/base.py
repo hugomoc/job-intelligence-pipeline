@@ -320,7 +320,9 @@ def filter_and_rank_candidates(
     candidates: Iterable[OfficialJobCandidate | None],
     max_results: int = MAX_ATS_RESULTS,
 ) -> list[OfficialJobCandidate]:
-    expected_title = str(job.get("title") or "")
+    from src.enrichment.job_identity import title_without_extras
+    # Work-mode prefixes and pay are not part of a job's name (user decision, December 24, 2026).
+    expected_title = title_without_extras(job.get("title"))
     expected_company = str(job.get("company_name") or "")
     scored: list[tuple[int, int, OfficialJobCandidate]] = []
 
@@ -328,7 +330,7 @@ def filter_and_rank_candidates(
         match = score_candidate(
             expected_title=expected_title,
             expected_company=expected_company,
-            candidate_title=candidate.title or candidate.label,
+            candidate_title=title_without_extras(candidate.title or candidate.label),
             candidate_company=candidate.company or expected_company,
         )
 

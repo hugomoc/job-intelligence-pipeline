@@ -1,0 +1,21 @@
+{
+ "count": 4,
+ "next": null,
+ "previous": "https://www.careers-page.com/api/v1.0/c/24-mag/jobs/?page=1",
+ "results": [
+  {
+   "id": "4671000",
+   "hash": "8XR43RY3",
+   "position_name": "Remote | Data Engineer \u2014 $140,000\u2013$180,000/year",
+   "country": "United States",
+   "state": "New York",
+   "city": "New York",
+   "address": "Remote",
+   "zipcode": "",
+   "location_display": "New York, New York, United States",
+   "is_salary_visible": false,
+   "is_pinned_in_career_page": false,
+   "description": ""
+  }
+ ]
+}

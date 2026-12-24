@@ -28,7 +28,8 @@ PUT_OFF = {
 }
 NOT_REACHED = ("rate_limit", "unfinished")
 BOARD_NAMES = {"greenhouse": "Greenhouse", "lever": "Lever", "ashby": "Ashby", "smartrecruiters": "SmartRecruiters",
-               "icims": "iCIMS", "workday": "Workday", "workable": "Workable", "jazzhr": "JazzHR", "avature": "Avature"}
+               "icims": "iCIMS", "workday": "Workday", "workable": "Workable", "jazzhr": "JazzHR", "avature": "Avature",
+               "careerplug": "CareerPlug", "manatal": "careers-page.com"}
 COMPANY_SITE = "Company's own site"
 
 

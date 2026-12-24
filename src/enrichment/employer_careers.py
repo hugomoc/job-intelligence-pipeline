@@ -307,6 +307,13 @@ def untrusted_ats_candidates(job, client, *, deadline=None):
         trace.append(dict(url=lead['url'], reason=UNTRUSTED_ATS_LEAD_NOT_PURSUED, provider=provider,
                           detail='Greenhouse region not supported'))
         return []
+    if provider in ('careerplug', 'manatal'):
+        # The company's job list (one read, shared by the run); same tenant only.
+        from src.enrichment.ats import board_candidates
+        ranked = board_candidates(job, client, lead['url'])[:5]
+        trace.append(dict(url=lead['url'], reason=UNTRUSTED_ATS_LEAD_PURSUED, provider=provider, region=region,
+                          candidates_found=len(ranked)))
+        return ranked
     if provider not in _TENANT_API:
         trace.append(dict(url=lead['url'], reason=UNTRUSTED_ATS_LEAD_NOT_PURSUED, provider=provider,
                           detail=('hosted-tenant postings require an attested ownership chain'

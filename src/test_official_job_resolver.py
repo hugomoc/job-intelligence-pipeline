@@ -525,7 +525,9 @@ def test_dynamic_candidate_fetch_can_verify_official_job() -> None:
             resolved_company="Seismic",
             # As the production browser extraction reports for JobPosting JSON-LD.
             resolved_company_source="jobposting_json_ld",
-            resolved_location="Remote",
+            # A board found by search follows the guessed-board rules: a confirmed location.
+            resolved_location="Remote, US",
+            resolved_location_source="jobposting_json_ld",
         )
 
     official_resolver.fetch_dynamic_job_description = fake_dynamic_fetch

@@ -10,10 +10,12 @@ import httpx
 from src.enrichment.ats import (
     ashby,
     avature,
+    careerplug,
     greenhouse,
     icims,
     jazzhr,
     lever,
+    manatal,
     smartrecruiters,
     workable,
     workday,
@@ -38,6 +40,8 @@ ADAPTERS = (
     workable,
     jazzhr,
     avature,
+    careerplug,
+    manatal,
 )
 
 
@@ -159,6 +163,50 @@ def discover_ats_candidates(
         ATS_DISCOVERY_CACHE[company_key] = tuple(discovered[:MAX_ATS_RESULTS])
 
     return discovered[:MAX_ATS_RESULTS]
+
+
+# Platforms whose company job list can be read from any link to the company's board.
+_BOARD_API = {
+    "lever": "https://api.lever.co/v0/postings/{tenant}?mode=json",
+    "ashby": "https://api.ashbyhq.com/posting-api/job-board/{tenant}",
+    "smartrecruiters": "https://api.smartrecruiters.com/v1/companies/{tenant}/postings",
+    "workable": "https://apply.workable.com/api/v1/widget/accounts/{tenant}",
+}
+BOARD_LIST_PLATFORMS = frozenset({"greenhouse", "careerplug", "manatal", *_BOARD_API})
+
+
+def board_candidates(job: dict, client: httpx.Client, url: str) -> list[OfficialJobCandidate]:
+    """The job list of the company board ``url`` belongs to, ranked for this job.
+
+    One read of that company's list (the run keeps every board answer). Candidates are
+    discovery hints; the resolver checks the opened posting as for any other.
+    """
+    from src.verified_posting_identity import recruitment_scope
+    from src.enrichment.ats.base import filter_and_rank_candidates, response_json, safe_get
+    platform, tenant = recruitment_scope(url)
+    if platform not in BOARD_LIST_PLATFORMS or not tenant:
+        return []
+    company = str(job.get("company_name") or "")
+    if platform == "careerplug":
+        return careerplug.discover_tenant(job, client, tenant)
+    if platform == "manatal":
+        return manatal.discover_tenant(job, client, tenant)
+    if platform == "greenhouse":
+        region = greenhouse.greenhouse_region(url) or "standard"
+        api = greenhouse.greenhouse_board_api_url(tenant, region)
+    else:
+        api = _BOARD_API[platform].format(tenant=tenant)
+    response = safe_get(client, api) if api else None
+    payload = response_json(response) if response is not None else None
+    if payload is None:
+        return []
+    found = (greenhouse.parse_greenhouse_jobs(payload, tenant, company, region) if platform == "greenhouse"
+             else lever.parse_lever_jobs(payload, company) if platform == "lever"
+             else {"ashby": ashby.parse_ashby_jobs, "smartrecruiters": smartrecruiters.parse_smartrecruiters_jobs,
+                   "workable": workable.parse_workable_jobs}[platform](payload, tenant, company))
+    # Only postings of this same company board.
+    found = [candidate for candidate in found if recruitment_scope(candidate.url) == (platform, tenant)]
+    return filter_and_rank_candidates(job=job, candidates=found)
 
 
 __all__ = [
