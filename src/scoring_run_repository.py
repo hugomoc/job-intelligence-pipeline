@@ -13,7 +13,7 @@ import json
 import uuid
 
 from src.ai.resume_matcher import MATCHER_PROMPT_VERSION
-from src.database import get_connection
+from src.database import get_connection, while_unchanged
 from src.run_lock import still_running
 
 
@@ -154,9 +154,7 @@ def _shown_status(status: str, started_at: datetime) -> str:
     return "interrupted" if status == "running" and not still_running(started_at) else status
 
 
-def load_latest_scoring_run(
-    resume_hash: str | None = None,
-) -> ScoringRunRecord | None:
+def _latest_scoring_run_row(resume_hash):
     initialize_scoring_run_table()
 
     where_clause = ""
@@ -193,7 +191,13 @@ def load_latest_scoring_run(
             """,
             parameters,
         )
-        row = cursor.fetchone()
+        return cursor.fetchone()
+
+
+def load_latest_scoring_run(
+    resume_hash: str | None = None,
+) -> ScoringRunRecord | None:
+    row = while_unchanged(("latest scoring run", resume_hash), lambda: _latest_scoring_run_row(resume_hash))
 
     if row is None:
         return None

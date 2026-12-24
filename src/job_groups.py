@@ -82,9 +82,7 @@ def initialize(connection) -> None:
 
 
 def _exists(connection, table) -> bool:
-    return bool(connection.execute(
-        "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'main' AND table_name = ?",
-        [table]).fetchone()[0])
+    return database.table_exists(connection, table)
 
 
 def _now() -> datetime:
@@ -341,7 +339,15 @@ def _stored(connection):
 
 
 def refresh(*, now=None, force=False):
-    """Bring the stored groups up to date. Returns the matching result, or None if current."""
+    """Bring the stored groups up to date. Returns the matching result, or None if current.
+
+    Loads that share one opened database (``database.database_kept_open``) do it once."""
+    if now is None and not force:
+        return database.kept("job groups", _refresh)
+    return _refresh(now=now, force=force)
+
+
+def _refresh(*, now=None, force=False):
     from src import candidate_assessments, closed_jobs
     now = now or _now()
     with _REFRESH, database.get_connection() as connection:
@@ -564,13 +570,16 @@ def same_texts(connection, record_keys) -> dict[str, tuple]:
     """
     if not record_keys or not active(connection):
         return {}
-    rows = connection.execute("""
+    jobs = {group for group, in connection.execute(
+        "SELECT DISTINCT job_group FROM job_groups WHERE record_key IN (SELECT unnest(?::VARCHAR[]))",
+        [list(record_keys)]).fetchall()}
+    rows = database.kept("described copies", lambda: connection.execute("""
         SELECT g.record_key, g.job_group, r.company_name, md5(r.description)
         FROM job_groups g JOIN raw_jobs r USING(record_key)
         WHERE g.has_description AND trim(coalesce(r.description, '')) <> ''
-          AND g.job_group IN (SELECT job_group FROM job_groups WHERE record_key IN (SELECT unnest(?::VARCHAR[])))
-    """, [list(record_keys)]).fetchall()
-    return {key: (group, company, text) for key, group, name, text in rows if (company := company_key(name))}
+    """).fetchall())
+    return {key: (group, company, text) for key, group, name, text in rows
+            if group in jobs and (company := company_key(name))}
 
 
 def completed_copies(connection, completed: set[str]) -> set[str]:
@@ -730,7 +739,7 @@ def repeats(connection) -> list[dict]:
     """Every job with more than one stored copy, newest match first, with its reasons."""
     if not active(connection):
         return []
-    cursor = connection.execute("""
+    columns, rows = database.fetch_rows(connection, """
         SELECT g.job_group, g.posting_group, g.record_key, g.match_reason, g.similarity, g.matched_record_key, g.detail,
                g.matched_at, g.alert_at, g.has_description, g.link_unproven, r.source, r.title, r.company_name, r.location,
                s.status, s.updated_at AS action_at,
@@ -739,9 +748,8 @@ def repeats(connection) -> list[dict]:
         LEFT JOIN raw_jobs other ON other.record_key = g.matched_record_key
         QUALIFY count(*) OVER (PARTITION BY g.job_group) > 1
         ORDER BY g.job_group, g.posting_group, g.match_reason = 'url' NULLS FIRST, g.alert_at, g.record_key""")
-    columns = [column[0] for column in cursor.description]
     jobs = defaultdict(list)
-    for row in cursor.fetchall():
+    for row in rows:
         copy = dict(zip(columns, row))
         jobs[copy["job_group"]].append(copy)
     result = [dict(job_group=group, copies=copies,

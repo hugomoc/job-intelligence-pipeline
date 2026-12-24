@@ -25,6 +25,7 @@ from src.enrichment.official_job_resolver import PublicSearchCircuit
 
 from src.config_loader import load_searches, load_sources
 from src.database import (
+    database_kept_open,
     get_processed_email_count,
     get_raw_jobs,
     waits_for_database,
@@ -303,6 +304,7 @@ def refresh_rule_matches() -> int:
     return len(match_results)
 
 
+@database_kept_open()
 def load_daily_enrichment_plan(*, limit=None, minimum_words=80, source=None,
                                retry_failed=True, resume_hash=None,
                                actionability_only=False, recent_hidden_days=None,
@@ -822,6 +824,7 @@ def run_unscored_job_backlog(
         ) from error
 
 
+@database_kept_open()
 def load_scoring_backlog_status(
     resume_hash: str | None,
     minimum_rule_score: int,

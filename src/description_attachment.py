@@ -198,9 +198,7 @@ def ensure_attachment_table(connection) -> None:
 
 
 def attachment_table_exists(connection) -> bool:
-    return bool(connection.execute(
-        "SELECT count(*) FROM information_schema.tables WHERE table_name = ?",
-        [ATTACHMENT_TABLE]).fetchone()[0])
+    return _table_exists(connection, ATTACHMENT_TABLE)
 
 
 def active_attachment_record_keys(connection) -> set[str]:
@@ -306,8 +304,8 @@ def _attachment_row(connection, record_key):
 
 
 def _table_exists(connection, name: str) -> bool:
-    return bool(connection.execute(
-        "SELECT count(*) FROM information_schema.tables WHERE table_name = ?", [name]).fetchone()[0])
+    from src.database import table_exists
+    return table_exists(connection, name)
 
 
 def _blocked_reason(connection, record_key, description, active, resume_hash) -> str | None:

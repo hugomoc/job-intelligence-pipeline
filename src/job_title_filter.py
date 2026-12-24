@@ -8,6 +8,7 @@ word that appears in the title.
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 from dataclasses import dataclass
 from typing import Literal
 
@@ -252,6 +253,7 @@ def _match_first(
     return None
 
 
+@lru_cache(maxsize=65536)
 def classify_job_title(title: str | None) -> TitleClassification:
     raw_title = (title or "").strip()
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import Counter
 from contextlib import contextmanager
 from datetime import date, timedelta
+import gc
 from html import escape
 
 import streamlit as st
@@ -48,8 +49,8 @@ from src.ui.job_recommendation_service import (
     prepare_resume_upload,
     process_resume_upload,
 )
-from src import closed_jobs, run_lock, run_summary
-from src.database import locked_message, wait_for_lock
+from src import closed_jobs, run_lock, run_summary, text_results
+from src.database import database_kept_open, locked_message, wait_for_lock
 from src.ui.job_copies import (LINK_WARNING, applied_note, closed_note, job_sources, matches_status, render_copies, render_repeats,
     render_waiting, split_jobs)
 from src.ui.job_links import select_job_open_target
@@ -81,7 +82,7 @@ from src.description_attachment import (
 
 from src.ui.jobs_snapshot import (
     invalidate_data, jobs_snapshot, display_snapshot, scoring_snapshot,
-    patch_status, apply_closed_change, actionability_saved, operation_snapshot, similar_role_summaries,
+    patch_status, apply_closed_change, actionability_saved, load_similar_role_history, operation_snapshot, similar_role_summaries,
 )
 
 
@@ -150,6 +151,24 @@ def repeats_snapshot():
                       "pairs": job_groups.company_pairs(connection), "unproven": job_groups.unproven_links(connection)}
         st.session_state["repeats_snapshot"] = cached
     return cached
+
+
+def enrichment_queue_statistics(limit, retry_failed, recent_hidden):
+    """The Operations tab's queue counts, read once per change of the data."""
+    from src.ui.daily_workflow_service import load_daily_enrichment_plan
+    queue_key = (st.session_state.get("resume_hash"),
+                 st.session_state.get("dataset_version", 0), limit,
+                 retry_failed, recent_hidden, date.today())
+    cached_queue = st.session_state.get("daily_enrichment_queue")
+    if cached_queue is None or cached_queue["key"] != queue_key:
+        _, queue_stats = load_daily_enrichment_plan(
+            limit=limit, resume_hash=st.session_state.get("resume_hash"),
+            retry_failed=retry_failed,
+            recent_hidden_days=5 if recent_hidden else None,
+        )
+        cached_queue = {"key": queue_key, "statistics": queue_stats}
+        st.session_state["daily_enrichment_queue"] = cached_queue
+    return cached_queue["statistics"]
 
 
 LATEST_INGESTION_RUN_CACHE_KEY = "latest_completed_ingestion_run_cache"
@@ -770,6 +789,7 @@ if st.session_state.get("status_change_error"):
     st.error(st.session_state.pop("status_change_error"))
 show_closed_result()
 
+text_results.restore()
 wait_for_lock()      # for this page's own reads too, for example while a run's dbt step has the database
 
 
@@ -1397,6 +1417,53 @@ def employer_lookup_step():
 if check_current_postings_clicked and enrichment_result is None:
     run_lock.run_to_the_end(employer_lookup_step)
 
+@contextmanager
+def reading_page_data():
+    """Open the database once for several reads. Each result is kept for the session until the data
+    changes, so on most reruns nothing is read and the file is not opened."""
+    collecting = gc.isenabled()
+    gc.disable()        # millions of small objects are created and all stay: scanning them only costs time
+    try:
+        with database_kept_open():
+            yield
+    finally:
+        if collecting:
+            gc.enable()
+        text_results.save()
+
+
+def load_jobs_tab_data():
+    with reading_page_data():
+        jobs_snapshot(st.session_state, st.session_state.get("resume_hash"),
+            lambda **kwargs: load_all_jobs(**kwargs, for_session_snapshot=True),
+            dataset_token=candidate_cache_token(st.session_state.get("resume_hash")))
+        jobs = display_snapshot(st.session_state)
+        for read in (latest_completed_ingestion_run, lambda: load_similar_role_history(st.session_state)):
+            try:
+                read()
+            except Exception:
+                pass            # read again below, where the problem is shown
+    return jobs
+
+
+def load_other_tabs_data():
+    """Read after the Jobs list is drawn, so the list never waits for the other tabs."""
+    minimum_score = int(daily_minimum_rule_score)
+    with reading_page_data():
+        for read in (
+            repeats_snapshot,
+            lambda: operation_snapshot(
+                st.session_state, st.session_state.get("resume_hash"), minimum_score, saved_jobs,
+                scoring_snapshot(st.session_state, st.session_state.get("resume_hash"), minimum_score,
+                                 load_scoring_backlog_status), load_pipeline_operation_metrics),
+            lambda: enrichment_queue_statistics(enrichment_limit, retry_deferred_lookups, recent_hidden_recovery),
+        ):
+            try:
+                read()
+            except Exception:
+                pass            # its own tab reads it again and shows the problem there
+
+
 jobs_tab, waiting_tab, repeats_tab, pending_verification_tab, operations_tab = st.tabs(
     [
         "Jobs",
@@ -1422,10 +1489,7 @@ with jobs_tab:
         else:
             if observed_workflow:
                 observed_workflow.event("stage_started", stage="jobs_display")
-            jobs_snapshot(st.session_state, st.session_state.get("resume_hash"),
-                lambda **kwargs: load_all_jobs(**kwargs, for_session_snapshot=True),
-                dataset_token=candidate_cache_token(st.session_state.get("resume_hash")))
-            all_jobs = display_snapshot(st.session_state)
+            all_jobs = load_jobs_tab_data()
             if observed_workflow:
                 observed_workflow.event("stage_finished", stage="jobs_display", outcome="completed", metrics={})
             # Network checks require a completed scoring workflow or explicit refresh.
@@ -1940,6 +2004,9 @@ with waiting_tab:
                        lambda jobs: similar_role_summaries(st.session_state, jobs),
                        lambda jobs: filter_jobs_by_review_filter(jobs, REVIEW_FILTER_ALL_RELEVANT))
 
+if st.session_state["show_saved_jobs"]:
+    load_other_tabs_data()
+
 with repeats_tab:
     st.subheader("Repeats")
     if not st.session_state["show_saved_jobs"]:
@@ -2024,21 +2091,8 @@ with operations_tab:
         attempt_cols[4].metric("Fetch errors", attempts.get("fetch_error", 0))
 
         st.subheader("Runnable enrichment and employer verification")
-        from src.ui.daily_workflow_service import load_daily_enrichment_plan
-        queue_key = (st.session_state.get("resume_hash"),
-                     st.session_state.get("dataset_version", 0), enrichment_limit,
-                     retry_deferred_lookups, recent_hidden_recovery, date.today())
-        cached_queue = st.session_state.get("daily_enrichment_queue")
         try:
-            if cached_queue is None or cached_queue["key"] != queue_key:
-                _, queue_stats = load_daily_enrichment_plan(
-                    limit=enrichment_limit, resume_hash=st.session_state.get("resume_hash"),
-                    retry_failed=retry_deferred_lookups,
-                    recent_hidden_days=5 if recent_hidden_recovery else None,
-                )
-                cached_queue = {"key": queue_key, "statistics": queue_stats}
-                st.session_state["daily_enrichment_queue"] = cached_queue
-            queue_stats = cached_queue["statistics"]
+            queue_stats = enrichment_queue_statistics(enrichment_limit, retry_deferred_lookups, recent_hidden_recovery)
             if recent_hidden_recovery:
                 st.caption(f"Discovery window: {queue_stats['recovery_cutoff']} through {queue_stats['recovery_as_of']}")
                 st.dataframe([{"Source": source, **counts} for source, counts in

@@ -17,7 +17,6 @@ Remote"); WEAK wording never does. The copies of one job are read together.
 """
 from __future__ import annotations
 
-import hashlib
 import re
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -30,6 +29,7 @@ from src.enrichment.job_identity import (
 from src.geography import us_metro
 from src.geography.world_cities import COUNTRY_NAMES, country_of_city, fold
 from src.residency_eligibility import INELIGIBLE, _ON_SITE, _REMOTE, Residency, job_residency
+from src.text_results import TextResults, digest
 
 REMOTE, HYBRID, ON_SITE = "Remote", "Hybrid", "On-site"
 NOT_STATED, CONFLICTING = "Not stated", "Conflicting"
@@ -275,20 +275,15 @@ class TextFacts:
 
 
 _NO_FACTS = TextFacts()
-_facts: dict = {}
+_facts = TextResults("work", lambda facts: [sorted(facts.modes), sorted(facts.countries), sorted(facts.preferred)],
+                     lambda saved: TextFacts(*map(frozenset, saved)))
 
 
 def read_description(text) -> TextFacts:
     """Read once per distinct text and process; only a digest and the facts are kept."""
     if not text:
         return _NO_FACTS
-    key = hashlib.blake2b(str(text).encode("utf-8", "replace"), digest_size=16).digest()
-    facts = _facts.get(key)
-    if facts is None:
-        if len(_facts) >= 50_000:
-            _facts.clear()
-        facts = _facts[key] = _read_description(str(text))
-    return facts
+    return _facts.get(digest(text), lambda: _read_description(str(text)))
 
 
 def has_word(text, words) -> bool:

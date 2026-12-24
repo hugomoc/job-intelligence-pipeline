@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
+
+from src.text_results import TextResults, digest
 
 MINIMUM_FULL_DESCRIPTION_WORDS = 80
 SUBSTANTIAL_DESCRIPTION_WORDS = 200
@@ -45,14 +47,25 @@ class DescriptionQuality:
     reason: str
 
 
+_assessed = TextResults(
+    "quality", astuple, lambda saved: DescriptionQuality(saved[0], saved[1], tuple(saved[2]), tuple(saved[3]), saved[4]))
+
+
 def assess_description_quality(description: object) -> DescriptionQuality:
+    """Assessed once per distinct text and process: one page load asks about every stored text many
+    times. The key is the text itself (its digest), so a changed description is always read again."""
+    text = str(description or '')
+    return _assessed.get(digest(text), lambda: _assess(text))
+
+
+def _assess(text: str) -> DescriptionQuality:
     """Require minimum length and job-content signals; reject dominant chrome.
 
     One explicit JD section is sufficient. Otherwise substantial text must have
     at least two independent content signals, including applicant/role context.
     Repetition of a single weak keyword does not increase confidence.
     """
-    text = str(description or '').replace('’', "'").replace('‘', "'")
+    text = text.replace('’', "'").replace('‘', "'")
     words = len(text.split())
     strong = tuple(sorted({m.group(0).casefold() for m in STRONG_SECTION.finditer(text)}))
     weak = []

@@ -4,7 +4,9 @@ Keeping config parsing here lets ingestion/matching code work with plain Python
 dicts and keeps Streamlit away from file-format details.
 """
 
+from functools import lru_cache
 from pathlib import Path
+import pickle
 from typing import Any
 
 import yaml
@@ -14,14 +16,20 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_DIR = PROJECT_ROOT / "config"
 
 
+@lru_cache(maxsize=16)
+def _parsed(text: str) -> bytes:
+    """Parsing takes about 10 ms and one page asks for these settings for every card. The key is
+    the file's own text, so an edited file is always parsed again. Every caller gets its own copy."""
+    return pickle.dumps(yaml.safe_load(text))
+
+
 def load_yaml(filename: str) -> dict[str, Any]:
     file_path = CONFIG_DIR / filename
 
     if not file_path.exists():
         raise FileNotFoundError(f"Configuration file not found: {file_path}")
 
-    with file_path.open("r", encoding="utf-8") as file:
-        config = yaml.safe_load(file)
+    config = pickle.loads(_parsed(file_path.read_text(encoding="utf-8")))
 
     if not isinstance(config, dict):
         raise ValueError(f"Invalid YAML configuration: {file_path}")

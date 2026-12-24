@@ -22,8 +22,10 @@ from typing import Any
 
 
 from src.database import (
+    fetch_rows,
     get_connection,
     initialize_database,
+    table_exists as main_table_exists,
 )
 from src.description_quality import assess_description_quality
 from src.enrichment.capacity import is_lensa, lensa_slot_cap
@@ -455,9 +457,7 @@ def ensure_pending_paid_search_table(connection) -> None:
 
 
 def pending_paid_search_table_exists(connection) -> bool:
-    return bool(connection.execute(
-        "SELECT count(*) FROM information_schema.tables WHERE table_name = 'pending_paid_search'"
-    ).fetchone()[0])
+    return main_table_exists(connection, "pending_paid_search")
 
 
 def _annotate_pending_paid_search(connection, jobs) -> None:
@@ -1990,7 +1990,7 @@ def _with_pending_filter(connection, sql):
 def _load_enrichment_rows(resume_hash, targeted_retry_only):
     with get_connection() as connection:
         _register_enrichment_posting_status(connection)
-        cursor = connection.execute(_with_pending_filter(connection,
+        columns, rows = fetch_rows(connection, _with_pending_filter(connection,
     """
     WITH all_jobs AS (
         -- Score joins stay local to the same scoped source identity.
@@ -2169,8 +2169,7 @@ def _load_enrichment_rows(resume_hash, targeted_retry_only):
             [targeted_retry_only, resume_hash, resume_hash, MATCHER_PROMPT_VERSION, EXCLUDED_TITLE_SQL_REGEX],
     )
 
-        columns = [column[0] for column in cursor.description]
-        return [dict(zip(columns, row)) for row in cursor.fetchall()]
+        return [dict(zip(columns, row)) for row in rows]
 
 
 def _classify_enrichment_rows(jobs):
@@ -2197,8 +2196,7 @@ def _classify_enrichment_rows(jobs):
 
 def _annotate_actionability_status(connection, jobs):
     """Read-only: the stored activity check of each record's exact posting, if any."""
-    if not jobs or not connection.execute(
-            "SELECT 1 FROM information_schema.tables WHERE table_name = 'job_actionability'").fetchone():
+    if not jobs or not main_table_exists(connection, "job_actionability"):
         return
     checks = {key: (status, posting_key, official_url) for key, status, posting_key, official_url in connection.execute(
         "SELECT record_key, actionability_status, actionability_posting_key, actionability_official_url "

@@ -4,6 +4,10 @@ from src import candidate_assessments as store
 
 
 def candidates():
+    return list(database.while_unchanged('candidates', _candidates))
+
+
+def _candidates():
     with database.get_connection() as c:
         if not store.tables_exist(c):
             return []
@@ -24,6 +28,10 @@ def register(first,last,linkedin):
 
 
 def cache_token(resume_hash):
+    return database.while_unchanged(('candidate token', resume_hash), lambda: _cache_token(resume_hash))
+
+
+def _cache_token(resume_hash):
     with database.get_connection() as c:
         if not resume_hash:
             row=c.execute('SELECT resume_hash FROM resume_profiles ORDER BY created_at DESC LIMIT 1').fetchone()

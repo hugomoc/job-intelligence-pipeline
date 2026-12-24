@@ -51,9 +51,8 @@ def _now() -> datetime:
 
 
 def _exists(connection, table) -> bool:
-    return bool(connection.execute(
-        "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'main' AND table_name = ?",
-        [table]).fetchone()[0])
+    from src.database import table_exists
+    return table_exists(connection, table)
 
 
 def initialize(connection) -> None:
@@ -255,6 +254,13 @@ def _evaluate(copies, rows, now) -> dict[str, dict]:
 
 def states(connection, record_keys=None, now=None) -> dict[str, dict]:
     """The closed state of every record whose job has any stored check or mark."""
+    if record_keys is None and now is None:
+        from src.database import kept
+        return kept("closed states", lambda: _states(connection))
+    return _states(connection, record_keys, now)
+
+
+def _states(connection, record_keys=None, now=None) -> dict[str, dict]:
     if not _exists(connection, TABLE) or not _exists(connection, "raw_jobs"):
         return {}
     if record_keys is not None:

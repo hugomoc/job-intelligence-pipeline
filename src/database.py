@@ -10,17 +10,20 @@ import re
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import wraps
+from datetime import datetime, timedelta
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any
 
 import duckdb
+import pytz
 
 from src.job_title_filter import classify_job_title
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
+_EPOCH = datetime(1970, 1, 1)
 DEFAULT_DATABASE_PATH = DATA_DIR / "jobs.duckdb"
 # Same variable dbt reads (job_intelligence_dbt/profiles.yml); tests and CI set it.
 DATABASE_PATH_ENV = "JOB_INTELLIGENCE_DB_PATH"
@@ -136,7 +139,132 @@ def get_connection() -> duckdb.DuckDBPyConnection:
             f"{FORBID_DEFAULT_DATABASE_ENV}=1; set {DATABASE_PATH_ENV} to a disposable path."
         )
     path.parent.mkdir(parents=True, exist_ok=True)
+    held = _held_open.get()
+    if held is not None and not held:
+        held.append(_connect(path))
     return _connect(path)
+
+
+# The connection that keeps the file open for the loads of one ``database_kept_open`` block.
+_held_open: ContextVar[list | None] = ContextVar("held_open", default=None)
+# What one state of the database file gave, shared by the loads that read the same thing.
+_kept_results: ContextVar[dict | None] = ContextVar("kept_results", default=None)
+_last_results: tuple = (None, {})           # (file state, results)
+
+
+def database_state() -> tuple:
+    """Changes with every committed write by any program: a commit writes the file or its WAL."""
+    state = [str(DATABASE_PATH)]
+    for path in (str(DATABASE_PATH), f"{DATABASE_PATH}.wal"):
+        try:
+            found = os.stat(path)
+            state.append((found.st_ino, found.st_size, found.st_mtime_ns))
+        except FileNotFoundError:
+            state.append(None)
+    return tuple(state)
+
+
+@contextmanager
+def database_kept_open():
+    """For code that only reads: open the file once, and compute each shared result once.
+
+    Opening the file takes about 0.3 seconds and drops everything already read into memory, and one
+    page load opens it dozens of times. The first ``get_connection()`` inside opens the file and the
+    others share it; if every result is already known, the file is not opened at all. Afterwards the
+    file is free for other programs. Results given to ``kept`` serve until the
+    database file changes, so any saved change (a run, a status, a description, a resume) drops
+    them all. The state is read before the results, so a write in between can only drop them.
+    """
+    global _last_results
+    if _kept_results.get() is not None:
+        yield
+        return
+    state, held = database_state(), []
+    if _last_results[0] != state:
+        _last_results = (state, {})
+    results, holding = _kept_results.set(_last_results[1]), _held_open.set(held)
+    try:
+        yield
+    finally:
+        _held_open.reset(holding)
+        _kept_results.reset(results)
+        for connection in held:
+            connection.close()
+
+
+def results_are_kept() -> bool:
+    return _kept_results.get() is not None
+
+
+def while_unchanged(name, read):
+    """For the few reads of every click: opens the file only after something was saved in it."""
+    with database_kept_open():
+        return kept(name, read)
+
+
+def kept(name, read):
+    """``read()``, or its result from the same state of the database. Callers never change the result."""
+    results = _kept_results.get()
+    if results is None:
+        return read()
+    if name not in results:
+        results[name] = read()
+    return results[name]
+
+
+def table_exists(connection, table) -> bool:
+    """Asked of the column list, which DuckDB answers much faster than its table list.
+
+    A page load asks this dozens of times; a table that was there stays there for that load."""
+    if results_are_kept() and table in kept("tables", lambda: {name for name, in connection.execute(
+            "SELECT DISTINCT table_name FROM information_schema.columns WHERE table_schema = 'main'").fetchall()}):
+        return True
+    return bool(connection.execute(
+        "SELECT count(*) FROM information_schema.columns WHERE table_schema = 'main' AND table_name = ?",
+        [table]).fetchone()[0])
+
+
+def fetch_rows(connection, sql, parameters=(), *, dates=None) -> tuple[list[str], list[tuple]]:
+    """(column names, rows), exactly as ``execute`` and ``fetchall`` give them, for large results.
+
+    DuckDB's Python client builds each time-zone date in about 9 microseconds, and one page load reads
+    a quarter of a million of them. Here they come as whole numbers, turned into the same dates.
+    ``dates`` names those columns; without it the database is asked for them first."""
+    if dates is None:
+        described = connection.execute(f"DESCRIBE {sql}", parameters).fetchall()
+        dates = [row[0] for row in described if row[1] == "TIMESTAMP WITH TIME ZONE"]
+        if len({row[0].casefold() for row in described}) != len(described):
+            dates = []
+    quoted = ['"' + name.replace('"', '""') + '"' for name in dates]
+    cursor = connection.execute(
+        f"SELECT * REPLACE ({', '.join(f'epoch_us({name}) AS {name}' for name in quoted)}) FROM ({sql})"
+        if quoted else sql, parameters)
+    columns, rows = [column[0] for column in cursor.description], cursor.fetchall()
+    if not quoted:
+        return columns, rows
+    zone = connection.execute("SELECT current_setting('TimeZone')").fetchone()[0]
+    places = [columns.index(name) for name in dates]
+    converted = []
+    for row in rows:
+        row = list(row)
+        for index in places:
+            if row[index] is not None:
+                row[index] = _zoned(row[index], zone)
+        converted.append(tuple(row))
+    return columns, converted
+
+
+@lru_cache(maxsize=262144)
+def _zoned(microseconds, zone):
+    rule, offset = _offset(microseconds // 900_000_000, zone)
+    return (_EPOCH + timedelta(microseconds=microseconds) + offset).replace(tzinfo=rule)
+
+
+@lru_cache(maxsize=65536)
+def _offset(quarter_hour, zone):
+    """The zone's rule for these 15 minutes; no zone changes its clock within them."""
+    local = pytz.timezone(zone).fromutc(_EPOCH + timedelta(minutes=15 * quarter_hour))
+    return local.tzinfo, local.utcoffset()
 
 
 def initialize_database() -> None:
