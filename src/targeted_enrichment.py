@@ -147,9 +147,11 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
     the untouched backlog. Fingerprints never merge postings.
     """
     from collections import Counter
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
     from src.actionability import trusted_key, is_fit_recommended
-    from src.enrich_jobs import (ALERT_NOT_REQUESTED, needs_description_enrichment, needs_official_resolution, policy_skip_cooling,
+    from src.enrichment import readable_copies
+    from src.enrichment.staffing_agencies import is_staffing_agency
+    from src.enrich_jobs import (prior_public_search_concluded, ALERT_NOT_REQUESTED, needs_description_enrichment, needs_official_resolution, policy_skip_cooling,
                                 confirmed_expired,
                                 RETRYABLE_DESCRIPTION_STATUSES, official_retry_cutoff, as_utc_datetime)
 
@@ -169,7 +171,7 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
                  retry_disabled=0, paid_search_deferred=0, runnable=0, selected=0)
     pending_sources = Counter({str(j.get('source') or 'unknown'): 0 for j in jobs})
     all_new_pending_sources = pending_sources.copy()
-    candidates = []
+    candidates, once_more = [], []
     oldest = datetime.min.replace(tzinfo=timezone.utc)
     for key, members in groups.items():
         unhandled = _unhandled_members(members)
@@ -286,7 +288,16 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
         runnable = fresh_description or allowed_official or (description_retry and retry_failed)
         if actionability_only:
             runnable = allowed_official and recommended
-        if not runnable:
+        # One more search for a recent job whose search ended before copies were read
+        # (user decision, December 24, 2026). It ignores the cooldown once.
+        second_search = bool(
+            pending and retry_failed and not actionability_only and relevant_missing_jd(job)
+            and (cooling or guess_owed) and prior_public_search_concluded(latest)
+            and not any(member.get('copies_searched') for member in members)
+            and not is_staffing_agency(job.get('company_name'))
+            and (alerted := readable_copies.latest_alert(members)) is not None
+            and alerted >= as_utc_datetime(now) - timedelta(days=readable_copies.SECOND_SEARCH_ALERT_DAYS))
+        if not runnable and not second_search:
             continue
         # A resumed paid search refreshes its own stale source stage under the
         # existing description rules, without the ordinary retry toggle (fresh
@@ -313,14 +324,27 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
                     as_utc_datetime(job.get("pending_paid_search_since"))
                     or as_utc_datetime(schedule.get("official_url_resolved_at"))
                     or last_attempt or oldest)
-        candidates.append(job)
+        if second_search:
+            once_more.append((alerted, job['record_key'], cooling, dict(job) if runnable else None, dict(
+                job, second_search=True, second_search_only=not runnable,
+                ordinary_work={k: job[k] for k in ('needs_description_enrichment', 'needs_official_resolution')},
+                needs_official_resolution=True,
+                needs_description_enrichment=True, daily_queue_kind='deferred_retry')))
+        else:
+            candidates.append(job)
+    # The newest of them first, and only so many in one run; the others wait or do their ordinary work.
+    once_more.sort(key=lambda item: item[:2], reverse=True)
+    second_searches = [item[4] for item in once_more[:readable_copies.SECOND_SEARCHES_PER_RUN]]
+    stats['cooldown'] -= sum(item[2] for item in once_more[:readable_copies.SECOND_SEARCHES_PER_RUN])
+    candidates += second_searches
+    candidates += [item[3] for item in once_more[readable_copies.SECOND_SEARCHES_PER_RUN:] if item[3] is not None]
+    stats['second_search'] = len(second_searches)
     # Preserve the existing within-lane tie breakers.
     def priority(j):
         return (as_utc_datetime(j.get('daily_queue_last_attempt')) or oldest,
                 not is_fit_recommended(j),
                 classify_job_title(j.get('title')).category != 'STRONG_MATCH',
                 -int(j.get('rule_score') or 0), str(j['record_key']))
-    from datetime import timedelta
     reference = as_utc_datetime(now) or now
     recent_cutoff = reference - timedelta(days=RECENT_RETRY_DAYS)
 
@@ -360,6 +384,10 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
         if prior:
             ordered.sort(key=lambda j: prior.get(j["queue_token"], len(resume_order)))
         stats["resumed"] = sum(j["queue_token"] in prior for j in ordered)
+    # Location and score decide which turns these searches get; the newest alert takes the first one.
+    turns = [index for index, j in enumerate(ordered) if j.get('second_search')]
+    for index, j in zip(turns, second_searches):
+        ordered[index] = j
     selected = select_with_lensa_cap(ordered, limit, lensa_cap)
     if coverage is not None:
         coverage.plan(groups, ordered, selected, candidate, _unhandled_members, _representative)

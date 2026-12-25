@@ -440,7 +440,9 @@ def test_recent_retry_after_cooldown_is_selected_ahead_of_2000_older_retries():
 
 
 def test_recent_retry_inside_its_cooldown_is_not_selected():
-    cooling = lookup_retry('cooling', discovered=NOW - timedelta(days=4), attempted=NOW - timedelta(days=3))
+    # Its one more search (src/test_readable_copies.py) is already used.
+    cooling = lookup_retry('cooling', discovered=NOW - timedelta(days=4), attempted=NOW - timedelta(days=3),
+                           copies_searched=True)
     selected, stats = plan(stale_retries(3) + [cooling])
     assert 'cooling' not in [j['record_key'] for j in selected]
     assert stats['cooldown'] == 1 and stats['runnable'] == 3

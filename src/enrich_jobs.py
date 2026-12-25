@@ -220,7 +220,13 @@ def validate_description_update(job, update, official_resolution, identity_valid
       verification itself is trusted (verified_official_description).
     - Otherwise ordinary rules: accepted identity of this fetched page and, for
       an ATS-hosted page, exact ATS-reported company. Never trusted.
+    - A copy on Built In or Dice: its own stricter rules (readable_copies). Never trusted.
     """
+    from src.enrichment import readable_copies
+    if readable_copies.is_copy(update):
+        if reason := readable_copies.rejection(job, update):
+            raise ValueError(f"The copy is not this job: {reason}")
+        return False
     if description_update_covered(update, official_resolution):
         return bool(requested_trusted
                     and verified_official_description(official_resolution, identity_validation))
@@ -2181,6 +2187,8 @@ def _classify_enrichment_rows(jobs):
         _annotate_actionability_status(connection, jobs)
         _annotate_pending_paid_search(connection, jobs)
         job_groups.attach_search_state(connection, jobs)
+        from src.enrichment import readable_copies
+        readable_copies.annotate(connection, jobs)
 
     for job in jobs:
         current_word_count = count_words(
@@ -3274,6 +3282,10 @@ def save_enrichment_attempt(
 ) -> EnrichmentSaveOutcome | None:
     from src import closed_jobs
     closed_jobs.record_enrichment_pages(job, official_resolution)
+    from src.enrichment import readable_copies
+    if job.get("paid_search_completed"):
+        # Before anything can end this save early: an answered search is never paid for again.
+        readable_copies.record_search(job["record_key"])
     final_status = status or result.status
     alert_withheld = bool(job.get("original_alert_withheld"))
     if official_resolution is None and (
@@ -3544,6 +3556,8 @@ def save_enrichment_attempt(
                 attempt_evidence = list(previous_official[14:22])
                 description_source = previous_official[22]
                 ownership_link = previous_official[23]
+            if readable_copies.is_copy(description_update):
+                description_source = description_update.extraction_method   # whatever link is kept
             if ownership_entry_id is not None:
                 # Re-check registry authority INSIDE the write transaction: an
                 # entry that expired, was contradicted or quarantined since
@@ -4107,6 +4121,13 @@ def _deferred_for_hosts(job, pauses, trace_stage) -> EnrichmentProcessingResult:
         official_resolution=None, updated=False)
 
 
+def _second_search_postponed(job, client) -> bool:
+    """No search is left in this run for a job that was due only for its one more search."""
+    budget = getattr(client, "search_request_budget", None)
+    return bool(job.get("second_search") and budget is not None
+                and budget.attempted >= budget.maximum - int(budget.held_for is not None))
+
+
 def process_enrichment_job(
     job: dict[str, Any],
     client,
@@ -4142,6 +4163,20 @@ def process_enrichment_job(
 
     def trace_stage(stage: str, outcome) -> None:
         job["recovery_trace"].append((stage, str(outcome or "inconclusive")))
+
+    second_search = bool(job.get("second_search"))
+    if _second_search_postponed(job, client):
+        if job.get("second_search_only"):
+            # Nothing is requested or saved: the job keeps its finished outcome and its turn.
+            trace_stage("second_search", "waiting for the search limit")
+            job["original_alert_withheld"] = True
+            job["public_search_interruption"] = "budget"
+            return EnrichmentProcessingResult(
+                result=existing_description_result(job), stored_status=existing_description_result(job).status,
+                stored_error=job.get("previous_error_message"), identity_validation=None,
+                official_resolution=None, updated=False)
+        second_search = False   # its ordinary work goes on
+        job.update(job.get("ordinary_work") or {})
 
     # P16: a fresh paid-search budget deferral already completed these free
     # stages; only the search stage is still owed.
@@ -4236,9 +4271,10 @@ def process_enrichment_job(
     # the free employer and ATS stages run, until the search is due again anyway.
     searched_at = as_utc_datetime(job.get("official_url_resolved_at"))
     guess_only = bool(lookup_allowed and guessed_board_owed(job) and searched_at is not None
-                      and searched_at > official_retry_cutoff())
+                      and searched_at > official_retry_cutoff() and not second_search)
+    # One more search never asks the alert's own link again: its answer is still recent.
     source_reused = needs_description and (STAGE_SOURCE in reused_stages or (
-        guess_only and job.get("previous_status") not in {None, "", ALERT_NOT_REQUESTED}))
+        (guess_only or second_search) and job.get("previous_status") not in {None, "", ALERT_NOT_REQUESTED}))
     source_result = result = existing_description_result(job)
     if source_reused:
         # The stored outcome of the source fetch completed before the deferral.
@@ -4471,6 +4507,19 @@ def process_enrichment_job(
                 official_url_resolved_at=datetime.now(timezone.utc), official_url_confidence=None,
                 official_url_validation_reason="rate-limited host paused: " + ", ".join(paused_hosts),
                 resolved_title=None, resolved_company=None, resolved_location=None)
+
+    # A readable copy on Built In or Dice, for the description only. Its page is never a link
+    # of this job: only the text, and where it came from, are kept.
+    if (needs_description and not description_complete and not agency and not paused_hosts
+            and search_outcome is not None and public_search_concluded(job, search_outcome)):
+        from src.enrichment.readable_copies import read_copy
+        copy = read_copy(job, client)
+        applied = copy is not None and apply_or_stage(copy)
+        trace_stage("readable_copy", copy.extraction_method if applied else "none")
+        if applied:
+            updated, stored_status, stored_error = True, "enriched", None
+            if not has_link():
+                result, identity_validation = replace(copy, final_url=None), None
 
     # The original alert URL, last.
     if needs_description and not description_complete and not source_reused and not source_is_company_ats:

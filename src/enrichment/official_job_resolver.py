@@ -440,6 +440,28 @@ def company_domain_tokens(company_name: str | None) -> set[str]:
     }
 
 
+def company_initials(company_name: str | None) -> set[str]:
+    """The company's initials: "gm" for General Motors, also when the name repeats them ("General Motors GM")."""
+    tokens = normalize_company_name(company_name).split()
+    variants = [tokens, [token for token in tokens if token not in {"and", "of", "the", "for", "at", "in"}]]
+    found = {"".join(token[0] for token in words) for words in variants if len(words) > 1}
+    for words in variants:
+        for index, token in enumerate(words):
+            others = words[:index] + words[index + 1:]
+            if len(others) > 1 and token == "".join(other[0] for other in others):
+                found.add(token)
+    return {initials for initials in found if len(initials) >= 2}
+
+
+def host_uses_company_initials(host: str, company_name: str | None) -> bool:
+    """search-careers.gm.com for General Motors: the site's whole own name, never a part of it.
+
+    Discovery only, like the name's words above: ownership and identity are proven later.
+    """
+    labels = host.split(".")
+    return len(labels) >= 2 and labels[-2] in company_initials(company_name)
+
+
 _LOCALE_SEGMENT = re.compile(r"[a-z]{2}(?:[-_][a-z]{2})?")
 
 
@@ -501,6 +523,9 @@ def looks_like_individual_posting_url(url: str) -> bool:
         return True
     if _is_locale_career_job_detail(segments):
         return True
+    # /search/jobdetails/<title>/<id> (MD Anderson): the page of one job when an ID follows.
+    if "jobdetails" in segments[:-1] and re.search(r"[0-9]", segments[-1]):
+        return True
     # Support employer /careers/specific-opening paths, not /about/careers.
     return (len(segments) >= 2 and segments[0] in {"career", "careers"}
             and segments[-1] not in {
@@ -523,7 +548,8 @@ def discovery_url_decision(url: str, company_name: str | None) -> tuple[bool, st
         return False, "unsupported_posting_path"
     if ats_type_for_url(url):
         return True, "known_ats_discovery_only"
-    if any(token in host for token in company_domain_tokens(company_name)):
+    if (any(token in host for token in company_domain_tokens(company_name))
+            or host_uses_company_initials(host, company_name)):
         return True, "employer_hostname_token_discovery_only"
     return False, "unrecognized_ats_or_employer_domain"
 

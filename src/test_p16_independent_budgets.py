@@ -18,6 +18,7 @@ from src import database, enrich_jobs, job_screening
 from src.enrichment import official_job_resolver as resolver
 from src.enrichment import public_search
 from src.enrichment.job_description import JobDescriptionResult
+from src.enrichment.readable_copies import record_search
 from src.enrichment.public_search import SearchRequestBudget, provider_metrics
 from src.enrichment.rate_limit_cooldown import RATE_LIMIT_DEFERRED, LinkedInCooldown
 from src.posting_association import measured_posting_identity, posting_identity_metrics
@@ -658,6 +659,7 @@ def test_planner_counts_budget_deferrals_separately_from_failed_retries(monkeypa
         seed_attempt("job2", status="blocked", attempt_count=1, attempted_at=NOW - timedelta(days=1),
                      official_status="OFFICIAL_NOT_FOUND", official_source="search",
                      official_at=NOW - timedelta(days=1), reason="nothing")
+        record_search("job2")   # its one more search is already used
         selected, stats = planned()
         assert [job["record_key"] for job in selected] == ["job1"]
         assert stats["paid_search_deferred"] == 1 and stats["eligible_deferred_retries"] == 0
