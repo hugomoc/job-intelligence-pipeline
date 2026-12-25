@@ -134,14 +134,15 @@ def _care_provider(name) -> str:
 
 def _rejection(job, result) -> str:
     from src.enrichment.closed_notice import UNKNOWN, saved_text_state
+    from src.enrichment.official_job_resolver import incomplete_description
     from src.enrichment.readable_copies import content_rejection
     job = dict(job, title=_plain_title(job.get("title")))
     if (own := _care_provider(job.get("company_name"))) and own == _care_provider(result.resolved_company):
         job["company_name"] = result.resolved_company
     if reason := content_rejection(job, replace(result, resolved_title=_plain_title(result.resolved_title))):
         return next((known for known in _REASONS if reason.startswith(known)), reason)
-    if result.description.endswith(("...", "…")):
-        return "no full description"            # a snippet
+    if incomplete_description(result) or result.description.endswith(("...", "…")):
+        return "no full description"            # too short, or a snippet
     return "" if saved_text_state(result.description).state == UNKNOWN else "the job is closed"
 
 
