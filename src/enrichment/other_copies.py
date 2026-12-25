@@ -122,6 +122,6 @@ def refused_sites(client) -> set:
     refused = getattr(client, _REFUSED, None)
     if refused is None:
         refused = set()
-        if client is not None:
+        if hasattr(client, "__dict__"):
             setattr(client, _REFUSED, refused)
     return refused
