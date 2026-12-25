@@ -22,7 +22,7 @@ import re
 import shutil
 import tempfile
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -34,12 +34,16 @@ from src.enrichment.job_description import JobDescriptionResult, count_words
 API_URL = "https://api.openwebninja.com/jsearch/search-v2"
 KEY_ENV = "JSEARCH_API_KEY"
 PER_RUN_ENV, PER_MONTH_ENV = "JSEARCH_MAX_REQUESTS_PER_RUN", "JSEARCH_MAX_REQUESTS_PER_MONTH"
-PER_RUN, PER_MONTH = 30, 190
+PER_RUN, PER_MONTH = 10, 190
 SOURCE = "copy_jsearch"
 TABLE = "jsearch_requests"
+ANSWERS = "jsearch_answers"         # what JSearch returned, so a corrected rule needs no new request
+_KEPT_FIELDS = ("job_title", "employer_name", "job_city", "job_state", "job_country", "job_location",
+                "job_is_remote", "job_publisher", "job_description")
 COUNTER = "jsearch_requests.json"   # beside the database: requests per month, by runs and by the test command
 ALERT_DAYS = 14
-SAME_TEXT = 0.9                     # two sites format one text differently
+SAME_TEXT = 0.5                     # two sites shorten or format one text differently
+SPECIFIC_TITLE_WORDS = 4            # with the same company and place, such a title names one job
 TIMEOUT_SECONDS = 60                # advised by JSearch's help pages
 FAILURES_IN_A_ROW = 3
 REFUSALS = {401: "the key is missing or wrong", 403: "the key has no JSearch subscription",
@@ -112,10 +116,29 @@ def _result(listing) -> JobDescriptionResult:
         resolved_location_source="jobposting_json_ld")
 
 
+def _plain_title(title) -> str:
+    """"Data Engineer III Jobs" is "Data Engineer III": BeBee adds the last word."""
+    return re.sub(r"\s+jobs?\s*$", "", str(title or ""), flags=re.I)
+
+
+_CARE = frozenset({"health", "healthcare", "hospital", "hospitals", "clinic", "clinics", "medical", "center", "system"})
+
+
+def _care_provider(name) -> str:
+    """"Sentara Hospitals" and "Sentara Health" are one employer: the name before the care words, or ''."""
+    from src.duplicate_jobs import company_key
+    words = company_key(name).split()
+    own = [word for word in words if word not in _CARE]
+    return " ".join(own) if len(own) < len(words) and len("".join(own)) >= 5 else ""
+
+
 def _rejection(job, result) -> str:
     from src.enrichment.closed_notice import UNKNOWN, saved_text_state
     from src.enrichment.readable_copies import content_rejection
-    if reason := content_rejection(job, result):
+    job = dict(job, title=_plain_title(job.get("title")))
+    if (own := _care_provider(job.get("company_name"))) and own == _care_provider(result.resolved_company):
+        job["company_name"] = result.resolved_company
+    if reason := content_rejection(job, replace(result, resolved_title=_plain_title(result.resolved_title))):
         return next((known for known in _REASONS if reason.startswith(known)), reason)
     if result.description.endswith(("...", "…")):
         return "no full description"            # a snippet
@@ -141,10 +164,12 @@ def decide(job, listings) -> Decision:
             closest = found
     if not accepted:
         return closest or Decision(NO_RESULTS)
-    first = accepted[0]
-    if any(not _same_text(first.result.description, other.result.description) for other in accepted[1:]):
-        return Decision("different texts", None, first.publisher, first.words)
-    return first
+    from src.enrichment.job_identity import title_main_words
+    best = max(accepted, key=lambda found: found.words)         # the first of the longest
+    if (len(title_main_words(_plain_title(job.get("title")), (job.get("location"),))) < SPECIFIC_TITLE_WORDS
+            and any(not _same_text(best.result.description, other.result.description) for other in accepted)):
+        return Decision("different texts", None, best.publisher, best.words)
+    return best
 
 
 # --- Which jobs ----------------------------------------------------------------------------
@@ -199,14 +224,28 @@ def qualifying(rows, *, candidate, asked=frozenset(), now=None) -> list[dict]:
     return [job for *_, job in sorted(found, key=lambda item: item[:3])]
 
 
-def _waiting_jobs(resume_hash) -> list[dict]:
+def _kept_answers() -> dict[str, list[dict]]:
+    with database.get_connection() as connection:
+        if not database.table_exists(connection, ANSWERS):
+            return {}
+        return {key: json.loads(found) for key, found in connection.execute(
+            f"SELECT record_key, listings FROM {ANSWERS}").fetchall()}
+
+
+def _waiting_jobs(resume_hash) -> tuple[list[dict], list[dict]]:
+    """(jobs to ask, jobs asked before that still have no description)."""
     from src.candidate_location import candidate_for_resume
     from src.enrich_jobs import load_jobs_to_enrich
     rows = load_jobs_to_enrich(limit=None, minimum_words=80, source=None, retry_failed=True, force=False,
                                resume_hash=resume_hash, deduplicate=False, inventory_only=True)
     with database.get_connection() as connection:
         asked = _asked(connection)
-    return qualifying(rows, candidate=candidate_for_resume(resume_hash), asked=asked)
+    candidate = candidate_for_resume(resume_hash)
+    waiting = qualifying(rows, candidate=candidate, asked=asked)
+    if not asked:
+        return waiting, []
+    fresh = {job["record_key"] for job in waiting}
+    return waiting, [job for job in qualifying(rows, candidate=candidate) if job["record_key"] not in fresh]
 
 
 # --- Requests and their limits ---------------------------------------------------------------
@@ -246,18 +285,28 @@ def _count(used) -> None:
     os.replace(file.name, _counter())
 
 
-def _save(job, decision) -> bool:
-    """Remember that the job was asked, and keep an accepted text. Never a link."""
+def _save(job, decision, listings=None) -> bool:
+    """Remember that the job was asked and what came back, and keep an accepted text. Never a link.
+
+    Without ``listings`` a kept answer was read again: the time of its request stays.
+    """
     from src.enrich_jobs import update_job_description
     from src.verified_posting_identity import description_hash
     accepted = decision.result is not None and update_job_description(job, decision.result, replace_incomplete=True)
     with database.get_connection() as connection:
         connection.execute(f"CREATE TABLE IF NOT EXISTS {TABLE} (record_key VARCHAR PRIMARY KEY,"
                            " asked_at TIMESTAMPTZ NOT NULL, result VARCHAR NOT NULL, publisher VARCHAR)")
+        connection.execute(f"CREATE TABLE IF NOT EXISTS {ANSWERS} (record_key VARCHAR PRIMARY KEY, listings VARCHAR NOT NULL)")
         connection.execute("BEGIN TRANSACTION")
-        connection.execute(f"INSERT OR REPLACE INTO {TABLE} VALUES (?, ?, ?, ?)", [
-            job["record_key"], datetime.now(timezone.utc),
-            "accepted" if accepted else decision.reason or "not saved", decision.publisher if accepted else None])
+        outcome = ["accepted" if accepted else decision.reason or "not saved", decision.publisher if accepted else None]
+        if listings is None:
+            connection.execute(f"UPDATE {TABLE} SET result = ?, publisher = ? WHERE record_key = ?",
+                               [*outcome, job["record_key"]])
+        else:
+            connection.execute(f"INSERT OR REPLACE INTO {TABLE} VALUES (?, ?, ?, ?)",
+                               [job["record_key"], datetime.now(timezone.utc), *outcome])
+            connection.execute(f"INSERT OR REPLACE INTO {ANSWERS} VALUES (?, ?)", [
+                job["record_key"], json.dumps([{name: item.get(name) for name in _KEPT_FIELDS} for item in listings])])
         if accepted:
             connection.execute(
                 "UPDATE job_enrichment_attempts SET description_source = ?, description_word_count = ?,"
@@ -298,8 +347,9 @@ def _ask(jobs, key, *, most, save, report, tell=None) -> None:
                     report["stopped"] = f"JSearch did not answer {FAILURES_IN_A_ROW} times in a row."
             else:
                 failures = 0
-                decision = decide(job, _listings(answer))
-                if save and not _save(job, decision) and decision.result is not None:
+                listings = _listings(answer)
+                decision = decide(job, listings)
+                if save and not _save(job, decision, listings) and decision.result is not None:
                     decision = Decision("not saved")
             if decision.result is not None:
                 report["accepted"] += 1
@@ -320,8 +370,13 @@ def run(*, resume_hash) -> dict | None:
     report = dict(asked=0, accepted=0, rejected={}, waiting=0, stopped="", month_used=0, month_limit=per_month)
     try:
         report["month_used"] = month_used()
-        jobs = _waiting_jobs(resume_hash)
+        jobs, asked_before = _waiting_jobs(resume_hash)
         report["waiting"] = len(jobs)
+        kept = _kept_answers() if asked_before else {}
+        for job in asked_before:                # free: the rules may have changed since
+            decision = decide(job, kept.get(job["record_key"], ()))
+            if decision.result is not None and _save(job, decision):
+                report["accepted"] += 1
         _ask(jobs, key, most=per_run, save=True, report=report)
     except Exception as error:                  # its text could hold the request, so only its type is shown
         report["stopped"] = f"An error stopped this step ({type(error).__name__})."
@@ -403,7 +458,7 @@ def main(argv=None) -> int:
         shutil.copyfile(backups[-1], copy)
         from src.score_backlog import load_latest_resume_hash
         report["month_used"] = month_used()
-        jobs = _waiting_jobs(load_latest_resume_hash(""))
+        jobs, _ = _waiting_jobs(load_latest_resume_hash(""))
         report["waiting"] = len(jobs)
         print(f"{len(jobs)} jobs qualify; asking up to {min(wanted, len(jobs))}.\n", flush=True)
         _ask(jobs, key, most=wanted, save=False, report=report, tell=tell)

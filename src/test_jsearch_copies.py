@@ -118,7 +118,31 @@ def test_only_the_same_full_open_job_is_accepted(ask):
     assert short.result is None and short.reason == "no full description"
 
 
-def test_two_different_texts_for_one_job_are_not_used(ask):
+def test_a_specific_title_takes_the_longest_text_and_a_rejected_answer_is_read_again_for_free(ask, monkeypatch):
+    """Accenture and ClearanceJobs in the test of December 25, 2026."""
+    title = "Data Engineer & Data Governance Specialist - Financial Services"
+    longer = FULL_JD + " " + " ".join(f"Another requirement {n} for the platform team." for n in range(90))
+    api = Api(listing(job_title=title), listing(job_title=title, job_description=longer, job_publisher="BeBee"))
+    assert ask(api, [job(title=title)])["accepted"] == 1 and loaded("job1")["description"] == longer
+    jobs = "Analytics and Insights Data Engineer III"
+    assert jsearch.decide(job(title=jobs + " Jobs", company_name=COMPANY), [listing(job_title=jobs)]).result is not None
+
+    sentara = job(title="Data Engineer - Remote", company_name="Sentara Hospitals", location="Virginia Beach, VA 23454")
+    remote = dict(job_title="Data Engineer - Remote", job_city=None, job_state=None, job_is_remote=True)
+    assert jsearch.decide(sentara, [listing(employer_name="Sentara Health", **remote)]).result is not None
+    for other in ("Sentara Staffing", "Virginia Health"):
+        assert jsearch.decide(sentara, [listing(employer_name=other, **remote)]).reason == "another company"
+
+    api = Api(listing(employer_name="RJ Holding"))
+    assert ask(api, [job(2, company="Acme Two")])["rejected"] == {"another company": 1}
+    assert not loaded("job2")["description"]
+    monkeypatch.setattr("src.enrichment.readable_copies.same_company", lambda *_: True)      # a corrected rule
+    report = ask(api)
+    assert (report["asked"], report["accepted"]) == (0, 1) and loaded("job2")["description"] == FULL_JD
+    assert len(api.requests) == 1 and report["month_used"] == 2
+
+
+def test_two_different_texts_for_a_general_title_are_not_used(ask):
     other = " ".join(f"Another requirement {n} for the platform team in Python and SQL." for n in range(60))
     found = jsearch.decide(job(company_name=COMPANY), [listing(), listing(job_description=FULL_JD + "\n" + other)])
     assert found.result is None and found.reason == "different texts"
@@ -166,7 +190,7 @@ def test_a_job_and_its_copies_are_asked_once_also_when_nothing_is_found(ask):
 def test_the_limits_per_run_and_per_month(ask, monkeypatch):
     api = Api()
     jobs = [job(n, company=f"Acme {word}") for n, word in enumerate(("One", "Two", "Three", "Four", "Five"), 1)]
-    assert jsearch.limits() == (30, 190)
+    assert jsearch.limits() == (10, 190)
     monkeypatch.setenv("JSEARCH_MAX_REQUESTS_PER_RUN", "2")
     monkeypatch.setenv("JSEARCH_MAX_REQUESTS_PER_MONTH", "3")
     first, second, third = ask(api, jobs), ask(api), ask(api)
