@@ -862,7 +862,7 @@ def test_admission_gate_keeps_hard_gaps_hidden_with_low_priority() -> None:
             database.DATABASE_PATH = old_database_path
 
 
-def test_load_all_jobs_hides_databricks_hard_gap() -> None:
+def test_load_all_jobs_shows_a_databricks_title_in_low_fit() -> None:
     old_data_dir = database.DATA_DIR
     old_database_path = database.DATABASE_PATH
 
@@ -888,7 +888,8 @@ def test_load_all_jobs_hides_databricks_hard_gap() -> None:
             assert [
                 job["record_key"]
                 for job in jobs
-            ] == ["generic-data-engineer"]
+            ] == ["generic-data-engineer", "databricks-gap"]
+            assert jobs[1]["fit_priority_label"] == "Low"       # user decision, December 24, 2026
 
         finally:
             database.DATA_DIR = old_data_dir
@@ -2735,7 +2736,7 @@ def main() -> None:
     test_admission_gate_keeps_target_titles_needing_enrichment()
     test_admission_gate_preserves_manual_statuses_for_filtered_titles()
     test_admission_gate_keeps_hard_gaps_hidden_with_low_priority()
-    test_load_all_jobs_hides_databricks_hard_gap()
+    test_load_all_jobs_shows_a_databricks_title_in_low_fit()
     test_load_all_jobs_attaches_ai_score_for_lowercase_mart_url_key()
     test_fuzzy_duplicate_without_verified_key_does_not_share_status()
     test_verified_posting_key_shares_applied_status_across_sources()

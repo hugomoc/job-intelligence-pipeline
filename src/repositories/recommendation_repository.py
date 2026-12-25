@@ -982,6 +982,13 @@ def derive_fit_priority(job: dict[str, Any]) -> FitPriority:
                 reason=f"Current AI recommendation is {recommendation.upper()}.",
             )
 
+    if job.get("critical_skill_gaps") and job.get("title_classification") != "FILTERED_OUT":
+        return FitPriority(
+            label="Low",
+            source="Pre-screening",
+            reason="Deterministic screening found critical skill or specialization gaps.",
+        )
+
     if job.get("description_state") in {
         "NEEDS_ENRICHMENT",
         "PARTIAL_JD",
@@ -1006,13 +1013,6 @@ def derive_fit_priority(job: dict[str, Any]) -> FitPriority:
             label="Mismatch",
             source="Pre-screening",
             reason="Title classification is outside the target lane.",
-        )
-
-    if job.get("critical_skill_gaps"):
-        return FitPriority(
-            label="Low",
-            source="Pre-screening",
-            reason="Deterministic screening found critical skill or specialization gaps.",
         )
 
     if job.get("admission_decision") == "include":
@@ -1625,13 +1625,15 @@ def apply_admission_gate(
     include_low_priority: bool = True,
     keep_filtered_out: bool = False,
     preserve_conflicting_actions: bool = False,
+    keep_title_gaps: bool = False,
     snapshot=None,
 ) -> list[dict[str, Any]]:
     """Attach resume-aware fit metadata and remove hard mismatches.
 
-    ``include_low_priority`` keeps soft/uncertain target-lane jobs visible. It
-    must not resurrect explicit hard exclusions such as critical title
-    specializations missing from the production resume.
+    ``include_low_priority`` keeps soft/uncertain target-lane jobs visible. A title that asks for
+    something the resume does not show (Databricks, Power BI, Principal) is kept only with
+    ``keep_title_gaps``: the Jobs page shows such a job in Low fit, and scoring gives it a low
+    score (user decision, December 24, 2026). The description queue still leaves it out.
     """
     resume_profile = load_resume_profile_payload(resume_hash, snapshot=snapshot)
 
@@ -1671,7 +1673,7 @@ def apply_admission_gate(
 
         is_preserved_status = job.get("application_status") in preserved_statuses
         is_filtered_title = title_classification == "FILTERED_OUT"
-        has_critical_gaps = bool(evaluation.critical_skill_gaps)
+        has_critical_gaps = bool(evaluation.critical_skill_gaps) and not keep_title_gaps
         is_hard_exclusion = has_critical_gaps or (
             is_filtered_title
             and not keep_filtered_out
@@ -2406,7 +2408,7 @@ def load_all_jobs(
             job['application_status'] = 'new'
         trusted_source_keys = {job['record_key'] for job in jobs if passes_source_trust_gate(job)}
         admitted = apply_admission_gate(snapshot=snapshot, jobs=jobs, resume_hash=selected_resume_hash,
-            preserve_statuses=("applied", "removed"))
+            preserve_statuses=("applied", "removed"), keep_title_gaps=True)
         admitted_keys = {job['record_key'] for job in _admitted_by_description(jobs, admitted)}
         for job in jobs:
             job['_snapshot_trusted_source'] = job['record_key'] in trusted_source_keys
@@ -2418,6 +2420,7 @@ def load_all_jobs(
             resume_hash=selected_resume_hash,
             preserve_statuses=("applied", "removed"),
             preserve_conflicting_actions=True,
+            keep_title_gaps=True,
         ))
 
     from src.actionability import settings as actionability_settings, now_utc
@@ -3105,14 +3108,18 @@ def register_automatic_status_filter(connection):
                         (key for key, status in statuses.items() if status != 'new'))
 
 
+def _outside_target_title(job):
+    title = job.get("title_classification") or classify_job_title(job.get("title")).category
+    return title == FILTERED_OUT
+
+
 def _posting_level_restriction(job):
     """A restriction that describes the posting itself, not one alert's evidence.
 
     Critical skill gaps and a filtered-out (non-target) title, as evaluated by the
     existing admission gate. Missing trust or description evidence is not one.
     """
-    title = job.get("title_classification") or classify_job_title(job.get("title")).category
-    return bool(job.get("critical_skill_gaps")) or title == FILTERED_OUT
+    return bool(job.get("critical_skill_gaps")) or _outside_target_title(job)
 
 
 def _posting_group_aliases(connection, candidates):
@@ -3139,7 +3146,7 @@ def _posting_group_aliases(connection, candidates):
     return [job for row in cursor.fetchall() if (job := dict(zip(columns, row)))["record_key"] not in known]
 
 
-def _one_eligible_per_posting_group(candidates, eligible, blocked_groups):
+def _one_eligible_per_posting_group(candidates, eligible, blocked_groups, preferred=()):
     """P11: one eligible candidate per confirmed posting group, chosen after the gates.
 
     ``candidates`` are every observation that passed the SQL filters, in final output
@@ -3147,7 +3154,8 @@ def _one_eligible_per_posting_group(candidates, eligible, blocked_groups):
     best-ranked member that passed every existing gate represents the group, so an
     ineligible or incomplete observation (another copy, or a repeat of the same source
     posting) never displaces an eligible one. A group with any observation under a
-    posting-level restriction is withheld, so another alias never bypasses it.
+    posting-level restriction is withheld, so another alias never bypasses it. A ``preferred``
+    copy (one that passes the admission gate) represents the group before any other.
     """
     best = {}
     for job in candidates:
@@ -3157,7 +3165,7 @@ def _one_eligible_per_posting_group(candidates, eligible, blocked_groups):
         # A trusted source may be eligible with a stub; complete evidence goes first.
         words = len((job.get("description") or "").split())
         complete = description_state({**job, "raw_description_word_count": words}) == "FULL_JD"
-        preference = (not complete, bool(job.get("link_unproven")), job["group_order"])
+        preference = (job["record_key"] not in preferred, not complete, bool(job.get("link_unproven")), job["group_order"])
         if group not in best or preference < best[group][0]:
             best[group] = (preference, job)
     chosen = {job["record_key"] for _, job in best.values()}
@@ -3424,14 +3432,17 @@ def load_candidate_jobs(
     # Assessment eligibility (not UI visibility): trusted sources, or an
     # unverified job whose own stored description is a FULL_JD.
     assessable = {job["record_key"] for job in filter_assessment_eligible_jobs(candidates)}
+    # What the title asks for lowers the score and never hides the job, and few matching skills never
+    # stop a target title (user decision, December 24, 2026).
     admitted = {job["record_key"] for job in apply_admission_gate(
         jobs=candidates, resume_hash=resume_hash, include_low_priority=False)}
-    apply_admission_gate(jobs=aliases, resume_hash=resume_hash)        # attaches critical gaps only
+    scored = admitted | {job["record_key"] for job in candidates if job.get("critical_skill_gaps")
+                         or classify_job_title(job["title"]).matched_pattern is not None}
     blocked = {job["posting_group"] for job in [*candidates, *aliases]
-               if _posting_level_restriction(job)
+               if _outside_target_title(job)
                or classify_scoring_title(job["title"]).category == FILTERED_OUT
                or job_residency(job, candidate_residency).status == INELIGIBLE}
-    return _in_location_order(_one_eligible_per_posting_group(candidates, assessable & admitted, blocked), order)[:limit]
+    return _in_location_order(_one_eligible_per_posting_group(candidates, assessable & scored, blocked, admitted), order)[:limit]
 
 
 def count_cached_canonical_scores(

@@ -15,6 +15,10 @@ REVIEW_MIN_SCORE = 75
 UNKNOWN_ELIGIBILITY = "Needs confirmation (UNKNOWN personal eligibility)"
 OLD_REVIEW_FLOOR = 50
 
+# The title asks for something the resume does not show from paid work: the job is shown and scored,
+# but its score stays below REVIEW (user decision, December 24, 2026).
+TITLE_GAP = "The title asks for something not on your resume"
+
 _ORDER = {"skip": 0, "review": 1, "apply": 2}
 
 

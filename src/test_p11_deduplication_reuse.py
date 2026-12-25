@@ -507,11 +507,10 @@ def test_fail_first_r2_scoring_ineligible_newer_copy_cannot_displace_the_eligibl
     assert scoring_queue() == ["verified"]
 
 
-@pytest.mark.parametrize("selector", ["screening", "scoring"])
-def test_r2_posting_level_restriction_on_any_alias_withholds_the_group(anchored, monkeypatch, selector):
+def test_r2_posting_level_restriction_on_any_alias_withholds_the_group_from_screening(anchored, monkeypatch):
     _exclude_admission(monkeypatch, "copy", admission_decision="exclude", critical_skill_gaps=["Rust"])
-    queue = ([job["record_key"] for job in screening_queue()] if selector == "screening" else scoring_queue())
-    assert queue == []                                           # the verified alias is not a bypass
+    assert screening_queue() == []                               # the verified alias is not a bypass
+    assert scoring_queue() == ["verified"]                       # scored once (user decision, December 24, 2026)
 
 
 def test_r2_residency_restriction_on_an_alias_withholds_the_scoring_group(anchored):
@@ -526,7 +525,7 @@ def test_r2_restrictions_and_gates_stay_inside_their_own_group(isolated_db, monk
     save_proven("restricted", GH, entry)
     save_proven("independent", OTHER_REQ, entry, source="wellfound")
     _exclude_admission(monkeypatch, "restricted", admission_decision="exclude", critical_skill_gaps=["Rust"])
-    assert scoring_queue() == ["independent"]
+    assert sorted(scoring_queue()) == ["independent", "restricted"]     # user decision, December 24, 2026
     assert [job["record_key"] for job in screening_queue()] == ["independent"]
 
 
