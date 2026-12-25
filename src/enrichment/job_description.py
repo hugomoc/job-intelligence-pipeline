@@ -127,6 +127,9 @@ class JobDescriptionResult:
     # What the opened page says about the job being closed (closed_notice.page_state).
     page_state: str = ""
     page_notice: str = ""
+    # The page's own <h1> and <title>, only for the description of a company's site
+    # (company_pages). Never evidence for a link.
+    page_headings: tuple[str, ...] = ()
 
 
 def with_page_state(result, html_text, *, now=None):
@@ -1002,6 +1005,8 @@ def _extract_job_description(requested_url, final_url, http_status, html_text, e
         resolved_job_id_source=metadata.get("job_id_source"),
         canonical_url=canonical_url,
         company_evidence_conflict=bool(metadata.get("company_conflict")),
+        page_headings=tuple(text for tag in (*soup.find_all("h1")[:2], soup.title) if tag is not None
+                            and (text := " ".join(tag.get_text(" ", strip=True).split()))),
         resolved_employer_website=breezy.get('employer_public_url') or hosted_employer_website(
             soup, final_url or requested_url),
     )

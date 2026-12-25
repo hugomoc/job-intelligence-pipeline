@@ -1599,6 +1599,8 @@ def _resolve_from_candidates(
             "http_status": result.http_status, "word_count": result.word_count,
             "resolved_title": result.resolved_title, "resolved_company": result.resolved_company, **extra})
         if verified is None:
+            from src.enrichment import company_pages
+            company_pages.keep(job, result)
             from src.enrichment.job_identity import compare_posting_evidence
             from src.verified_posting_identity import posting_urls_equivalent
             if compare_posting_evidence(job, result)['requisition_conflict']:
