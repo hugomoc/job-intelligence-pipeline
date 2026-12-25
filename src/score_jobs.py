@@ -68,7 +68,8 @@ def initialize_match_table() -> None:
         )
 
 
-def load_raw_jobs() -> list[dict[str, Any]]:
+def load_raw_jobs(record_keys=None) -> list[dict[str, Any]]:
+    """Every stored job, or only the given ones."""
     initialize_database()
 
     with get_connection() as connection:
@@ -86,7 +87,8 @@ def load_raw_jobs() -> list[dict[str, Any]]:
                 apply_url,
                 discovered_at
             FROM raw_jobs
-            """
+            """ + ("" if record_keys is None else "WHERE record_key IN (SELECT unnest(?::VARCHAR[]))"),
+            [] if record_keys is None else [list(record_keys)],
         )
 
         columns = [
@@ -180,6 +182,27 @@ def refresh_job_matches(
 
             connection.execute("COMMIT")
 
+        except Exception:
+            connection.execute("ROLLBACK")
+            raise
+
+
+def refresh_matches_of(record_keys) -> None:
+    """The same matches as a full refresh gives these jobs; every other job keeps its own."""
+    record_keys = sorted(set(record_keys))
+    if not record_keys:
+        return
+    initialize_match_table()
+    defaults, searches = load_searches()
+    jobs = load_raw_jobs(record_keys)
+    rows = job_match_rows(score_all_jobs(jobs=jobs, searches=searches, defaults=defaults)) if searches and jobs else []
+    with get_connection() as connection:
+        connection.execute("BEGIN TRANSACTION")
+        try:
+            connection.execute("DELETE FROM job_matches WHERE record_key IN (SELECT unnest(?::VARCHAR[]))", [record_keys])
+            if rows:
+                connection.executemany(JOB_MATCH_INSERT_SQL, rows)
+            connection.execute("COMMIT")
         except Exception:
             connection.execute("ROLLBACK")
             raise

@@ -127,6 +127,14 @@ class RunSummary:
         self.data["google_listings"] = report
         self.save()
 
+    def add_job_boards(self, report) -> None:
+        """What the job board search did (src.ats_search.run): counts, site names and dates only."""
+        self.data["job_boards"] = report
+        if self.data["finished"] is None:                        # the search ran alone
+            self.data.update(finished=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                             why="The job board search ended.")
+        self.save()
+
     def add_posting_checks(self) -> None:
         """The checks of current postings use the same guard after the summary was built."""
         self.data.update(_sites(self.guard, self.cooldown))
@@ -158,16 +166,39 @@ def why_text(run) -> str:
     return STILL_RUNNING if still_running(datetime.fromisoformat(run["started"])) else INTERRUPTED
 
 
-KINDS = {"daily": "Daily enrichment", "recent_hidden": "Recovery of hidden jobs", "posting_check": "Lookups before posting checks"}
+KINDS = {"daily": "Daily enrichment", "recent_hidden": "Recovery of hidden jobs", "posting_check": "Lookups before posting checks",
+         "job_boards": "Job board search"}
 
 
 def run_label(run) -> str:
     return f"{local_time(run['started'])} · {KINDS.get(run.get('kind'), 'Run')}"
 
 
+def _site_row(row) -> dict:
+    searched = row["searched"] or "Not searched today"
+    return {"Site": row["site"], "Dates searched": searched + (" (not all)" if row["search_failed"] and row["found"] else ""),
+            "Found": row["found"],
+            **{name: row["removed"].get(kind, 0) for kind, name in (
+                ("closed", "Closed"), ("location", "Location"), ("role", "Role"), ("must_have", "Must have"),
+                ("skip_if_required", "Skip if required"), ("unread", "Could not be read"))},
+            "Still to read": row["waiting"], "Already in the app": row["already"], "Updated": row["updated"], "New": row["new"]}
+
+
+def render_job_boards(st, boards) -> None:
+    st.markdown("**Job board search**")
+    if boards["status"] == "done":
+        used = "; ".join(f"{name.capitalize()}: {count}" for name, count in boards["credits"].items())
+        st.write(f"Search credits used: {used}. Company boards read: {boards['boards_read']}")
+        st.dataframe([_site_row(row) for row in boards["sites"]], hide_index=True)
+    for note in boards["notes"]:
+        st.write(note)
+
+
 def render(st, run) -> None:
     """``st``: the Streamlit module or any container."""
     st.markdown(f"**Why the run ended:** {why_text(run)}")
+    if run.get("job_boards"):
+        render_job_boards(st, run["job_boards"])
     if "processed" not in run:
         return
     columns = st.columns(4)

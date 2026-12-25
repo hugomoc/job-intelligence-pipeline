@@ -699,7 +699,7 @@ def search_candidates(
 ) -> list[OfficialJobCandidate]:
     """Only official/ATS URLs become untrusted candidates, never inferred identity.
 
-    Direct callers use Tavily then Serper. A shared circuit supplies one provider
+    Direct callers use Serper then Tavily. A shared circuit supplies one provider
     at a time and prevents repeated attempts against unavailable providers.
     """
     if provider is None:

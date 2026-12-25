@@ -157,10 +157,13 @@ class SearchTests(unittest.TestCase):
                                   headers={'content-type': 'text/html'})
         return httpx.Client(transport=httpx.MockTransport(handler)), requests
 
-    def test_tavily_primary_basic_search_one_credit_no_identity_from_title(self):
+    def test_serper_is_asked_first_and_tavily_is_the_backup(self):
         from src.enrichment.public_search import available_providers
         with patch.dict(os.environ, {'TAVILY_API_KEY': 'mock-tavily'}):
-            self.assertEqual(available_providers(), ('tavily', 'serper'))
+            self.assertEqual(available_providers(), ('serper', 'tavily'))
+
+    def test_tavily_basic_search_one_credit_no_identity_from_title(self):
+        with patch.dict(os.environ, {'TAVILY_API_KEY': 'mock-tavily', 'SERPER_API_KEY': ''}):
             client, calls = self.tavily_client()
             with client:
                 candidate = resolver.search_candidates(lensa_job(), client)
@@ -178,7 +181,7 @@ class SearchTests(unittest.TestCase):
                 self.assertEqual(provider_metrics(client).get('serper'), None)
 
     def test_alert_separator_is_removed_only_from_query(self):
-        with patch.dict(os.environ, {'TAVILY_API_KEY': 'mock-tavily'}):
+        with patch.dict(os.environ, {'TAVILY_API_KEY': 'mock-tavily', 'SERPER_API_KEY': ''}):
             client, calls = self.tavily_client()
             job = lensa_job()
             job['title'] = 'Senior Analytics Engineer |'
@@ -190,7 +193,7 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(job['public_search_trace']['query'], payload['query'])
 
     def test_tavily_same_query_is_one_request_and_identity_remains_independent(self):
-        with patch.dict(os.environ, {'TAVILY_API_KEY': 'mock-tavily'}):
+        with patch.dict(os.environ, {'TAVILY_API_KEY': 'mock-tavily', 'SERPER_API_KEY': ''}):
             client, calls = self.tavily_client()
             with client:
                 first = lensa_job()
@@ -265,7 +268,7 @@ class SearchTests(unittest.TestCase):
                     'Medical Analytics Data Engineer', 'Pfizer'),
                     headers={'content-type': 'text/html'})
             raise AssertionError(str(request.url))
-        with patch.dict(os.environ, {'TAVILY_API_KEY': 'mock-tavily'}), \
+        with patch.dict(os.environ, {'TAVILY_API_KEY': 'mock-tavily', 'SERPER_API_KEY': ''}), \
              patch.object(resolver, 'discover_ats_candidates', return_value=[]), \
              patch('src.enrichment.employer_careers.discover_employer_candidates', return_value=[]), \
              httpx.Client(transport=httpx.MockTransport(handle)) as client:
@@ -280,37 +283,36 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(len([url for url in calls if '/wday/cxs/' in url]), 1)
             self.assertNotIn(root, calls)
 
-    def test_tavily_quota_falls_back_to_serper_for_same_job(self):
+    def test_serper_quota_falls_back_to_tavily_for_same_job(self):
         with patch.dict(os.environ, {'TAVILY_API_KEY': 'mock-tavily'}):
-            client, calls = self.tavily_client(tavily_status=432, tavily_payload={'detail': {'error': 'plan limit'}})
+            client, calls = self.tavily_client(serper_status=402)
             with client:
                 circuit = resolver.PublicSearchCircuit()
                 job = lensa_job()
                 results = circuit.search(job, client)
                 self.assertEqual(len(results), 1)
                 self.assertEqual([request.url.host for request in calls],
-                                 ['api.tavily.com', 'google.serper.dev'])
-                self.assertEqual(job['public_search_trace']['provider'], 'serper')
-                self.assertEqual(job['public_search_trace']['attempted_providers'], ['tavily', 'serper'])
-                self.assertTrue(circuit.state('tavily')['open'])
+                                 ['google.serper.dev', 'api.tavily.com'])
+                self.assertEqual(job['public_search_trace']['provider'], 'tavily')
+                self.assertEqual(job['public_search_trace']['attempted_providers'], ['serper', 'tavily'])
+                self.assertTrue(circuit.state('serper')['open'])
                 self.assertFalse(circuit.open)
-                self.assertEqual(provider_metrics(client)['tavily']['quota_exhausted'], 1)
+                self.assertEqual(provider_metrics(client)['serper']['quota_exhausted'], 1)
                 circuit.search(lensa_job(), client)
-                self.assertEqual([request.url.host for request in calls].count('api.tavily.com'), 1)
-                # Serper's successful response is reused for the same query;
-                # the Tavily quota error remains uncached and its circuit open.
                 self.assertEqual([request.url.host for request in calls].count('google.serper.dev'), 1)
-                self.assertEqual(provider_metrics(client)['serper']['search_requests'], 1)
+                # Tavily's successful response is reused for the same query;
+                # the Serper quota error remains uncached and its circuit open.
+                self.assertEqual([request.url.host for request in calls].count('api.tavily.com'), 1)
+                self.assertEqual(provider_metrics(client)['tavily']['search_requests'], 1)
 
-    def test_no_tavily_results_is_success_not_serper_fallback(self):
+    def test_no_serper_results_is_success_not_tavily_fallback(self):
         with patch.dict(os.environ, {'TAVILY_API_KEY': 'mock-tavily'}):
-            client, calls = self.tavily_client(tavily_payload={'results': []})
-            with client:
+            with self.client(payload={'organic': []}) as client:
                 circuit = resolver.PublicSearchCircuit()
                 self.assertEqual(circuit.search(lensa_job(), client), [])
-                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(self.requests), 1)
                 self.assertFalse(circuit.open)
-                self.assertEqual(provider_metrics(client)['tavily']['no_result_searches'], 1)
+                self.assertEqual(provider_metrics(client)['serper']['no_result_searches'], 1)
 
     def test_tavily_redirect_does_not_leak_bearer_to_another_host(self):
         with patch.dict(os.environ, {'TAVILY_API_KEY': 'mock-tavily', 'SERPER_API_KEY': ''}):

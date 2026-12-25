@@ -322,6 +322,9 @@ def load_daily_enrichment_plan(*, limit=None, minimum_words=80, source=None,
         retry_failed=retry_failed, force=False, resume_hash=resume_hash,
         deduplicate=False, inventory_only=True,
     )
+    # Read on the job board itself by the job board search: no paid search is spent on them again.
+    from src.ats_search.boards import SITES
+    inventory = [job for job in inventory if job.get("source") not in SITES]
     scoped = recent_hidden_days is not None or actionability_only
     if scoped and limit is None:
         from src.enrich_jobs import DEFAULT_ENRICHMENT_LIMIT
@@ -615,6 +618,29 @@ def run_missing_requirements_check(jobs, resume_hash) -> missing_requirements.Ch
             raise
         print(f"Missing requirements check failed: {type(error).__name__}")
         raise DailyWorkflowError("Missing requirements could not be checked. Please try again later.") from error
+
+
+@waits_for_database(DailyWorkflowError)
+def run_job_board_search(resume_hash=None, *, again=False, enabled=None, enrichment_summary=None, tell=lambda text: None):
+    """The job board search (src/ats_search), after enrichment and before scoring, or alone with ``again``.
+
+    Pauses and the run summary of this run's enrichment are continued.
+    """
+    from src.ats_search import run as board_search
+    try:
+        report = board_search.run(resume_hash=resume_hash or load_latest_resume_hash(get_model_name()), again=again,
+                                  enabled=enabled, guard=getattr(enrichment_summary, "rate_limit_guard", None), tell=tell)
+    except Exception as error:
+        if locked_message(error):
+            raise
+        print(f"Job board search failed ({type(error).__name__}).")
+        raise DailyWorkflowError(f"The job board search stopped with an error ({type(error).__name__}).") from error
+    summary = getattr(enrichment_summary, "run_summary", None)
+    if summary is None and report.status == "done":
+        summary = RunSummary(kind="job_boards")
+    if summary is not None:
+        summary.add_job_boards(report.data())
+    return report
 
 
 @waits_for_database(DailyWorkflowError)

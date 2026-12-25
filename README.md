@@ -331,10 +331,11 @@ This keeps API keys, local email-derived data, resumes, and generated artifacts 
 - Add description-quality scoring before AI resume matching. Implemented as a deterministic quality gate in `src/description_quality.py` and `src/ai/resume_matcher.py`
 
 
-### Official job discovery: Tavily first, Serper backup
+### Official job discovery: Serper first, Tavily backup
 
-Configure `TAVILY_API_KEY` locally in `.env` to use Tavily as the primary
-public-search provider. Keep `SERPER_API_KEY` as the secondary provider.
+Configure `SERPER_API_KEY` locally in `.env` for the search that looks for a job's
+description, and `TAVILY_API_KEY` as its backup. The job board search uses them the
+other way around: Tavily first, Serper as backup.
 Never commit either secret to GitHub.
 
 ```dotenv
@@ -346,11 +347,37 @@ Optional: `JSEARCH_API_KEY` (OpenWeb Ninja, JSearch) gives the description of a 
 job listings when the alert's site refuses us. At most `JSEARCH_MAX_REQUESTS_PER_RUN` (10) and
 `JSEARCH_MAX_REQUESTS_PER_MONTH` (190) requests are sent. Without the key the step is off.
 
-The first available configured provider is Tavily, followed by Serper. A
-Tavily **quota, authentication, rate-limit or server/network error** causes a
-retry with Serper for that job. Separate per-provider circuits suppress
-repeated failed requests within a run. A normal successful Tavily response
-(even zero results) does **not** consume a Serper search. When neither key is
+### Job board search
+
+The "Job board search" tab has four boxes: Roles, Must have (any one), Nice to have and Skip if required
+(one entry per line, or separated by commas). In the daily run, after the descriptions and right before scoring,
+the app reads the public job lists of every company board it knows (once a day per board) and searches 19 job board
+sites for new companies: Tavily first (basic search, 1 credit each), Serper as backup. Only jobs that pass the
+filters are scored. The others are kept in the "Filtered out" tab with one reason and a "Keep this one" button.
+
+- The sidebar checkbox "Search job boards in this run" switches the step on or off. "Search job boards now" runs
+  only this step, whatever the checkbox says.
+- `ATS_SEARCH_FIRST_DAYS` (30) is how far back the first search of a site or a new role goes.
+- The descriptions step leaves the last 100 Tavily credits of the month to this search (`TAVILY_MONTHLY_CREDITS`).
+- Not searched, because the company name or text cannot be read reliably: UKG/UltiPro, SuccessFactors, Taleo,
+  Avature, ADP and JobDiva.
+
+Without this step, in the app or from the command line:
+
+```bash
+python -m streamlit run streamlit_app.py -- --skip-ats-search
+python -m src.daily_run --skip-ats-search
+```
+
+`python -m src.daily_run` makes the whole daily run without the page: emails, descriptions, job boards, scoring.
+
+The first available configured provider is Serper, followed by Tavily. A
+Serper **quota, authentication, rate-limit or server/network error** causes a
+retry with Tavily for that job. Separate per-provider circuits suppress
+repeated failed requests within a run. A normal successful Serper response
+(even zero results) does **not** consume a Tavily search. The application counts
+its own requests per month (`TAVILY_MONTHLY_CREDITS`, default 1000) and this
+search never uses Tavily's last 100 credits: they are kept for the job board search. When neither key is
 configured, public search is deferred. DuckDuckGo is no longer an automatic
 fallback; it can be enabled explicitly for legacy diagnosis with
 `PUBLIC_SEARCH_PROVIDER=duckduckgo` (not recommended for actual runs).
@@ -417,21 +444,21 @@ genuine failures separately. `python -m src.enrich_jobs` accepts an optional
 `--search-request-limit`; without it the CLI keeps its previous unlimited
 behaviour.
 
-Run a small staged live validation **after** configuring the Tavily key:
+Run a small staged live validation **after** configuring the Serper key:
 
 ```sh
-python -m src.retry_targeted_enrichment --require-tavily --max-jobs 5 --batch-size 5 --delay 0.75 --report data/tavily-test-5.json
+python -m src.retry_targeted_enrichment --require-serper --max-jobs 5 --batch-size 5 --delay 0.75 --report data/serper-test-5.json
 ```
 
-This can make real Tavily calls and persist the five attempted enrichment
+This can make real Serper calls and persist the five attempted enrichment
 records, so inspect the report before running a large backlog. Never paste
-API keys in logs or chat. A Serper fallback will spend Serper credits.
+API keys in logs or chat. A Tavily fallback will spend Tavily credits.
 
 #### Faster targeted retries and safe diagnostics
 
 For `--max-jobs 1`, the targeted retry command **skips its two redundant
 search-provider health probes**, so a job that reaches public search normally
-uses one Tavily basic request (or an additional Serper request if Tavily fails).
+uses one Serper request (or an additional Tavily basic request if Serper fails).
 Direct verified/source/ATS reuse may use no public-search requests. This mode
 still saves the single attempted job; it is not a dry run.
 
@@ -469,7 +496,7 @@ search queries; the stored posting title and identity are unchanged.
 Example bounded live validation (stop Streamlit before using DuckDB write tools):
 
 ```sh
-python -m src.retry_targeted_enrichment --require-tavily --max-jobs 1 --batch-size 1 --delay 0.75 --report data/tavily-single-diagnostic.json
+python -m src.retry_targeted_enrichment --require-serper --max-jobs 1 --batch-size 1 --delay 0.75 --report data/serper-single-diagnostic.json
 ```
 
 Review timings and API request counts before choosing any broader retries.

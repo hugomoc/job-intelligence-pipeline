@@ -78,13 +78,13 @@ def main():
     p.add_argument('--delay',type=float,default=0.75);p.add_argument('--resume-hash')
     p.add_argument('--max-jobs',type=int, help='Hard bound on completed attempts, for staged live validation.')
     p.add_argument('--exclude-report',type=Path,help='Skip records already attempted in an earlier staged report.')
-    p.add_argument('--require-serper',action='store_true',help='Require Serper as primary (legacy).')
-    p.add_argument('--require-tavily',action='store_true',help='Require Tavily as primary.')
+    p.add_argument('--require-serper',action='store_true',help='Require Serper as primary.')
+    p.add_argument('--require-tavily',action='store_true',help='Require Tavily as primary (only without a Serper key).')
     a=p.parse_args()
     if a.require_serper and selected_provider()!='serper':
-        p.error('Serper is required as primary; remove TAVILY_API_KEY or use --require-tavily')
+        p.error('Serper is required as primary; configure SERPER_API_KEY; no attempts changed')
     if a.require_tavily and selected_provider()!='tavily':
-        p.error('Tavily is required as primary; configure TAVILY_API_KEY; no attempts changed')
+        p.error('Tavily is required as primary; it is only used first without SERPER_API_KEY; no attempts changed')
     if a.batch_size<1 or a.delay<0 or (a.max_jobs is not None and a.max_jobs<1):p.error('Invalid batch size/delay')
     rh=a.resume_hash or load_latest_resume_hash(get_model_name())
     if not rh:p.error('No cached resume')

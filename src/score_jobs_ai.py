@@ -347,8 +347,11 @@ def load_candidate_jobs(
 
         rows = cursor.fetchall()
         candidate_residency = configured_residency()
+        from src.ats_search.store import hidden_records
+        left_out = hidden_records(connection)
         jobs = [job for job in (dict(zip(columns, row)) for row in rows)
-                if classify_scoring_title(job["title"]).category != FILTERED_OUT
+                if job["record_key"] not in left_out
+                and classify_scoring_title(job["title"]).category != FILTERED_OUT
                 and job_residency(job, candidate_residency).status != INELIGIBLE]
         from src.repositories.recommendation_repository import _in_location_order, location_order
         order = location_order(connection, [job["record_key"] for job in jobs], resume_hash)

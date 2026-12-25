@@ -37,6 +37,7 @@ from src.ui.daily_workflow_service import (
     requested_score_limit,
     run_description_enrichment,
     run_email_ingestion,
+    run_job_board_search,
     run_missing_requirements_check,
     run_unscored_job_backlog,
 )
@@ -56,6 +57,9 @@ from src.database import database_kept_open, locked_message, wait_for_lock
 from src.ui.job_copies import (LINK_WARNING, applied_note, closed_note, job_sources, matches_status, render_copies, render_repeats,
     render_waiting, split_jobs)
 from src.score_labels import TITLE_GAP
+from src.ats_search import nice_to_have
+from src.ats_search.boards import SITES as SEARCHED_SITES
+from src.ui import job_board_search
 from src.ui.job_links import select_job_open_target
 from src.ui.job_pipeline_state import derive_job_pipeline_state, with_scoring_queue_membership
 from src.ui.job_visibility import (
@@ -548,6 +552,8 @@ def render_job_listing(job: dict, similar_role=None, select=None) -> None:
             render_assessment_badges(job, pipeline_state.label)
             if missing_line := missing_requirements.card_markdown(job):
                 st.caption(missing_line)
+            if skills_line := nice_to_have.card_line(job):
+                st.caption(skills_line)
             st.markdown(f"**{card_state}**")
             st.caption(APPLICATION_STATUS_LABELS.get(application_status, application_status))
             if job.get("application_status_conflict"):
@@ -589,7 +595,7 @@ def render_job_listing(job: dict, similar_role=None, select=None) -> None:
             metadata.append(f"Posted: {job['posted_age_text']}")
         sent_date = format_seen_date(job.get("discovered_at"))
         if sent_date:
-            metadata.append(f"Email date: {sent_date}")
+            metadata.append(f"{'Found' if job.get('source') in SEARCHED_SITES else 'Email date'}: {sent_date}")
         if job.get("best_search_title"):
             metadata.append(
                 f"Best search: {job['best_search_title']} ({job.get('rule_score') or 0})"
@@ -900,6 +906,7 @@ score_backlog_clicked = st.sidebar.button(
 enrich_descriptions_clicked = st.sidebar.button(
     "Enrich descriptions",
 )
+search_job_boards = job_board_search.checkbox(st)
 run_daily_clicked = st.sidebar.button(
     "Ingest, enrich and score",
     type="primary",
@@ -1323,6 +1330,27 @@ def enrichment_step():
         show_run_error(error, "Job descriptions could not be enriched. Please try again later.")
 
 
+def job_board_step(*, again=False):
+    """The job board search, in the daily run or alone (``again``). Scoring goes on whatever happens here."""
+    try:
+        with preserve_workflow_on_error(handled=(DailyWorkflowError,)), bind(observed_workflow), \
+                st.status("Searching job boards...", expanded=True) as status:
+            report = run_job_board_search(
+                resume_hash=st.session_state.get("resume_hash"), again=again, enabled=search_job_boards,
+                enrichment_summary=enrichment_result, tell=lambda text: status.update(label=text))
+            if report.status == "done":
+                invalidate_data(st.session_state, "job board search")
+                run_summary.render_job_boards(st, report.data())
+            else:
+                for line in report.lines:
+                    st.write(line)
+            status.update(label=report.lines[0], state="complete")
+            return report
+    except DailyWorkflowError as error:
+        invalidate_data(st.session_state, "job board search error; possible partial writes")
+        show_run_error(error, f"{error} The next run continues it.")
+
+
 def scoring_step():
     global recovery_activity_keys, actionability_requested
     try:
@@ -1394,6 +1422,8 @@ def clicked_steps():
         ingestion_step()
     if enrich_descriptions_clicked or (run_daily_clicked and ingestion_succeeded):
         enrichment_step()
+    if run_daily_clicked:
+        job_board_step()
     if resume_preparation_succeeded and (
             score_backlog_clicked or (run_daily_clicked and ingestion_succeeded and enrichment_succeeded)):
         scoring_step()
@@ -1479,12 +1509,31 @@ def load_other_tabs_data():
                 pass            # its own tab reads it again and shows the problem there
 
 
-jobs_tab, waiting_tab, repeats_tab, pending_verification_tab, operations_tab = st.tabs(
+def filter_saved_postings():
+    """After a box of the job board search changed. During a run it waits: that run filters by itself."""
+    from src.ats_search import run as board_search, settings as board_settings
+    if not board_settings.load().filter_again or not run_lock.acquire():
+        return
+    try:
+        if board_search.refilter_if_needed():
+            invalidate_data(st.session_state, "job board filters changed")
+    except Exception as error:
+        explain_locked_database(error)
+        raise
+    finally:
+        run_lock.release()
+
+
+filter_saved_postings()
+
+jobs_tab, waiting_tab, repeats_tab, pending_verification_tab, board_search_tab, filtered_out_tab, operations_tab = st.tabs(
     [
         "Jobs",
         "Waiting for description",
         "Repeats",
         "Pending Verification",
+        "Job board search",
+        "Filtered out",
         "Operations",
     ]
 )
@@ -2003,6 +2052,49 @@ with jobs_tab:
     bulk_remove.render_job_list(
         st.session_state, page.items, page_history, render_job_listing,
         view=(pagination_filter_state, page.current_page, int(page_size), st.session_state.get("resume_hash")))
+
+def search_boards_now():
+    def work():
+        st.session_state["board_search_result"] = (report := job_board_step(again=True)) and report.data()
+    run_lock.run_to_the_end(work)
+    if st.session_state["board_search_result"]:
+        st.session_state["show_saved_jobs"] = True
+        st.rerun()
+
+
+def keep_filtered_job(posting_key):
+    from src.ats_search import run as board_search
+    if not run_lock.acquire():
+        st.session_state["keep_filtered_result"] = run_lock.MESSAGE
+        return
+    try:
+        board_search.keep(posting_key)
+        st.session_state["keep_filtered_result"] = "Kept. The job is in Jobs, or in Waiting for description until its text is read."
+        invalidate_data(st.session_state, "filtered job kept")
+    finally:
+        run_lock.release()
+
+
+with board_search_tab:
+    st.subheader("Job board search")
+    if may_start(job_board_search.render_search(st)):
+        search_boards_now()
+    if board_result := st.session_state.get("board_search_result"):
+        run_summary.render_job_boards(st, board_result)
+
+with filtered_out_tab:
+    st.subheader("Filtered out")
+    if keep_result := st.session_state.pop("keep_filtered_result", None):
+        st.info(keep_result)
+    if not st.session_state["show_saved_jobs"]:
+        st.info("Load your jobs first: choose Show saved jobs in the sidebar.")
+    else:
+        filtered_cached = st.session_state.get("filtered_out_snapshot")
+        if filtered_cached is None or filtered_cached["key"] != st.session_state.get("dataset_version", 0):
+            with preserve_workflow_on_error():
+                filtered_cached = {"key": st.session_state.get("dataset_version", 0), "rows": job_board_search.load_filtered_out()}
+            st.session_state["filtered_out_snapshot"] = filtered_cached
+        job_board_search.render_filtered_out(st, filtered_cached["rows"], keep_filtered_job)
 
 with waiting_tab:
     st.subheader("Waiting for description")

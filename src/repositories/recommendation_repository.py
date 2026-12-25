@@ -2325,8 +2325,13 @@ def load_all_jobs(
         pending_by_posting = _pending_paid_search_by_posting(connection)
         gated_alerts = _gated_alert_urls(connection)
 
+    from src.ats_search import store as board_search
     from src.enrichment.retrieval_policy import gated_url_key
-    jobs = [dict(zip(columns, row)) for row in rows]
+    with (nullcontext(snapshot) if snapshot is not None else get_connection()) as connection:
+        left_out, typed_role = board_search.hidden_records(connection), board_search.own_records(connection)
+    # A filtered job of the job board search is listed under "Filtered out", unless the user acted on it.
+    jobs = [job for job in (dict(zip(columns, row)) for row in rows)
+            if job["record_key"] not in left_out or job.get("application_status", "new") != "new"]
     for job in jobs:
         gates = {field: gated_alerts.get(gated_url_key(job[field])) for field in
                  ("apply_url", "resolved_candidate_url", "official_job_url") if gated_alerts and job.get(field)}
@@ -2410,19 +2415,20 @@ def load_all_jobs(
         trusted_source_keys = {job['record_key'] for job in jobs if passes_source_trust_gate(job)}
         admitted = apply_admission_gate(snapshot=snapshot, jobs=jobs, resume_hash=selected_resume_hash,
             preserve_statuses=("applied", "removed"), keep_title_gaps=True)
-        admitted_keys = {job['record_key'] for job in _admitted_by_description(jobs, admitted)}
+        admitted_keys = typed_role | {job['record_key'] for job in _admitted_by_description(jobs, admitted)}
         for job in jobs:
             job['_snapshot_trusted_source'] = job['record_key'] in trusted_source_keys
             job['_snapshot_new_admitted'] = job['record_key'] in admitted_keys
             job['application_status'] = original_statuses[job['record_key']]
     else:
-        jobs = _admitted_by_description(jobs, apply_admission_gate(
+        admitted_keys = typed_role | {job["record_key"] for job in _admitted_by_description(jobs, apply_admission_gate(
             jobs=list(jobs),
             resume_hash=selected_resume_hash,
             preserve_statuses=("applied", "removed"),
             preserve_conflicting_actions=True,
             keep_title_gaps=True,
-        ))
+        ))}
+        jobs = [job for job in jobs if job["record_key"] in admitted_keys]
 
     from src.actionability import settings as actionability_settings, now_utc
     actionability_config, actionability_now = evaluation or (actionability_settings(), now_utc())
@@ -2708,6 +2714,8 @@ def prepare_job_display(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         # Every other source of this job, each with its own stored link. Nothing is merged.
         if others := [copy for copy in job_members.get(job.get("job_card"), ()) if copy is not job]:
             job["job_copies"] = others
+    from src.ats_search import nice_to_have
+    nice_to_have.attach(display_jobs)
 
     from src.ui.date_filters import pacific_date
     from src.work_location import GROUP_ORDER
@@ -2715,12 +2723,13 @@ def prepare_job_display(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
     def display_order(job):
         # The location group first (src/work_location.py). Within it scored first by score;
-        # then newest Pacific discovery day, with strong title matches ahead of possible ones
-        # within the same day.
+        # with the same score, more "Nice to have" skills first (src/ats_search); then newest
+        # Pacific discovery day, with strong title matches ahead of possible ones within the same day.
         score = job.get('ai_score')
         ingested = normalize_datetime(job.get('discovered_at'))
         day = pacific_date(ingested)
         return (GROUP_ORDER.get(job.get('work_group'), 0), score is None, -(score if score is not None else 0),
+                -len(job.get('nice_to_have') or ()),
                 -(day.toordinal() if day else 0),
                 title_tier.get(job.get('title_classification'), 2),
                 -(ingested.timestamp() if ingested else float('-inf')),
@@ -3195,6 +3204,11 @@ def load_candidate_jobs(
         _register_eligibility_associations(connection)
         from src.description_attachment import register_attachment_function
         register_attachment_function(connection)
+        # The user typed this role: neither the built-in titles nor the rule score stop the job.
+        from src.ats_search import store as board_search
+        from src.sql_key_filters import register_key_filter
+        typed_role = board_search.own_records(connection)
+        register_key_filter(connection, "found_by_board_search", typed_role)
         cursor = connection.execute(
             """
             WITH jobs AS (
@@ -3327,7 +3341,7 @@ def load_candidate_jobs(
                 LEFT JOIN enrichment_attempts
                     ON jobs.record_key = enrichment_attempts.record_key
                 WHERE existing_scores.posting_status_key IS NULL
-                  AND matches.match_score >= ?
+                  AND (matches.match_score >= ? OR found_by_board_search(jobs.record_key))
                   AND lower(coalesce(jobs.source, '')) NOT IN (
                       {excluded_job_sources}
                   )
@@ -3437,11 +3451,11 @@ def load_candidate_jobs(
     # stop a target title (user decision, December 24, 2026).
     admitted = {job["record_key"] for job in apply_admission_gate(
         jobs=candidates, resume_hash=resume_hash, include_low_priority=False)}
-    scored = admitted | {job["record_key"] for job in candidates if job.get("critical_skill_gaps")
+    scored = admitted | typed_role | {job["record_key"] for job in candidates if job.get("critical_skill_gaps")
                          or classify_job_title(job["title"]).matched_pattern is not None}
     blocked = {job["posting_group"] for job in [*candidates, *aliases]
-               if _outside_target_title(job)
-               or classify_scoring_title(job["title"]).category == FILTERED_OUT
+               if job["record_key"] not in typed_role and (
+                   _outside_target_title(job) or classify_scoring_title(job["title"]).category == FILTERED_OUT)
                or job_residency(job, candidate_residency).status == INELIGIBLE}
     return _in_location_order(_one_eligible_per_posting_group(candidates, assessable & scored, blocked, admitted), order)[:limit]
 
