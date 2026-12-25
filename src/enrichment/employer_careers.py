@@ -209,6 +209,7 @@ def excluded_corporate_lead(url):
 # (P1c-1), so their leads are recorded but not pursued.
 UNTRUSTED_ATS_LEAD_FOUND = 'untrusted_ats_link_found'
 UNTRUSTED_ATS_LEADS_CONFLICTING = 'untrusted_ats_links_conflicting'
+MAX_UNTRUSTED_TENANTS = 2
 UNTRUSTED_ATS_LEAD_NOT_PURSUED = 'untrusted_ats_lead_not_pursued'
 UNTRUSTED_ATS_LEAD_PURSUED = 'untrusted_ats_lead_pursued'
 _CAREERS_LINK_LABEL = re.compile(
@@ -282,13 +283,13 @@ def record_untrusted_ats_leads(job, pages):
 
 
 def untrusted_ats_candidates(job, client, *, deadline=None):
-    """Bounded pursuit of the recorded untrusted lead: one tenant, one request.
+    """Bounded pursuit of the recorded untrusted leads: one request for each tenant.
 
-    Only a single unambiguous tenant is pursued. Candidates keep their ATS
+    An employer can publish more than one board (Shield AI: Lever and Ashby), so
+    up to ``MAX_UNTRUSTED_TENANTS`` are read. Candidates keep their ATS
     source and carry no employer provenance, so the resolver's unchanged
     checks decide whether they can be a matched (never verified) posting.
     """
-    from src.enrichment.ats import ashby, greenhouse, lever, smartrecruiters
     leads = [lead for lead in job.get('untrusted_ats_leads') or [] if not lead.get('pursued')]
     if not leads:
         return []
@@ -296,12 +297,17 @@ def untrusted_ats_candidates(job, client, *, deadline=None):
     for lead in leads:
         lead['pursued'] = True
     tenants = {(lead['provider'], lead['tenant'], lead['region']) for lead in job['untrusted_ats_leads']}
-    if len(tenants) > 1:
+    # The same name in two Greenhouse regions, or many tenants, says nothing about the employer.
+    if len(tenants) > MAX_UNTRUSTED_TENANTS or len({key[:2] for key in tenants}) < len(tenants):
         trace.append(dict(reason=UNTRUSTED_ATS_LEADS_CONFLICTING,
                           tenants=sorted(':'.join(filter(None, key)) for key in tenants),
                           detail='several ATS tenants published; none pursued'))
         return []
-    lead = leads[0]
+    return [candidate for lead in leads for candidate in _untrusted_tenant_candidates(job, client, lead, trace, deadline)]
+
+
+def _untrusted_tenant_candidates(job, client, lead, trace, deadline):
+    from src.enrichment.ats import ashby, greenhouse, lever, smartrecruiters
     provider, slug, region = lead['provider'], lead['tenant'], lead['region']
     if provider == 'greenhouse' and greenhouse.greenhouse_board_api_url(slug, region or '') is None:
         trace.append(dict(url=lead['url'], reason=UNTRUSTED_ATS_LEAD_NOT_PURSUED, provider=provider,

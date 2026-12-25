@@ -71,6 +71,7 @@ from src.ui.job_visibility import (
 from src.ui.pagination import PAGE_SIZE_OPTIONS, paginate_items
 from src.enrichment.queue_coverage import something_failed, status_text
 from src.ui import bulk_remove, job_search, run_logs
+from src.enrichment import company_pages
 from src.enrichment.readable_copies import DESCRIPTION_NOTES
 from src.ui.pending_verification import description_evidence_label
 from src.ui.job_visibility import is_employer_verified
@@ -662,6 +663,8 @@ def render_job_listing(job: dict, similar_role=None, select=None) -> None:
             notes.append("Your pasted description was replaced by a verified official description")
         elif copy_note := DESCRIPTION_NOTES.get(job.get("description_source")):
             notes.append(copy_note)
+        elif company_note := company_pages.card_note(job):
+            notes.append(company_note)
         if superseded_after_scoring(job):
             notes.append("This assessment used your earlier pasted description; a verified official "
                          "description has since replaced it. Use 'Rescore this job' to update it")

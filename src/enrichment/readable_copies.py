@@ -95,12 +95,16 @@ def same_company(alert, page) -> bool:
 
 
 def is_copy(result) -> bool:
-    return getattr(result, "extraction_method", None) in DESCRIPTION_NOTES
+    from src.enrichment.company_pages import COMPANY_SITE
+    return getattr(result, "extraction_method", None) in {*DESCRIPTION_NOTES, COMPANY_SITE}
 
 
 def rejection(job, result) -> str:
     """Why this page is not a usable copy of the job, or '' when it is."""
+    from src.enrichment import company_pages
     from src.enrichment.official_job_resolver import incomplete_description
+    if result.extraction_method == company_pages.COMPANY_SITE:
+        return company_pages.rejection(job, result)
     if result.status != "enriched":
         return f"not readable ({result.status})"
     if not _posting(result.final_url):
@@ -148,16 +152,21 @@ def read_copy(job, client):
 SECOND_SEARCH_ALERT_DAYS = 14
 SECOND_SEARCHES_PER_RUN = 100
 _TABLE = "readable_copy_searches"
+# Searches answered since company pages are read too (company_pages). A search before that
+# counts as used only when it found no page of the company or a job board at all.
+_COMPANY_TABLE = "company_page_searches"
+_NOTHING_FOUND = "no official or known ATS candidates found"
 
 
 def record_search(record_key) -> None:
     """This job's search was answered since copies are read: its one more search is used."""
     from src.database import get_connection
     with get_connection() as connection:
-        connection.execute(f"CREATE TABLE IF NOT EXISTS {_TABLE} (record_key VARCHAR PRIMARY KEY,"
-                           " searched_at TIMESTAMPTZ NOT NULL)")
-        connection.execute(f"INSERT INTO {_TABLE} VALUES (?, ?) ON CONFLICT DO NOTHING",
-                           [record_key, datetime.now(timezone.utc)])
+        for table in (_TABLE, _COMPANY_TABLE):
+            connection.execute(f"CREATE TABLE IF NOT EXISTS {table} (record_key VARCHAR PRIMARY KEY,"
+                               " searched_at TIMESTAMPTZ NOT NULL)")
+            connection.execute(f"INSERT INTO {table} VALUES (?, ?) ON CONFLICT DO NOTHING",
+                               [record_key, datetime.now(timezone.utc)])
 
 
 def annotate(connection, jobs) -> None:
@@ -165,7 +174,11 @@ def annotate(connection, jobs) -> None:
     from src.database import table_exists
     if not jobs or not table_exists(connection, _TABLE):
         return
-    searched = {key for key, in connection.execute(f"SELECT record_key FROM {_TABLE}").fetchall()}
+    searched = {key for key, in connection.execute(
+        f"SELECT record_key FROM {_TABLE} JOIN job_enrichment_attempts USING (record_key)"
+        " WHERE official_url_validation_reason = ?", [_NOTHING_FOUND]).fetchall()}
+    if table_exists(connection, _COMPANY_TABLE):
+        searched |= {key for key, in connection.execute(f"SELECT record_key FROM {_COMPANY_TABLE}").fetchall()}
     groups = {job["job_group"] for job in jobs if job["record_key"] in searched and job.get("job_group")}
     for job in jobs:
         job["copies_searched"] = job["record_key"] in searched or job.get("job_group") in groups

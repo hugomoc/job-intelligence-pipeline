@@ -2347,6 +2347,8 @@ def load_all_jobs(
         annotate_description_attachments(connection, jobs)
         from src import missing_requirements
         missing_requirements.attach(connection, jobs, selected_resume_hash)
+        from src.enrichment import company_pages
+        company_pages.attach_links(connection, jobs)
 
     for job in jobs:
         if not job.get("title_classification"):

@@ -189,12 +189,19 @@ def test_hosted_tenant_lead_is_recorded_but_not_pursued():
     assert skipped and "attested ownership chain" in skipped[0]["detail"]
 
 
-def test_conflicting_published_tenants_are_not_pursued():
+def test_two_published_tenants_are_each_read_and_more_are_not():
+    # Shield AI publishes a Lever and an Ashby board (user decision, December 24, 2026).
     links = (f"<a href='{BOARD_URL}'>Careers</a>"
              "<a href='https://jobs.lever.co/othertenant'>Open positions</a>")
     record = job()
-    result, site, _ = run_direct(record, employer_site(links))
-    assert {"boards-api.greenhouse.io", "api.lever.co"}.isdisjoint(site.hosts())
+    result, site, _ = run_direct(record, {**employer_site(links), BOARD_API: board_api((111, TITLE, "Remote - US")),
+                                          POST % 111: posting_page()})
+    assert {"boards-api.greenhouse.io", "api.lever.co"} <= set(site.hosts())
+    assert result.status == OFFICIAL_MATCHED_UNVERIFIED and not result.employer_provenance
+    record = job()
+    more = links + "<a href='https://jobs.ashbyhq.com/thirdtenant'>Jobs</a>"
+    result, site, _ = run_direct(record, employer_site(more))
+    assert {"boards-api.greenhouse.io", "api.lever.co", "api.ashbyhq.com"}.isdisjoint(site.hosts())
     assert careers.UNTRUSTED_ATS_LEADS_CONFLICTING in reasons(record) and result is None
 
 

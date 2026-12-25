@@ -3282,7 +3282,7 @@ def save_enrichment_attempt(
 ) -> EnrichmentSaveOutcome | None:
     from src import closed_jobs
     closed_jobs.record_enrichment_pages(job, official_resolution)
-    from src.enrichment import readable_copies
+    from src.enrichment import company_pages, readable_copies
     if job.get("paid_search_completed"):
         # Before anything can end this save early: an answered search is never paid for again.
         readable_copies.record_search(job["record_key"])
@@ -3558,6 +3558,8 @@ def save_enrichment_attempt(
                 ownership_link = previous_official[23]
             if readable_copies.is_copy(description_update):
                 description_source = description_update.extraction_method   # whatever link is kept
+                if description_source == company_pages.COMPANY_SITE:
+                    company_pages.save_link(connection, job["record_key"], description_update.final_url)
             if ownership_entry_id is not None:
                 # Re-check registry authority INSIDE the write transaction: an
                 # entry that expired, was contradicted or quarantined since
@@ -4508,14 +4510,21 @@ def process_enrichment_job(
                 official_url_validation_reason="rate-limited host paused: " + ", ".join(paused_hosts),
                 resolved_title=None, resolved_company=None, resolved_location=None)
 
-    # A readable copy on Built In or Dice, for the description only. Its page is never a link
-    # of this job: only the text, and where it came from, are kept.
+    # The company's own page that could not be proven official, else a readable copy on Built In
+    # or Dice, for the description only. Its page is never a link of this job: only the text,
+    # and where it came from, are kept.
     if (needs_description and not description_complete and not agency and not paused_hosts
             and search_outcome is not None and public_search_concluded(job, search_outcome)):
         from src.enrichment.readable_copies import read_copy
-        copy = read_copy(job, client)
+        from src.enrichment.company_pages import read_page
+        copy = read_page(job)
         applied = copy is not None and apply_or_stage(copy)
-        trace_stage("readable_copy", copy.extraction_method if applied else "none")
+        if applied:
+            trace_stage("company_page", "accepted")
+        else:
+            copy = read_copy(job, client)
+            applied = copy is not None and apply_or_stage(copy)
+            trace_stage("readable_copy", copy.extraction_method if applied else "none")
         if applied:
             updated, stored_status, stored_error = True, "enriched", None
             if not has_link():
@@ -4594,6 +4603,7 @@ def process_enrichment_job(
         # Nothing was retrieved this time: the earlier deferral stands as written.
         job["paid_search_redeferred"] = bool(reused_stages) and not (source_fetched or direct_ran)
     job.pop("ambiguous_direct_candidates", None)
+    job.pop("rejected_postings", None)
 
     return EnrichmentProcessingResult(
         result=result,
