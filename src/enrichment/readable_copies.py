@@ -6,8 +6,9 @@ description, up to two such results are read before the alert's own link.
 
 A copy supplies the description only. It never becomes an official, verified or matched link,
 and it is accepted only on what its own page shows: the same company, the same full title, a
-compatible location, a full description, and no sign that the job is closed. No other site is
-opened here, and a refusal, a security check or a pause ends the reading of that site.
+compatible location, a full description, and no sign that the job is closed. Other public pages
+of the job are read next (other_copies). A refusal, a security check or a pause ends the reading
+of that site.
 """
 from __future__ import annotations
 
@@ -96,15 +97,18 @@ def same_company(alert, page) -> bool:
 
 def is_copy(result) -> bool:
     from src.enrichment.company_pages import COMPANY_SITE
-    return getattr(result, "extraction_method", None) in {*DESCRIPTION_NOTES, COMPANY_SITE}
+    from src.enrichment.other_copies import OTHER_SITE
+    return getattr(result, "extraction_method", None) in {*DESCRIPTION_NOTES, COMPANY_SITE, OTHER_SITE}
 
 
 def rejection(job, result) -> str:
     """Why this page is not a usable copy of the job, or '' when it is."""
-    from src.enrichment import company_pages
+    from src.enrichment import company_pages, other_copies
     from src.enrichment.official_job_resolver import incomplete_description
     if result.extraction_method == company_pages.COMPANY_SITE:
         return company_pages.rejection(job, result)
+    if result.extraction_method == other_copies.OTHER_SITE:
+        return other_copies.rejection(job, result)
     if result.status != "enriched":
         return f"not readable ({result.status})"
     if not _posting(result.final_url):
@@ -125,25 +129,27 @@ def rejection(job, result) -> str:
 
 def read_copy(job, client):
     """The first acceptable copy among this job's search results, else None."""
-    from src.enrichment import retrieval_diagnostics
+    from src.enrichment import other_copies, retrieval_diagnostics
     from src.enrichment.host_pauses import guard_of, host_of
     from src.enrichment.official_job_resolver import OfficialJobCandidate, fetch_candidate_description
-    refused = set()
-    for url in copy_links(job):
-        source = _posting(url)[0]
-        if source in refused:
+    refused, sites = set(), other_copies.refused_sites(client)
+    wanted = _words(job.get("title"), job.get("location"))
+    for url in [*copy_links(job), *other_copies.links(job, wanted, _words)]:
+        source, host = (_posting(url) or (other_copies.OTHER_SITE,))[0], host_of(url)
+        other = source == other_copies.OTHER_SITE
+        if source in refused or other and host in sites:
             continue
         result = fetch_candidate_description(OfficialJobCandidate(url=url, label="", source="search"), client,
                                              require_full_jd=True)
         if guard := guard_of(client):
-            guard.optional([host_of(url)])      # the job never waits for a copy
-        reason = rejection(job, result)
+            guard.optional([host])      # the job never waits for a copy
+        reason = (other_copies.rejection if other else rejection)(job, result)
         retrieval_diagnostics.record(job, stage="readable_copy", url=url, result=result, method="http_get",
                                      identity="rejected: " + reason if reason else "accepted: same job")
         if not reason:
             return replace(result, extraction_method=source)
         if result.status in ("blocked", "rate_limit_deferred", "policy_skipped"):
-            refused.add(source)
+            sites.add(host) if other else refused.add(source)
     return None
 
 
@@ -151,22 +157,19 @@ def read_copy(job, client):
 
 SECOND_SEARCH_ALERT_DAYS = 14
 SECOND_SEARCHES_PER_RUN = 100
-_TABLE = "readable_copy_searches"
-# Searches answered since company pages are read too (company_pages). A search before that
-# counts as used only when it found no page of the company or a job board at all.
-_COMPANY_TABLE = "company_page_searches"
-_NOTHING_FOUND = "no official or known ATS candidates found"
+# Searches answered since any public page of the job is read (other_copies). An earlier search
+# ignored those pages, so it does not count as used.
+_TABLE = "public_copy_searches"
 
 
 def record_search(record_key) -> None:
     """This job's search was answered since copies are read: its one more search is used."""
     from src.database import get_connection
     with get_connection() as connection:
-        for table in (_TABLE, _COMPANY_TABLE):
-            connection.execute(f"CREATE TABLE IF NOT EXISTS {table} (record_key VARCHAR PRIMARY KEY,"
-                               " searched_at TIMESTAMPTZ NOT NULL)")
-            connection.execute(f"INSERT INTO {table} VALUES (?, ?) ON CONFLICT DO NOTHING",
-                               [record_key, datetime.now(timezone.utc)])
+        connection.execute(f"CREATE TABLE IF NOT EXISTS {_TABLE} (record_key VARCHAR PRIMARY KEY,"
+                           " searched_at TIMESTAMPTZ NOT NULL)")
+        connection.execute(f"INSERT INTO {_TABLE} VALUES (?, ?) ON CONFLICT DO NOTHING",
+                           [record_key, datetime.now(timezone.utc)])
 
 
 def annotate(connection, jobs) -> None:
@@ -174,11 +177,7 @@ def annotate(connection, jobs) -> None:
     from src.database import table_exists
     if not jobs or not table_exists(connection, _TABLE):
         return
-    searched = {key for key, in connection.execute(
-        f"SELECT record_key FROM {_TABLE} JOIN job_enrichment_attempts USING (record_key)"
-        " WHERE official_url_validation_reason = ?", [_NOTHING_FOUND]).fetchall()}
-    if table_exists(connection, _COMPANY_TABLE):
-        searched |= {key for key, in connection.execute(f"SELECT record_key FROM {_COMPANY_TABLE}").fetchall()}
+    searched = {key for key, in connection.execute(f"SELECT record_key FROM {_TABLE}").fetchall()}
     groups = {job["job_group"] for job in jobs if job["record_key"] in searched and job.get("job_group")}
     for job in jobs:
         job["copies_searched"] = job["record_key"] in searched or job.get("job_group") in groups

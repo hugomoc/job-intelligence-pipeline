@@ -180,7 +180,8 @@ def save_link(connection, record_key, url) -> None:
 
 def attach_links(connection, jobs) -> None:
     from src.database import table_exists
-    keys = {job["record_key"]: job for job in jobs if job.get("description_source") == COMPANY_SITE}
+    from src.enrichment.other_copies import OTHER_SITE
+    keys = {job["record_key"]: job for job in jobs if job.get("description_source") in (COMPANY_SITE, OTHER_SITE)}
     if not keys or not table_exists(connection, _LINKS):
         return
     for key, url in connection.execute(f"SELECT record_key, url FROM {_LINKS}").fetchall():
@@ -189,9 +190,12 @@ def attach_links(connection, jobs) -> None:
 
 
 def card_note(job) -> str | None:
-    if job.get("description_source") != COMPANY_SITE:
+    from src.enrichment.other_copies import OTHER_SITE, is_other_site
+    source = job.get("description_source")
+    if source not in (COMPANY_SITE, OTHER_SITE):
         return None
     url = str(job.get("company_page_url") or "")
-    if not _site_name(url) or re.search(r"[\s<>()\[\]]", url):
-        return "Description from the company site"
-    return f"Description from the company site: [open page]({url}) (not verified)"
+    note = "Description from " + ("the company site" if source == COMPANY_SITE else "another site")
+    if not (_site_name(url) if source == COMPANY_SITE else is_other_site(url)) or re.search(r"[\s<>()\[\]]", url):
+        return note
+    return f"{note}: [open page]({url}) (not verified)"
