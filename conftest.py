@@ -20,6 +20,7 @@ os.environ.update(
     RUN_LIVE_EMAIL_TESTS="0",
     SERPER_API_KEY="",
     TAVILY_API_KEY="",
+    JSEARCH_API_KEY="",
     PUBLIC_SEARCH_PROVIDER="duckduckgo",
     PYTHON_DOTENV_DISABLED="1",
     # src.database refuses data/jobs.duckdb while this is set (fail closed).

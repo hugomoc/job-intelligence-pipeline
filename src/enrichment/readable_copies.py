@@ -102,7 +102,6 @@ def is_copy(result) -> bool:
 def rejection(job, result) -> str:
     """Why this page is not a usable copy of the job, or '' when it is."""
     from src.enrichment import company_pages
-    from src.enrichment.official_job_resolver import incomplete_description
     if result.extraction_method == company_pages.COMPANY_SITE:
         return company_pages.rejection(job, result)
     if result.status != "enriched":
@@ -111,6 +110,12 @@ def rejection(job, result) -> str:
         return "the link no longer opens a job page of Built In or Dice"
     if result.page_state in ("CLOSED", "POSSIBLY_CLOSED"):
         return "the page says that the job is closed"
+    return content_rejection(job, result)
+
+
+def content_rejection(job, result) -> str:
+    """The rules for any text that is not the employer's: company, title, place, full description."""
+    from src.enrichment.official_job_resolver import incomplete_description
     if result.company_evidence_conflict or not same_company(job.get("company_name"), result.resolved_company):
         return "another company, or none shown"
     if not same_title_main_words(job.get("title"), result.resolved_title,

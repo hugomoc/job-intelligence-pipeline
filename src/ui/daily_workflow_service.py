@@ -500,9 +500,17 @@ def run_description_enrichment(
             f"eligible not processed this run={unprocessed}"
         )
 
+        descriptions_updated = batch_summary.descriptions_updated
+        if run_summary.data["kind"] == "daily":
+            from src.enrichment import jsearch_copies
+            if listings := jsearch_copies.run(resume_hash=resume_hash):
+                run_summary.add_google_listings(listings)
+                log_lines.append(jsearch_copies.line(listings))
+                descriptions_updated += listings["accepted"]
+
         rule_matches_refreshed = 0
 
-        if batch_summary.descriptions_updated:
+        if descriptions_updated:
             rule_matches_refreshed = refresh_rule_matches()
 
         if report:
@@ -531,7 +539,7 @@ def run_description_enrichment(
             eligible_for_enrichment=(
                 queue_summary["runnable"]
             ),
-            descriptions_updated=batch_summary.descriptions_updated,
+            descriptions_updated=descriptions_updated,
             enriched=batch_summary.totals["enriched"],
             blocked=batch_summary.totals["blocked"],
             no_description=batch_summary.totals["no_description"],
