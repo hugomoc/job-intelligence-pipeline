@@ -55,6 +55,7 @@ from src import closed_jobs, missing_requirements, run_lock, run_summary, text_r
 from src.database import database_kept_open, locked_message, wait_for_lock
 from src.ui.job_copies import (LINK_WARNING, applied_note, closed_note, job_sources, matches_status, render_copies, render_repeats,
     render_waiting, split_jobs)
+from src.score_labels import TITLE_GAP
 from src.ui.job_links import select_job_open_target
 from src.ui.job_pipeline_state import derive_job_pipeline_state, with_scoring_queue_membership
 from src.ui.job_visibility import (
@@ -610,6 +611,8 @@ def render_job_listing(job: dict, similar_role=None, select=None) -> None:
         notes = []
         if restriction:
             st.warning(f"Residency restriction — {restriction}")
+        if application_status == "new" and (title_gaps := job.get("critical_skill_gaps")):
+            notes.append(f"{TITLE_GAP}: {', '.join(title_gaps).replace(' organizational IC scope', ' level')}")
         if job.get("similar_job_previously_removed"):
             notes.append("Similar job previously removed")
         if similar_role:

@@ -78,7 +78,7 @@ from src.ai.resume_profiler import (
 
 from src.description_quality import MINIMUM_FULL_DESCRIPTION_WORDS, assess_description_quality
 from src.ai.scoring_input_fingerprint import build_receipt, effective_input_sha256
-from src.score_labels import APPLY_MIN_SCORE, REVIEW_MIN_SCORE, UNKNOWN_ELIGIBILITY, label_for_score
+from src.score_labels import APPLY_MIN_SCORE, REVIEW_MIN_SCORE, TITLE_GAP, UNKNOWN_ELIGIBILITY, label_for_score
 
 
 
@@ -1786,6 +1786,27 @@ def normalize_personal_eligibility(
 
 
 def build_resume_job_match(
+    resume_profile: ResumeProfile,
+    job: dict[str, Any],
+    *args,
+    **kwargs,
+) -> ResumeJobMatch:
+    """The score of one job, kept in Low fit when its title asks for what the resume does not show."""
+    from src.job_admission import evaluate_job_admission
+    match = _build_resume_job_match(resume_profile, job, *args, **kwargs)
+    gaps = evaluate_job_admission(job, resume_profile).critical_skill_gaps
+    # The admission gate does not read the resume's AI section. Work in production there is evidence.
+    if re.search(r"\bproduction\b|\bdeployed\b", " ".join(resume_profile.ai_ml_experience), re.I):
+        gaps = [gap for gap in gaps if gap != "Machine Learning"]
+    if not gaps:
+        return match
+    risk = f"{TITLE_GAP}: {', '.join(gaps)}"
+    return replace(match, overall_score=min(match.overall_score, REVIEW_MIN_SCORE - 1), recommendation="skip",
+                   analysis=match.analysis.model_copy(update={
+                       "risk_factors": list(dict.fromkeys([*match.analysis.risk_factors, risk]))}))
+
+
+def _build_resume_job_match(
     resume_profile: ResumeProfile,
     job: dict[str, Any],
     model_name: str,
