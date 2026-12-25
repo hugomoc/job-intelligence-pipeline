@@ -1,12 +1,15 @@
 """Shared classification of evidenced third-party job boards.
 
 Domain label boundaries avoid blocking unrelated lookalike hosts. Built In's
-primary domain is used by the existing parser; builtinsf.com is confirmed in
-local historical verification. Other locale domains are not assumed.
+city sites are listed by name, as seen in stored search results: a pattern
+would also match unrelated sites such as builtinlab.com.
 """
 from urllib.parse import urlsplit
 
-BUILT_IN_DOMAINS = frozenset({"builtin.com", "builtinsf.com"})
+BUILT_IN_DOMAINS = frozenset({
+    "builtin.com", "builtinaustin.com", "builtinboston.com", "builtincharlotte.com", "builtinchicago.org",
+    "builtincolorado.com", "builtinla.com", "builtinnyc.com", "builtinseattle.com", "builtinsf.com",
+})
 THIRD_PARTY_DOMAINS = frozenset({
     "bebee.com", "dice.com", "glassdoor.com", "jobleads.com", "joblookup.com",
     "jobright.ai", "lensa.com",

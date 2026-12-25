@@ -125,8 +125,6 @@ def test_existing_policy_aggregators_remain_excluded(domain):
     "https://welcometothejungle-agency.com/", "https://remoterocketships.com/", "https://leadiqs.com/",
     "https://clearancejobs.example-widget.com/", "https://theorgchart.com/", "https://builtinlab.com/",
     "https://ziprecruiter.example-widget.com/",
-    # Other Built In locales are not assumed (same policy as job_domains).
-    "https://builtinnyc.com/",
 ])
 def test_look_alike_employer_domains_are_not_rejected(url):
     assert not careers.excluded_corporate_lead(url)
@@ -153,6 +151,8 @@ def test_p9_does_not_reclassify_aggregators_for_discovery_or_source_handling():
     # Only ownership probing changes: the shared job-board registry, source
     # handling and retrieval policy are untouched for the new hosts.
     for domain in P9_AGGREGATORS:
+        if domain == "builtinla.com":
+            continue   # a Built In city site: third-party since December 24, 2026 (job_domains)
         url = f"https://www.{domain}/jobs/data-engineer-1"
         assert not is_third_party_url(url) and not resolver.is_aggregator_domain(url)
         assert blocked_destination(url) is None
