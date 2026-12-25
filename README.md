@@ -342,6 +342,10 @@ TAVILY_API_KEY=tvly-your-key-here
 SERPER_API_KEY=your-existing-serper-key
 ```
 
+Optional: `JSEARCH_API_KEY` (OpenWeb Ninja, JSearch) gives the description of a job from Google's
+job listings when the alert's site refuses us. At most `JSEARCH_MAX_REQUESTS_PER_RUN` (10) and
+`JSEARCH_MAX_REQUESTS_PER_MONTH` (190) requests are sent. Without the key the step is off.
+
 The first available configured provider is Tavily, followed by Serper. A
 Tavily **quota, authentication, rate-limit or server/network error** causes a
 retry with Serper for that job. Separate per-provider circuits suppress

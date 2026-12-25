@@ -122,6 +122,11 @@ class RunSummary:
         self.save()
         return self.data
 
+    def add_google_listings(self, report) -> None:
+        """What the JSearch step after enrichment did (jsearch_copies): counts only."""
+        self.data["google_listings"] = report
+        self.save()
+
     def add_posting_checks(self) -> None:
         """The checks of current postings use the same guard after the summary was built."""
         self.data.update(_sites(self.guard, self.cooldown))
@@ -174,6 +179,14 @@ def render(st, run) -> None:
         st.write("Put off until a later run: " + "; ".join(f"{why}: {count}" for why, count in run["put_off"].items()))
     if run.get("search_links_dropped"):
         st.write(f"Search results left out because Google hid the real link: {run['search_links_dropped']}")
+    if listings := run.get("google_listings"):
+        st.markdown("**Descriptions from Google job listings (JSearch)**")
+        st.write(f"Asked: {listings['asked']}; accepted: {listings['accepted']}; still waiting: {listings['waiting']}; "
+                 f"requests this month: {listings['month_used']} of {listings['month_limit']}")
+        if listings["rejected"]:
+            st.write("Rejected: " + "; ".join(f"{why}: {count}" for why, count in listings["rejected"].items()))
+        if listings["stopped"]:
+            st.write(listings["stopped"])
     st.markdown("**Sites that limited us**")
     if run["limited_sites"]:
         st.dataframe([{"Site": row["site"], "Times limited": row["times_limited"], "Jobs put off": row["jobs_put_off"],

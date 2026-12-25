@@ -141,6 +141,7 @@ CI_TESTS = [
     "src/test_score_cutoffs.py",
     "src/test_missing_requirements.py",
     "src/test_readable_copies.py",
+    "src/test_jsearch_copies.py",
     "src/test_company_pages.py",
     "src/test_rescore_after_wrong_description.py",
     "src/test_guessed_board_identity.py",
@@ -270,6 +271,7 @@ PYTEST_IN_LEGACY = {
     "src/test_score_cutoffs.py",
     "src/test_missing_requirements.py",
     "src/test_readable_copies.py",
+    "src/test_jsearch_copies.py",
     "src/test_company_pages.py",
     "src/test_rescore_after_wrong_description.py",
     "src/test_guessed_board_identity.py",
@@ -313,6 +315,7 @@ def run_test(test_path: str, scratch_dir: str) -> None:
     environment["RUN_LIVE_EMAIL_TESTS"] = "0"
     environment["SERPER_API_KEY"] = ""  # Offline fixtures must not use local credentials.
     environment["TAVILY_API_KEY"] = ""
+    environment["JSEARCH_API_KEY"] = ""
     # Legacy HTML search fixtures opt in to DDG explicitly; production never does.
     environment["PUBLIC_SEARCH_PROVIDER"] = "duckduckgo"
 

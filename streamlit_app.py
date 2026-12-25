@@ -72,7 +72,7 @@ from src.ui.job_visibility import (
 from src.ui.pagination import PAGE_SIZE_OPTIONS, paginate_items
 from src.enrichment.queue_coverage import something_failed, status_text
 from src.ui import bulk_remove, job_search, run_logs
-from src.enrichment import company_pages
+from src.enrichment import company_pages, jsearch_copies
 from src.enrichment.readable_copies import DESCRIPTION_NOTES
 from src.ui.pending_verification import description_evidence_label
 from src.ui.job_visibility import is_employer_verified
@@ -668,6 +668,8 @@ def render_job_listing(job: dict, similar_role=None, select=None) -> None:
             notes.append(copy_note)
         elif company_note := company_pages.card_note(job):
             notes.append(company_note)
+        elif listing_note := jsearch_copies.card_note(job):
+            notes.append(listing_note)
         if superseded_after_scoring(job):
             notes.append("This assessment used your earlier pasted description; a verified official "
                          "description has since replaced it. Use 'Rescore this job' to update it")
@@ -1238,7 +1240,7 @@ def enrichment_step():
             )
             recovery_activity_keys = enrichment_result.recovery_record_keys
             actionability_requested = True
-            if enrichment_result.jobs_processed:
+            if enrichment_result.jobs_processed or enrichment_result.descriptions_updated:
                 invalidate_data(st.session_state, "enrichment changed metadata")
             if getattr(enrichment_result, "run_summary", None) is not None:
                 run_summary.render(st, enrichment_result.run_summary.data)

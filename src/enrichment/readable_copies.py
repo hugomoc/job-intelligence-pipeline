@@ -115,6 +115,11 @@ def rejection(job, result) -> str:
         return "the link no longer opens a job page of Built In or Dice"
     if result.page_state in ("CLOSED", "POSSIBLY_CLOSED"):
         return "the page says that the job is closed"
+    return content_rejection(job, result) or ("no full description" if incomplete_description(result) else "")
+
+
+def content_rejection(job, result) -> str:
+    """The rules for any text that is not the employer's: company, title and place."""
     if result.company_evidence_conflict or not same_company(job.get("company_name"), result.resolved_company):
         return "another company, or none shown"
     if not same_title_main_words(job.get("title"), result.resolved_title,
@@ -124,7 +129,7 @@ def rejection(job, result) -> str:
                                        result.resolved_location_source, result.description)
     if reason:
         return f"location not confirmed: {reason}"
-    return "no full description" if incomplete_description(result) else ""
+    return ""
 
 
 def read_copy(job, client):
