@@ -220,7 +220,7 @@ def validate_description_update(job, update, official_resolution, identity_valid
       verification itself is trusted (verified_official_description).
     - Otherwise ordinary rules: accepted identity of this fetched page and, for
       an ATS-hosted page, exact ATS-reported company. Never trusted.
-    - A copy on Built In or Dice: its own stricter rules (readable_copies). Never trusted.
+    - A copy on Built In, Dice or another public page: its own stricter rules (readable_copies). Never trusted.
     """
     from src.enrichment import readable_copies
     if readable_copies.is_copy(update):
@@ -3282,7 +3282,7 @@ def save_enrichment_attempt(
 ) -> EnrichmentSaveOutcome | None:
     from src import closed_jobs
     closed_jobs.record_enrichment_pages(job, official_resolution)
-    from src.enrichment import company_pages, readable_copies
+    from src.enrichment import company_pages, other_copies, readable_copies
     if job.get("paid_search_completed"):
         # Before anything can end this save early: an answered search is never paid for again.
         readable_copies.record_search(job["record_key"])
@@ -3558,7 +3558,7 @@ def save_enrichment_attempt(
                 ownership_link = previous_official[23]
             if readable_copies.is_copy(description_update):
                 description_source = description_update.extraction_method   # whatever link is kept
-                if description_source == company_pages.COMPANY_SITE:
+                if description_source in (company_pages.COMPANY_SITE, other_copies.OTHER_SITE):
                     company_pages.save_link(connection, job["record_key"], description_update.final_url)
             if ownership_entry_id is not None:
                 # Re-check registry authority INSIDE the write transaction: an
@@ -4511,7 +4511,7 @@ def process_enrichment_job(
                 resolved_title=None, resolved_company=None, resolved_location=None)
 
     # The company's own page that could not be proven official, else a readable copy on Built In
-    # or Dice, for the description only. Its page is never a link of this job: only the text,
+    # Dice or another public page, for the description only. Its page is never a link of this job: only the text,
     # and where it came from, are kept.
     if (needs_description and not description_complete and not agency and not paused_hosts
             and search_outcome is not None and public_search_concluded(job, search_outcome)):

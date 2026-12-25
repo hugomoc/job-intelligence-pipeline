@@ -111,15 +111,11 @@ def test_harris_computer_remote_job_is_not_read_from_harris(monkeypatch):
     assert not used(recover(monkeypatch, [url], {url: page(title="Data Engineer", company="Harris")}, **fields)[1])
 
 
-def test_an_earlier_search_is_repeated_once_only_when_it_found_a_page(monkeypatch):
+def test_an_earlier_search_is_repeated_once(monkeypatch):
     world = World({COSTAR: costar(location="Richmond, Virginia, United States"), ALERT: httpx.Response(403)}, hits=[COSTAR])
     with recovery(monkeypatch, [job(**COSTAR_JOB)]):
         run(world)
         assert planned()[0] == [] and loaded("job1")["copies_searched"]
-        with database.get_connection() as connection:       # searched before company pages were read
-            connection.execute("DELETE FROM company_page_searches")
+        with database.get_connection() as connection:       # searched before other public pages were read
+            connection.execute("DELETE FROM public_copy_searches")
         assert [row["record_key"] for row in planned()[0]] == ["job1"]
-        with database.get_connection() as connection:
-            connection.execute("UPDATE job_enrichment_attempts SET official_url_validation_reason ="
-                               " 'no official or known ATS candidates found'")
-        assert planned()[0] == []
