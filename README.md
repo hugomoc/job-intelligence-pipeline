@@ -359,6 +359,9 @@ filters are scored. The others are kept in the "Filtered out" tab with one reaso
   only this step, whatever the checkbox says.
 - `ATS_SEARCH_FIRST_DAYS` (30) is how far back the first search of a site or a new role goes.
 - The descriptions step leaves the last 100 Tavily credits of the month to this search (`TAVILY_MONTHLY_CREDITS`).
+- Tavily also sends the text of the pages it finds. For sites without public JSON it is used instead of opening the
+  job page when the title, company and place match the company's own list, the description is full and nothing says
+  that the job is closed. The card then says "Description from Tavily, not verified".
 - Not searched, because the company name or text cannot be read reliably: UKG/UltiPro, SuccessFactors, Taleo,
   Avature, ADP and JobDiva.
 

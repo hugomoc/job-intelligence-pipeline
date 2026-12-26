@@ -109,7 +109,7 @@ def location_reason(listing, candidate) -> str:
     job = dict(title=listing.title, location=listing.location, description=listing.description or None,
                enrichment_status="enriched", official_url_status="MATCHED_UNVERIFIED",
                official_resolved_title=listing.title, official_resolved_location=listing.location,
-               description_source="matched_unverified_ats")
+               description_source=listing.text_from or "matched_unverified_ats")
     work = work_location.classify([work_location.evidence(job, candidate.residency)], candidate)
     if work.group not in ("elsewhere", "not_open"):
         return ""

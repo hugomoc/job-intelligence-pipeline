@@ -20,7 +20,7 @@ import xml.etree.ElementTree as ElementTree
 
 from bs4 import BeautifulSoup
 
-from src.ats_search.reader import FAILED, Reader, Unreadable
+from src.ats_search.reader import FAILED, MISSING, Reader, Unreadable
 from src.enrichment.ats.greenhouse import greenhouse_board_api_url, greenhouse_posting_url
 from src.enrichment.job_description import html_fragment_to_text
 
@@ -42,6 +42,15 @@ class Board:
         return self.site, self.tenant.casefold()
 
 
+_WITHHELD = re.compile(r"\W*(?:the\s+)?company(?:\s+name)?\s+(?:is\s+)?withheld\W*", re.I)
+
+
+def _company(value) -> str:
+    """The stated company, or "" when the posting only says that the name is withheld."""
+    name = _line(value)
+    return "" if _WITHHELD.fullmatch(name) else name
+
+
 @dataclass(frozen=True)
 class Listing:
     site: str
@@ -54,6 +63,11 @@ class Listing:
     description: str = ""       # "" when the list does not carry it
     posted: str = ""
     closed: bool = False
+    text_from: str = ""         # where a copied description comes from; "" for the posting's own text
+
+    def __post_init__(self):
+        if _WITHHELD.fullmatch(self.company):
+            object.__setattr__(self, "company", "")
 
     @property
     def key(self) -> str:
@@ -153,7 +167,7 @@ def _from_page(reader: Reader, listing: Listing, url: str | None = None) -> List
     company = result.resolved_company if result.resolved_company_source in (
         "jobposting_json_ld", "breezy_embedded_position") and not result.company_evidence_conflict else ""
     return replace(listing, title=_line(result.resolved_title) or listing.title,
-                   company=_line(company) or listing.company,
+                   company=_company(company) or listing.company,
                    location=_line(result.resolved_location) or listing.location,
                    description=result.description if result.status == "enriched" else listing.description)
 
@@ -206,19 +220,29 @@ def _greenhouse_job(tenant, item) -> Listing:
                    str(item.get("first_published") or item.get("updated_at") or "")[:10])
 
 
+def _greenhouse_json(reader, tenant, path=""):
+    """The board API's answer. An EU board is asked for at the main address first, then at the EU one.
+
+    A refusal or a limit at the main address is no reason to try the other."""
+    slug, region = _greenhouse_parts(tenant)
+    main, own = (greenhouse_board_api_url(slug, name).rsplit("/jobs", 1)[0] + path for name in ("standard", region))
+    try:
+        return reader.json("greenhouse", main)
+    except Unreadable as error:
+        if own == main or error.kind not in (MISSING, FAILED):
+            raise
+    return reader.json("greenhouse", own)
+
+
 def _greenhouse_list(reader, board, roles):
-    slug, region = _greenhouse_parts(board.tenant)
-    payload = _dict(reader.json("greenhouse", greenhouse_board_api_url(slug, region)))
+    payload = _dict(_greenhouse_json(reader, board.tenant, "/jobs?content=true"))
     return [_greenhouse_job(board.tenant, item) for item in _dicts(payload.get("jobs")) if item.get("id")], True
 
 
 def _greenhouse_read(reader, listing):
-    slug, region = _greenhouse_parts(listing.tenant)
-    base = greenhouse_board_api_url(slug, region).split("?")[0]
-    job = _greenhouse_job(listing.tenant, _dict(reader.json("greenhouse", f"{base}/{listing.posting_id}")))
+    job = _greenhouse_job(listing.tenant, _dict(_greenhouse_json(reader, listing.tenant, f"/jobs/{listing.posting_id}")))
     if not job.company:
-        board = _dict(reader.json("greenhouse", base.rsplit("/", 1)[0]))
-        job = replace(job, company=_line(board.get("name")))
+        job = replace(job, company=_line(_dict(_greenhouse_json(reader, listing.tenant)).get("name")))
     return job
 
 
@@ -522,9 +546,19 @@ def _icims_read(reader, listing):
 
 
 def _jazzhr_list(reader, board, roles):
+    """The title of this page names the company ("Data Ideology - Career Page"); a posting may withhold it."""
     url = f"https://{board.tenant}.applytojob.com/apply"
-    return [Listing("jazzhr", board.tenant, posting_id, address.split("?")[0], title)
-            for address, posting_id, title in _anchors(reader.text("jazzhr", url), url, _jazzhr_find)], True
+    page = reader.text("jazzhr", url)
+    soup = BeautifulSoup(page, "html.parser")
+    named = re.fullmatch(r"(.+?)\s*[-–—|]\s*Careers?\s+Page", _line(soup.title.get_text(" ")) if soup.title else "", re.I)
+    places = {}
+    for marker in soup.select("li.list-group-item .fa-map-marker"):
+        link = marker.find_parent("li", class_="list-group-item").find("a", href=True)
+        if posting := link and _jazzhr_find(urljoin(url, link["href"])):
+            places[posting[1]] = _line(marker.parent.get_text(" "))
+    return [Listing("jazzhr", board.tenant, posting_id, address.split("?")[0], title, named[1] if named else "",
+                    places.get(posting_id, ""))
+            for address, posting_id, title in _anchors(page, url, _jazzhr_find)], True
 
 
 def _bamboohr_list(reader, board, roles):
@@ -794,6 +828,9 @@ SITES = {site.key: site for site in (
     Site("teamtailor", "Teamtailor", ("teamtailor.com",), _teamtailor_find, _feed_then_page(_teamtailor_list), _teamtailor_list),
     Site("gem", "Gem", ("jobs.gem.com",), _gem_find, _feed_then_page(_gem_list), _gem_list),
 )}
+
+# Their postings have no public JSON, so the posting's own page is read.
+FROM_PAGE = frozenset(key for key, site in SITES.items() if site.read in (_from_page, _icims_read))
 
 # Not searched, because the company name or the text cannot be read reliably.
 LEFT_OUT = {

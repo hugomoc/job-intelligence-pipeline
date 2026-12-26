@@ -7,16 +7,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, timedelta
+import math
 import os
 
 from src.ats_search import boards as sites
 from src.ats_search.boards import Listing, Site
 from src.ats_search.settings import normalized
 from src.enrichment import search_credits
-from src.enrichment.public_search import PublicSearchError, serper_request, tavily_request
+from src.enrichment.public_search import PublicSearchError, serper_request, tavily_answer
 
 OVERLAP_DAYS = 1
 TAVILY_RESULTS = 20
+# The pages' own text comes with the results, at no extra credit.
+PAGE_TEXT = {"include_raw_content": "markdown", "max_age_hours": 24}
+PAGE_TEXT_OFF = ("Tavily reported more than 1 credit for a basic search, so page text was turned off for the rest of the run. "
+                 "Job pages were opened instead.")
 SERPER_MAX_PAGES = 50               # only a guard against a search that never ends
 MAX_FAILURES = 3                    # in a row; then a provider is left alone for this run
 KEYS = {"tavily": "TAVILY_API_KEY", "serper": "SERPER_API_KEY"}
@@ -73,6 +78,8 @@ class Providers:
     client: object
     out: dict[str, str] = field(default_factory=dict)          # provider -> why it is not asked any more
     failures: dict[str, int] = field(default_factory=dict)
+    texts: dict[str, tuple[str, str]] = field(default_factory=dict)    # posting -> (page title, markdown)
+    page_text: bool = True
 
     def __post_init__(self):
         for provider, key in KEYS.items():
@@ -103,10 +110,22 @@ class Providers:
         raise SearchFailed(found.values(), self.credits_gone)
 
     def _tavily(self, search, found) -> None:
-        rows = tavily_request(self.client, {
+        answer = tavily_answer(self.client, {
             "query": query(search), "max_results": TAVILY_RESULTS, "include_domains": list(search.site.domains),
-            "start_date": search.start.isoformat(), "end_date": search.end.isoformat()}, search_credits.BOARDS)
-        _collect(rows, "url", search.site, found)
+            "start_date": search.start.isoformat(), "end_date": search.end.isoformat(), "include_usage": True,
+            **(PAGE_TEXT if self.page_text else {})}, search_credits.BOARDS)
+        self._check_credits(answer.get("usage"))
+        _collect(answer["results"], "url", search.site, found)
+        for row in answer["results"]:
+            text = row.get("raw_content") if isinstance(row, dict) else None
+            if isinstance(text, str) and text.strip() and (listing := sites.named(row.get("url"))):
+                self.texts.setdefault(listing.key, (str(row.get("title") or ""), text))
+
+    def _check_credits(self, usage) -> None:
+        credits = usage.get("credits") if isinstance(usage, dict) else None
+        if isinstance(credits, (int, float)) and not isinstance(credits, bool) and 1 < credits < math.inf:
+            search_credits.count("tavily", search_credits.BOARDS, math.ceil(credits) - 1)     # one was counted before
+            self.page_text = False
 
     def _serper(self, search, found) -> None:
         dates = ",".join(("cdr:1", f"cd_min:{search.start:%m/%d/%Y}", f"cd_max:{search.end:%m/%d/%Y}"))

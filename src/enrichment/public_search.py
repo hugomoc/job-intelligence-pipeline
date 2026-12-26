@@ -256,6 +256,11 @@ def serper_search(query, client):
 
 
 def tavily_request(client, body, purpose=search_credits.DESCRIPTIONS) -> list:
+    """The results of one basic Tavily search."""
+    return tavily_answer(client, body, purpose)["results"]
+
+
+def tavily_answer(client, body, purpose) -> dict:
     """One basic Tavily search (=1 credit). The month's last credits are kept for the job board search."""
     key = os.environ.get("TAVILY_API_KEY", "").strip()
     if not key:
@@ -285,8 +290,8 @@ def tavily_request(client, body, purpose=search_credits.DESCRIPTIONS) -> list:
         category = "auth_configuration"
     elif response.status_code == 429:
         category = "rate_limit"
-    elif response.status_code >= 500 or 300 <= response.status_code < 400:
-        category = "transient_error"
+    elif response.status_code >= 500 or 300 <= response.status_code < 400 or response.status_code == 434:
+        category = "transient_error"        # 434: too busy now for a request that sets max_age_hours
     elif response.status_code >= 400:
         category = "auth_configuration"
     else:
@@ -307,7 +312,7 @@ def tavily_request(client, body, purpose=search_credits.DESCRIPTIONS) -> list:
     hits = payload["results"]
     if not hits:
         metric(client, "tavily", "no_result_searches")
-    return hits
+    return payload
 
 
 def tavily_search(query, client):

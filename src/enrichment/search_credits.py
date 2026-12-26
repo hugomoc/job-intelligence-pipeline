@@ -60,10 +60,10 @@ def available(provider: str, purpose: str) -> bool:
     return used("tavily") < monthly_limit() - kept
 
 
-def count(provider: str, purpose: str) -> None:
+def count(provider: str, purpose: str, credits: int = 1) -> None:
     saved, name = _saved(), f"{provider}_{purpose}"
     month = saved.setdefault(_month(), {})
-    month[name] = month.get(name, 0) + 1
+    month[name] = month.get(name, 0) + credits
     target = _path()
     with tempfile.NamedTemporaryFile("w", dir=target.parent, delete=False, encoding="utf-8") as file:
         json.dump(saved, file)

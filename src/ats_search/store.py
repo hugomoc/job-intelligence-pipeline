@@ -14,7 +14,7 @@ import hashlib
 
 from src import database
 from src.ats_search import boards as sites
-from src.ats_search import filters
+from src.ats_search import filters, page_text
 from src.ats_search.boards import Board, Listing
 from src.ats_search.settings import Settings, normalized
 
@@ -28,13 +28,14 @@ _COLUMNS = {
     "title": "VARCHAR", "company": "VARCHAR", "location": "VARCHAR", "description": "VARCHAR", "posted": "VARCHAR",
     "closed": "BOOLEAN", "place": "VARCHAR", "reason_kind": "VARCHAR", "reason": "VARCHAR", "kept": "BOOLEAN",
     "reads": "INTEGER", "listed_hash": "VARCHAR", "saved_hash": "VARCHAR", "record_key": "VARCHAR",
-    "first_seen": "TIMESTAMPTZ", "last_seen": "TIMESTAMPTZ",
+    "first_seen": "TIMESTAMPTZ", "last_seen": "TIMESTAMPTZ", "text_from": "VARCHAR",
 }
 
 
 def initialize(connection) -> None:
     columns = ", ".join(f"{name} {kind}" for name, kind in _COLUMNS.items())
     connection.execute(f"CREATE TABLE IF NOT EXISTS {JOBS} ({columns})")
+    connection.execute(f"ALTER TABLE {JOBS} ADD COLUMN IF NOT EXISTS text_from VARCHAR")
     connection.execute(f"""CREATE TABLE IF NOT EXISTS {BOARDS} (
         site VARCHAR, board_key VARCHAR, tenant VARCHAR, company VARCHAR, read_on DATE, complete BOOLEAN,
         PRIMARY KEY (site, board_key))""")
@@ -142,7 +143,7 @@ def new_row(listing: Listing, now) -> dict:
     return dict(posting_key=listing.key, site=listing.site, tenant=listing.tenant, posting_id=listing.posting_id,
                 url=listing.url, title="", company="", location="", description=None, posted="", closed=False, place="",
                 reason_kind="", reason="", kept=False, reads=0, listed_hash="", saved_hash=None, record_key=None,
-                first_seen=now, last_seen=now)
+                first_seen=now, last_seen=now, text_from="")
 
 
 def _take(row, listing: Listing, settings: Settings, candidate) -> None:
@@ -151,8 +152,9 @@ def _take(row, listing: Listing, settings: Settings, candidate) -> None:
                location=listing.location, posted=listing.posted or row["posted"], closed=listing.closed)
     fits = row["kept"] or filters.matches_role(row["title"], settings.list("roles"))
     row["description"] = (sites.plain(listing.description) if fits else "") or None
+    row["text_from"] = listing.text_from
     known = Listing(row["site"], row["tenant"], row["posting_id"], row["url"], row["title"], row["company"],
-                    row["location"], (row["description"] or "") if fits else "")
+                    row["location"], (row["description"] or "") if fits else "", text_from=listing.text_from)
     row["place"] = filters.location_reason(known, candidate)
 
 
@@ -179,6 +181,11 @@ def add_read(row, listing: Listing, settings: Settings, candidate) -> None:
         row.update(closed=True, title=row["title"] or listing.title, company=row["company"] or listing.company)
     else:
         _take(row, listing, settings, candidate)
+
+
+def add_page_text(row, listing: Listing, settings: Settings, candidate) -> None:
+    """The posting's text came with the search result (``page_text``); its page was not opened."""
+    _take(row, listing, settings, candidate)
 
 
 def complete(row) -> bool:
@@ -290,8 +297,19 @@ def _description_changed(old, new) -> bool:
     return description_hash(old) != description_hash(new)
 
 
-def _save_link(connection, record_key, row, now) -> None:
-    """The posting on the job board, as a matched copy: never proof of who owns the board (section 3 rules)."""
+def _keeps_own_text(connection, record_key, description, pasted, source) -> bool:
+    """Whether the saved description stays when the new one is only a copy: a pasted or full one does."""
+    from src import job_groups
+    from src.description_quality import assess_description_quality
+    return bool(description) and (bool(pasted) or source != page_text.SOURCE and assess_description_quality(description).full_jd
+                                  and record_key not in job_groups.withheld_descriptions(connection))
+
+
+def _save_link(connection, record_key, row, now, *, own_text=False) -> None:
+    """The posting on the job board, as a matched copy: never proof of who owns the board (section 3 rules).
+
+    ``own_text``: the job kept its description, so its source stays. A copied text (``text_from``) is
+    saved under its own name; the link then rests on the company's list alone."""
     from src.verified_posting_identity import description_hash
     status = connection.execute("SELECT official_url_status FROM job_enrichment_attempts WHERE record_key = ?",
                                 [record_key]).fetchone()
@@ -300,6 +318,9 @@ def _save_link(connection, record_key, row, now) -> None:
     if status and status[0] == "FOUND_VERIFIED":            # an employer's proven link is stronger
         connection.execute("UPDATE job_enrichment_attempts SET description_word_count = ?, description_hash = ? WHERE record_key = ?",
                            [words, digest, record_key])
+        if row["text_from"] and not own_text:
+            connection.execute("UPDATE job_enrichment_attempts SET description_source = ? WHERE record_key = ?",
+                               [row["text_from"], record_key])
         return
     source, = connection.execute("SELECT source FROM raw_jobs WHERE record_key = ?", [record_key]).fetchone()
     values = dict(
@@ -313,6 +334,11 @@ def _save_link(connection, record_key, row, now) -> None:
         official_resolved_location=row["location"], description_hash=digest, description_source="matched_unverified_ats",
         official_url_validation_reason="found on the job board; employer ownership of the board not independently established",
         verified_posting_key=None, verified_posting_key_source=None, verified_posting_key_trust=None)
+    if row["text_from"]:
+        values.update(http_status=None, identity_validation_reason="listed on the company's job board; its page was not opened",
+                      description_source=row["text_from"])
+    if own_text:
+        del values["description_source"]
     if status is None:
         connection.execute(f"INSERT INTO job_enrichment_attempts (record_key, {', '.join(values)}) VALUES (?{', ?' * len(values)})",
                            [record_key, *values.values()])
@@ -358,10 +384,12 @@ def _update_job(connection, record_key, copies, row, linked, now) -> bool:
             AND starts_with(coalesce(email_message_id, ''), '{_ORIGIN}')""", [row["company"], row["url"], record_key])
     pasted = connection.execute("SELECT count(*) FROM job_description_attachments WHERE record_key = ? AND status = ?",
                                 [record_key, STATUS_ACTIVE]).fetchone()[0]
-    link = connection.execute("SELECT final_url, official_job_url, official_url_status FROM job_enrichment_attempts WHERE record_key = ?",
+    link = connection.execute("""SELECT final_url, official_job_url, official_url_status, description_source
+                              FROM job_enrichment_attempts WHERE record_key = ?""",
                               [record_key]).fetchone()
     # A pasted description is replaced only by the very posting it was pasted for.
-    text = description if pasted and record_key not in linked else row["description"] or description
+    own_text = bool(row["text_from"]) and _keeps_own_text(connection, record_key, description, pasted, link and link[3])
+    text = description if own_text or pasted and record_key not in linked else row["description"] or description
     location_now = row["location"] or location
     has_link = bool(link) and (link[2] == "FOUND_VERIFIED" or link[2] == "MATCHED_UNVERIFIED" and link[0] == row["url"])
     if (title, location, description) == (row["title"], location_now, text) and has_link:
@@ -376,7 +404,7 @@ def _update_job(connection, record_key, copies, row, linked, now) -> bool:
             WHERE record_key = ?""", [row["title"], location_now, text, *_title_fields(row["title"], True), changed, now, record_key])
         if pasted and record_key in linked and text != description:
             supersede_attachment(connection, record_key)
-        _save_link(connection, record_key, dict(row, description=text), now)
+        _save_link(connection, record_key, dict(row, description=text), now, own_text=own_text)
         if changed:
             _retire_score(connection, copies)
         connection.execute("COMMIT")
@@ -498,6 +526,7 @@ def refilter(settings: Settings) -> Saved:
     with database.get_connection() as connection:
         if not exists(connection):
             return Saved()
+        initialize(connection)
         rows = load_rows(connection)
         save_rows(connection, judge(rows.values(), settings))
     return save_jobs([row for row in rows.values() if not row["record_key"]])
@@ -506,6 +535,7 @@ def refilter(settings: Settings) -> Saved:
 def keep(posting_key: str) -> Saved:
     """"Keep this one": the posting becomes a job whatever the filters say."""
     with database.get_connection() as connection:
+        initialize(connection)
         row = load_rows(connection).get(posting_key)
         if row is None:
             return Saved()

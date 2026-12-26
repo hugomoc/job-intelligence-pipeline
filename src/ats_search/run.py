@@ -12,12 +12,12 @@ from itertools import chain, zip_longest
 
 from src import database
 from src.ats_search import boards as sites
-from src.ats_search import filters, settings as saved_settings, store
+from src.ats_search import filters, page_text, settings as saved_settings, store
 from src.ats_search.boards import Board
 from src.ats_search.reader import BLOCKED, FAILED, MISSING, PAUSED, WHY, Reader, Unreadable
-from src.ats_search.search import NAMES, Providers, SearchFailed, due
+from src.ats_search.search import NAMES, PAGE_TEXT_OFF, Providers, SearchFailed, due
 from src.enrichment import search_credits
-from src.enrichment.host_pauses import RateLimitGuard
+from src.enrichment.host_pauses import RateLimitGuard, host_of
 from src.enrichment.job_description import create_http_client
 
 OFF = "Job board search was off"
@@ -76,6 +76,7 @@ class _Run:
         self.touched: set[str] = set()
         self.touched_boards: set[tuple] = set()
         self.boards_read = 0
+        self.texts: dict[str, tuple[str, str]] = {}                    # posting -> what Tavily sent with the result
         with database.get_connection() as connection:
             store.initialize(connection)
             self.rows, self.boards = store.load_rows(connection), store.saved_boards(connection)
@@ -210,13 +211,29 @@ class _Run:
             self.tell(f"Reading up to {len(waiting)} job pages")
         for index, row in enumerate(waiting, 1):
             self.fill_company(row)
-            if store.complete(row) or self.reader.stopped(row["site"]):
+            if store.complete(row) or self.reader.stopped(row["site"]) or self.use_page_text(row):
                 continue
             self.read_posting(row)
             if index % SAVE_EVERY == 0:
                 self.save()
                 self.tell(f"Read {index} of {len(waiting)} job pages")
         self.save()
+
+    def use_page_text(self, row) -> bool:
+        """Whether Tavily's text of this page passes every check, so that the page need not be opened."""
+        if row["posting_key"] not in self.texts or host_of(row["url"]) in self.reader.refused[row["site"]]:
+            return False
+        # Some lists name no company; then the text must name the one that another posting of this board states.
+        company = row["company"] or row["tenant"] and next(
+            (self.rows[key]["company"] for key in sorted(self.by_board[row["site"], row["tenant"].casefold()])
+             if self.rows[key]["company"]), "")
+        listing = page_text.read(row, company, *self.texts[row["posting_key"]])
+        if listing is None:
+            return False
+        store.add_page_text(row, listing, self.settings, self.candidate)
+        self.touched.add(row["posting_key"])
+        self.judge([row["posting_key"]])
+        return True
 
     def read_posting(self, row) -> None:
         from src.ats_search.boards import Listing
@@ -277,7 +294,10 @@ def run(*, resume_hash=None, again=False, enabled=None, guard=None, tell=lambda 
         guard.install(client)
         step = _Run(settings, Reader(client, guard), candidate_for_resume(resume_hash), today, tell)
         step.read_boards()
-        notes = step.search(Providers(client), due(roles, step.saved_dates, today, saved_settings.first_search_days(), again=again))
+        providers = Providers(client)
+        notes = step.search(providers, due(roles, step.saved_dates, today, saved_settings.first_search_days(), again=again))
+        notes += [] if providers.page_text else [PAGE_TEXT_OFF]
+        step.texts = providers.texts
         step.read_boards()                              # the companies the searches just found
         step.read_postings()
     tell("Comparing with the saved jobs")

@@ -75,6 +75,8 @@ class Web:
         self.pages = {}             # other address -> HTML
         self.status = {}            # host -> HTTP status
         self.serper_pages = None    # list of pages of links, for every site
+        self.markdown = {}          # link -> the page text Tavily has
+        self.credits = 1            # what Tavily says a search cost
         self.requests = []
 
     def __call__(self, request):
@@ -83,9 +85,12 @@ class Web:
         if host in self.status:
             return httpx.Response(self.status[host], json={"message": "no"})
         if host == TAVILY:
-            domains = json.loads(request.content)["include_domains"]
-            return httpx.Response(200, json={"results": [{"url": url, "title": "Wrong Company - wrong title", "content": "x"}
-                                                         for domain in domains for url in self.found.get(domain, ())]})
+            body = json.loads(request.content)
+            rows = [{"url": url, "title": "Wrong Company - wrong title", "content": "x"}
+                    for domain in body["include_domains"] for url in self.found.get(domain, ())]
+            if body["include_raw_content"]:
+                rows = [dict(row, raw_content=self.markdown.get(row["url"])) for row in rows]
+            return httpx.Response(200, json={"results": rows, "usage": {"credits": self.credits}})
         if host == SERPER:
             body = json.loads(request.content)
             pages = self.serper_pages if self.serper_pages is not None else [

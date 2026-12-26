@@ -57,7 +57,7 @@ from src.database import database_kept_open, locked_message, wait_for_lock
 from src.ui.job_copies import (LINK_WARNING, applied_note, closed_note, job_sources, matches_status, render_copies, render_repeats,
     render_waiting, split_jobs)
 from src.score_labels import TITLE_GAP
-from src.ats_search import nice_to_have
+from src.ats_search import nice_to_have, page_text
 from src.ats_search.boards import SITES as SEARCHED_SITES
 from src.ui import job_board_search
 from src.ui.job_links import select_job_open_target
@@ -672,6 +672,8 @@ def render_job_listing(job: dict, similar_role=None, select=None) -> None:
             notes.append("Your pasted description was replaced by a verified official description")
         elif copy_note := DESCRIPTION_NOTES.get(job.get("description_source")):
             notes.append(copy_note)
+        elif job.get("description_source") == page_text.SOURCE:
+            notes.append(page_text.NOTE)
         elif company_note := company_pages.card_note(job):
             notes.append(company_note)
         elif listing_note := jsearch_copies.card_note(job):
