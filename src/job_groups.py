@@ -633,9 +633,12 @@ def withheld_descriptions(connection) -> set[str]:
 
 
 def usable(connection, jobs) -> list[dict]:
-    """Rows that may be screened or scored: not on a description that may be another job's, nor a closed job."""
+    """Rows that may be screened or scored: not on a description that may be another job's, nor a closed job,
+    nor a job of the job board search that its filters leave out."""
     from src import closed_jobs
-    excluded = withheld_descriptions(connection) | closed_jobs.closed_records(connection)
+    from src.ats_search import store as board_search
+    excluded = (withheld_descriptions(connection) | closed_jobs.closed_records(connection)
+                | board_search.hidden_records(connection))
     unproven = unproven_records(connection)
     return [dict(job, link_unproven=job["record_key"] in unproven) for job in jobs if job["record_key"] not in excluded]
 

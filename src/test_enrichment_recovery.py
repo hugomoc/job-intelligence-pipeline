@@ -186,17 +186,17 @@ def test_actual_search_budget_counts_failed_fallback_and_cached_responses():
     calls = []
     def handle(request):
         calls.append(request.url.host)
-        if request.url.host == 'api.tavily.com':
-            return httpx.Response(432)
-        return httpx.Response(200, json={'organic': []})
+        if request.url.host == 'google.serper.dev':
+            return httpx.Response(402)
+        return httpx.Response(200, json={'results': []})
     with patch.dict(os.environ, {'TAVILY_API_KEY': 'offline', 'SERPER_API_KEY': 'offline', 'PUBLIC_SEARCH_PROVIDER': ''}), \
          httpx.Client(transport=httpx.MockTransport(handle)) as client:
         client.search_request_budget = SearchRequestBudget(2)
         circuit = resolver.PublicSearchCircuit()
         assert circuit.search(job(), client) == []
         assert len(calls) == client.search_request_budget.attempted == 2
-        assert circuit.state('tavily')['open']
-        assert circuit.search(job(), client) == []  # Successful Serper cache is free.
+        assert circuit.state('serper')['open']
+        assert circuit.search(job(), client) == []  # Successful Tavily cache is free.
         assert len(calls) == 2
         try:
             circuit.search(job('different', company_name='Another Co'), client)
@@ -221,7 +221,7 @@ def test_budget_blocks_fallback_after_failed_last_request():
         else:
             raise AssertionError('Fallback must not exceed budget')
         assert len(requests) == 1 and circuit.deferred == 1
-        assert not circuit.state('serper')['open']  # Budget exhaustion is not provider illness.
+        assert not circuit.state('tavily')['open']  # Budget exhaustion is not provider illness.
 
 
 def test_zero_search_budget_and_circuit_breaker_are_independent():

@@ -248,6 +248,13 @@ _DAYS = rf"(?P<{{0}}>\d|one|two|three|four|five)(?:\s*(?:-|–|to|or)\s*(?:\d|tw
 _OFFICE_DAYS = re.compile(
     rf"{_DAYS.format('a')}[^.\n]{{0,25}}?\b{_OFFICE_WORDS}|\b{_OFFICE_WORDS}[^.\n]{{0,30}}?{_DAYS.format('b')}", re.I)
 _REMOTE_DAYS = re.compile(rf"\b(?:remote(?:ly)?|work(?:ing)?\s+from\s+home|telework)\s+(?:for\s+|up\s+to\s+)?{_DAYS.format('a')}", re.I)
+# "Work from home" alone says that the job is remote (user decision, December 25, 2026), unless the sentence denies it,
+# limits it to some days or people, or speaks of a benefit. It never outweighs stated hybrid or on-site work.
+_FROM_HOME = re.compile(r"\bwork(?:ing)?[\s-]+from[\s-]+home\b", re.I)
+_FROM_HOME_DENIED = re.compile(r"\b(?:no|never|without|nor|neither|non|don't|doesn't|won't)\b[^,;]*$", re.I)
+_FROM_HOME_LIMITED = re.compile(
+    r"\b(?:occasional\w*|sometimes|periodic\w*|partial\w*|days|(?:a|one|per|each)\s+(?:day|week)|(?:mon|tues|wednes|thurs|fri)days?"
+    r"|may|might|could|if|when|where|depending|limited|ability|able|polic(?:y|ies)|benefits?|perks?|budget|needs|experience)\b|%", re.I)
 _OPTIONAL_DAYS = re.compile(r"\b(?:option\w*|encourage\w*|as\s+many|welcome|consider\w*\s+remote|remote\s+candidates)\b", re.I)
 _ON_SITE_ROLE = re.compile(
     rf"\bthis\s+is\s+an?\s+(?:[\w,-]+\s+){{0,3}}?(?:on[- ]?site|in[- ]office)(?:,?\s+[\w-]+){{0,2}}?\s+(?:role|position|job)\b"
@@ -299,6 +306,12 @@ def _day_count(match) -> int:
     return _NUMBER.get(value) or int(value)
 
 
+def _works_from_home(line, sentence) -> bool:
+    found = _FROM_HOME.search(sentence)
+    return bool(found and not _GENERAL.search(line) and not _WEAK.search(sentence)
+                and not _FROM_HOME_LIMITED.search(sentence) and not _FROM_HOME_DENIED.search(sentence[:found.start()]))
+
+
 def _read_description(text) -> TextFacts:
     other = _OTHER_JOBS.search(text, 300)
     text = re.sub(_US_DOTS, "US", text[:other.start()] if other else text)
@@ -328,6 +341,8 @@ def _read_description(text) -> TextFacts:
         days = _OFFICE_DAYS.search(line)
         if days and not _OPTIONAL_DAYS.search(line):
             modes.add(ON_SITE if _day_count(days) >= 5 else HYBRID)
+    if not modes and any(_works_from_home(line, part) for line in lines for part in _sentences(line)):
+        modes.add(REMOTE)
     countries = set(posting_location_statement(kept)) | (strong or set())
     preferred = set()
     for line in lines:

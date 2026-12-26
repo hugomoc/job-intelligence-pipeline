@@ -5,6 +5,7 @@ import os
 import re
 import time
 import httpx
+from src.enrichment import search_credits
 from src.enrichment.retrieval_policy import protected_alert_url
 
 SERPER_URL = "https://google.serper.dev/search"
@@ -69,13 +70,13 @@ class SearchResponse:
 
 
 def available_providers():
-    """Tavily first, Serper only as fallback; no automatic DDG scraping."""
+    """Serper first, Tavily only as fallback (user decision, December 25, 2026); no automatic DDG scraping."""
     if os.environ.get("PUBLIC_SEARCH_PROVIDER", "").strip().lower() == "duckduckgo":
         # Explicit legacy diagnostic opt-in only; never automatic.
         return ("duckduckgo",)
     return tuple(
         provider for provider, name in (
-            ("tavily", "TAVILY_API_KEY"), ("serper", "SERPER_API_KEY")
+            ("serper", "SERPER_API_KEY"), ("tavily", "TAVILY_API_KEY")
         ) if os.environ.get(name, "").strip()
     )
 
@@ -192,23 +193,20 @@ def _resolve_goto_links(client, key, payload) -> list:
     return payload["organic"]
 
 
-def serper_search(query, client):
+def serper_request(client, body, purpose=search_credits.DESCRIPTIONS) -> list:
+    """One Serper search: its organic results, goto links resolved where Serper can."""
     key = os.environ.get("SERPER_API_KEY", "").strip()
     if not key:
         metric(client, "serper", "auth_configuration")
         raise PublicSearchError("serper", "auth_configuration")
-    prior = cached_response(client, "serper", query)
-    if prior is not None:
-        # Served from this run's cache: no provider request, no budget charge.
-        metric(client, "serper", "cache_hits")
-        return prior
     reserve_search_request(client, "serper")
     metric(client, "serper", "search_requests")
+    search_credits.count("serper", purpose)
     try:
         # Request-scoped header; never set it on the shared ATS/source client.
         # Disable redirects so credentials cannot travel to another host.
         response = client.post(SERPER_URL, headers={"X-API-KEY": key},
-                               json={"q": query, "num": 10}, follow_redirects=False)
+                               json=body, follow_redirects=False)
     except httpx.RequestError:
         metric(client, "serper", "transient_error")
         raise PublicSearchError("serper", "transient_error") from None
@@ -240,33 +238,46 @@ def serper_search(query, client):
     if _goto_count(organic):
         organic = _resolve_goto_links(client, key, payload)
         metric(client, "serper", "goto_links_dropped", _goto_count(organic))
-    output = _search_hits(organic, "link")
+    return organic
+
+
+def serper_search(query, client):
+    if not os.environ.get("SERPER_API_KEY", "").strip():
+        metric(client, "serper", "auth_configuration")
+        raise PublicSearchError("serper", "auth_configuration")
+    prior = cached_response(client, "serper", query)
+    if prior is not None:
+        # Served from this run's cache: no provider request, no budget charge.
+        metric(client, "serper", "cache_hits")
+        return prior
+    output = _search_hits(serper_request(client, {"q": query, "num": 10}), "link")
     save_cached_response(client, "serper", query, output)
     return output
 
-def tavily_search(query, client):
-    """One basic Tavily search (=1 credit); discovery URLs only."""
+
+def tavily_request(client, body, purpose=search_credits.DESCRIPTIONS) -> list:
+    """The results of one basic Tavily search."""
+    return tavily_answer(client, body, purpose)["results"]
+
+
+def tavily_answer(client, body, purpose) -> dict:
+    """One basic Tavily search (=1 credit). The month's last credits are kept for the job board search."""
     key = os.environ.get("TAVILY_API_KEY", "").strip()
     if not key:
         metric(client, "tavily", "auth_configuration")
         raise PublicSearchError("tavily", "auth_configuration")
-    prior = cached_response(client, "tavily", query)
-    if prior is not None:
-        # Served from this run's cache: no provider request, no budget charge.
-        metric(client, "tavily", "cache_hits")
-        return prior
+    if not search_credits.available("tavily", purpose):
+        metric(client, "tavily", "quota_exhausted")
+        raise PublicSearchError("tavily", "quota_exhausted")
     reserve_search_request(client, "tavily")
     metric(client, "tavily", "search_requests")
+    search_credits.count("tavily", purpose)
     try:
         response = client.post(
             TAVILY_URL,
             headers={"Authorization": f"Bearer {key}"},
-            json={
-                "query": query, "search_depth": "basic",
-                "max_results": 10, "topic": "general",
-                "include_answer": False, "include_raw_content": False,
-                "auto_parameters": False,
-            },
+            json={"search_depth": "basic", "topic": "general", "include_answer": False,
+                  "include_raw_content": False, "auto_parameters": False, **body},
             follow_redirects=False,
         )
     except httpx.RequestError:
@@ -279,8 +290,8 @@ def tavily_search(query, client):
         category = "auth_configuration"
     elif response.status_code == 429:
         category = "rate_limit"
-    elif response.status_code >= 500 or 300 <= response.status_code < 400:
-        category = "transient_error"
+    elif response.status_code >= 500 or 300 <= response.status_code < 400 or response.status_code == 434:
+        category = "transient_error"        # 434: Tavily is too busy now
     elif response.status_code >= 400:
         category = "auth_configuration"
     else:
@@ -301,6 +312,19 @@ def tavily_search(query, client):
     hits = payload["results"]
     if not hits:
         metric(client, "tavily", "no_result_searches")
-    output = _search_hits(hits, "url")
+    return payload
+
+
+def tavily_search(query, client):
+    """One basic Tavily search (=1 credit); discovery URLs only."""
+    if not os.environ.get("TAVILY_API_KEY", "").strip():
+        metric(client, "tavily", "auth_configuration")
+        raise PublicSearchError("tavily", "auth_configuration")
+    prior = cached_response(client, "tavily", query)
+    if prior is not None:
+        # Served from this run's cache: no provider request, no budget charge.
+        metric(client, "tavily", "cache_hits")
+        return prior
+    output = _search_hits(tavily_request(client, {"query": query, "max_results": 10}), "url")
     save_cached_response(client, "tavily", query, output)
     return output

@@ -11,6 +11,7 @@ _FILTERS = {
     "candidate_has_completed": False,
     "automatic_status_is_new": True,
     "description_attachment_active": False,
+    "found_by_board_search": False,
 }
 
 

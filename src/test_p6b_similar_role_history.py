@@ -614,7 +614,8 @@ def test_view_preserves_p5_and_pipeline_data_on_a_qualifying_card(isolated_db, j
     assert shown_keys(1) == pending and set(pending) <= set(expected_keys)
     card = card_for(app, "current")
     assert 'aria-label="AI fit 91%"' in next(iter(card.get("html"))).proto.body
-    assert [tab.label for tab in app.tabs] == ["Jobs", "Waiting for description", "Repeats", "Pending Verification", "Operations"]
+    assert [tab.label for tab in app.tabs] == ["Jobs", "Waiting for description", "Repeats", "Pending Verification",
+                                               "Job board search", "Filtered out", "Operations"]
     assert [expander.label for expander in card.expander] == [
         "Scoring details", "Enrichment details", "Advanced actions",
     ]
