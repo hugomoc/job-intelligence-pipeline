@@ -119,10 +119,11 @@ def test_work_from_home(sentence, modes):
 
 # --- 3. Tavily's page text -------------------------------------------------------------------------
 
-def test_the_request_asks_for_fresh_page_text_and_its_cost(world):  # noqa: F811
+def test_the_request_asks_for_page_text_and_its_cost(world):  # noqa: F811
     world.run()
     for body in world.web.searches():
-        assert (body["include_raw_content"], body["max_age_hours"], body["include_usage"]) == ("markdown", 24, True)
+        assert (body["include_raw_content"], body["include_usage"]) == ("markdown", True)
+        assert "max_age_hours" not in body              # Tavily's own default
         assert body["search_depth"] == "basic"
 
 
@@ -209,7 +210,7 @@ def test_more_than_one_credit_turns_page_text_off_and_the_summary_says_so(world)
     report = world.run()
     bodies = world.web.searches()
     assert bodies[0]["include_raw_content"] == "markdown" and len(bodies) > 1
-    assert all(body["include_raw_content"] is False and "max_age_hours" not in body for body in bodies[1:])
+    assert all(body["include_raw_content"] is False for body in bodies[1:])
     assert any("page text was turned off" in line for line in report.lines)
     assert report.credits["tavily"] == 2 * len(bodies) == search_credits.used("tavily") and opened(world) == 1
 

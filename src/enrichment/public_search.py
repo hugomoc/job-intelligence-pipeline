@@ -291,7 +291,7 @@ def tavily_answer(client, body, purpose) -> dict:
     elif response.status_code == 429:
         category = "rate_limit"
     elif response.status_code >= 500 or 300 <= response.status_code < 400 or response.status_code == 434:
-        category = "transient_error"        # 434: too busy now for a request that sets max_age_hours
+        category = "transient_error"        # 434: Tavily is too busy now
     elif response.status_code >= 400:
         category = "auth_configuration"
     else:

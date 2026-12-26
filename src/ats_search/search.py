@@ -19,7 +19,7 @@ from src.enrichment.public_search import PublicSearchError, serper_request, tavi
 OVERLAP_DAYS = 1
 TAVILY_RESULTS = 20
 # The pages' own text comes with the results, at no extra credit.
-PAGE_TEXT = {"include_raw_content": "markdown", "max_age_hours": 24}
+PAGE_TEXT = {"include_raw_content": "markdown"}
 PAGE_TEXT_OFF = ("Tavily reported more than 1 credit for a basic search, so page text was turned off for the rest of the run. "
                  "Job pages were opened instead.")
 SERPER_MAX_PAGES = 50               # only a guard against a search that never ends
