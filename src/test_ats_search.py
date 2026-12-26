@@ -745,5 +745,12 @@ def test_the_summary_is_saved_with_every_site_and_no_job(world):
     assert "Acme" not in json.dumps(saved) and "engineer" not in json.dumps(saved).casefold()
 
 
+def test_the_credit_count_creates_the_database_folder_when_it_is_missing(tmp_path, monkeypatch):
+    from src import database
+    monkeypatch.setattr(database, "DATABASE_PATH", tmp_path / "not there yet" / "jobs.duckdb")
+    search_credits.count("tavily", search_credits.DESCRIPTIONS)
+    assert search_credits.used("tavily") == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))

@@ -65,6 +65,7 @@ def count(provider: str, purpose: str, credits: int = 1) -> None:
     month = saved.setdefault(_month(), {})
     month[name] = month.get(name, 0) + credits
     target = _path()
+    target.parent.mkdir(parents=True, exist_ok=True)       # as the database itself does
     with tempfile.NamedTemporaryFile("w", dir=target.parent, delete=False, encoding="utf-8") as file:
         json.dump(saved, file)
     os.replace(file.name, target)
