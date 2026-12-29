@@ -454,6 +454,10 @@ ATS_COMPANY_EVIDENCE_SOURCES = frozenset({
     'jobposting_json_ld',          # ATS-hosted JobPosting.hiringOrganization
     'greenhouse_remix_jobPost',    # Greenhouse page data bound to the posting URL
     'greenhouse_job_board_api',    # Greenhouse Job Board API detail
+    # The job site's own data for the exact posting (J-08; src/enrichment/ats/board_postings.py).
+    'oracle_requisition_api',      # Oracle Recruiting Cloud requisition detail: LegalEmployer
+    'bamboohr_careers_api',        # BambooHR account's careers data
+    'gem_job_board_api',           # Gem job board API: company_name
 })
 
 
@@ -521,6 +525,11 @@ def recruitment_scope(url):
     if host.endswith('.breezy.hr'):
         return ('breezy', host)
     provider = ats_type_for_url(text)
+    from src.enrichment.official_job_resolver import BOARD_READER_SITES
+    if provider in BOARD_READER_SITES:
+        # The company's account as the site's address names it; "" when it names none (Paylocity).
+        from src.enrichment.ats.board_postings import account
+        return (provider, account(text))
     if provider == 'greenhouse':
         if host.startswith('boards-api') and len(segments) >= 3 and segments[:2] == ['v1', 'boards']:
             return ('greenhouse', segments[2].casefold())

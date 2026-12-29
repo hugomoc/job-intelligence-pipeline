@@ -254,7 +254,19 @@ KNOWN_ATS_DOMAINS = {
     "avature.net": "avature",
     "careerplug.com": "careerplug",
     "careers-page.com": "manatal",
+    # Read with the job board search's readers (src/ats_search/boards.py; J-08, December 29, 2026).
+    # Postings only (src/enrichment/ats/board_postings.py); a job list or careers home never counts.
+    "oraclecloud.com": "oracle",
+    "recruiting.paylocity.com": "paylocity",
+    "jobs.dayforcehcm.com": "dayforce",
+    "bamboohr.com": "bamboohr",
+    "jobs.jobvite.com": "jobvite",
+    "eightfold.ai": "eightfold",
+    "teamtailor.com": "teamtailor",
+    "jobs.gem.com": "gem",
 }
+# The sites above that boards.py reads. Job grouping keeps their exact-link identity, as before.
+BOARD_READER_SITES = frozenset({"oracle", "paylocity", "dayforce", "bamboohr", "jobvite", "eightfold", "teamtailor", "gem"})
 
 CAREER_PATH_WORDS = {
     "career",
@@ -508,6 +520,9 @@ def looks_like_individual_posting_url(url: str) -> bool:
     if ats in {'pinpoint', 'rippling'}:
         from src.verified_posting_identity import hosted_tenant_posting_scope
         return hosted_tenant_posting_scope(url) is not None
+    if ats in BOARD_READER_SITES:
+        from src.enrichment.ats.board_postings import posting_scope
+        return posting_scope(url) is not None
     if ats in {'workable', 'jazzhr', 'avature', 'careerplug', 'manatal'}:
         from src.verified_posting_identity import additive_ats_posting_scope
         return additive_ats_posting_scope(url) is not None
@@ -925,6 +940,11 @@ def fetch_candidate_description(
     listed = careerplug_posting(candidate.url, client)
     if listed is not None:
         return _with(listed, browser_fallback="not needed (posting read from the company's job list)")
+    # Oracle, BambooHR, Teamtailor and Gem postings are read by the job site's own reader (J-08).
+    from src.enrichment.ats.board_postings import fetch_posting as job_site_posting
+    listed = job_site_posting(candidate.url, client)
+    if listed is not None:
+        return _with(listed, browser_fallback="not needed (posting read from the job site's data)")
     result = fetch_job_description(
         candidate.url, client, timeout_seconds=CANDIDATE_HTTP_TIMEOUT_SECONDS
     )
