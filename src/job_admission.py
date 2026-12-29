@@ -51,6 +51,7 @@ CORE_SKILL_SIGNALS: tuple[SpecializationSignal, ...] = (
     SpecializationSignal("Looker", (r"\blooker\b",), (r"\blooker\b",), False),
 )
 
+AI_GAP = "Machine Learning"
 CRITICAL_SPECIALIZATION_SIGNALS: tuple[SpecializationSignal, ...] = (
     SpecializationSignal("Databricks", (r"\bdatabricks\b",), (r"\bdatabricks\b",)),
     SpecializationSignal("SAP", (r"\bsap\b|\babap\b",), (r"\bsap\b|\babap\b",)),
@@ -60,7 +61,7 @@ CRITICAL_SPECIALIZATION_SIGNALS: tuple[SpecializationSignal, ...] = (
     SpecializationSignal("Palantir Foundry", (r"\bpalantir\b|\bfoundry\b",), (r"\bpalantir\b|\bfoundry\b",)),
     SpecializationSignal("Adobe Experience Platform", (r"\badobe experience platform\b|\baep\b|\brtcdp\b",), (r"\badobe experience platform\b|\baep\b|\brtcdp\b",)),
     SpecializationSignal("Forward Deployed", (r"\bforward deployed\b",), (r"\bforward deployed\b|\bcustomer implementation\b|\bclient implementation\b|\bsolutions consulting\b|\bprofessional services\b",)),
-    SpecializationSignal("Machine Learning", (r"\b(machine learning|ml|ai)\b",), (r"\b(machine learning|ml|ai|artificial intelligence)\b",)),
+    SpecializationSignal(AI_GAP, (r"\b(machine learning|ml|ai)\b",), (r"\b(machine learning|ml|ai|artificial intelligence)\b",)),
 )
 
 RESPONSIBILITY_PATTERNS: tuple[tuple[str, str], ...] = (
@@ -86,6 +87,8 @@ STAFF_SCOPE_PATTERNS: tuple[tuple[str, str], ...] = (
     ("mentoring senior engineers", r"\bmentor(?:ed|ing)?\b.{0,80}\bsenior engineers?\b"),
 )
 
+# Where ``critical_skill_gaps`` looks for what a title asks for. That list is the one rule for title
+# gaps: the queues, the Jobs page and the score all read it from ``evaluate_job_admission``.
 PRODUCTION_RESUME_FIELDS = (
     "target_roles",
     "current_or_recent_titles",
@@ -230,6 +233,7 @@ class PreparedResumeAdmissionSignals:
     project_resume_text: str
     resume_staff_scope_signals: tuple[str, ...]
     profile_key: str = ""           # the whole profile, by digest
+    ai_in_production: bool = False
 
 
 def prepare_resume_admission_signals(
@@ -248,6 +252,8 @@ def prepare_resume_admission_signals(
         profile_key=digest(json.dumps(
             resume_profile.model_dump() if hasattr(resume_profile, "model_dump") else resume_profile,
             sort_keys=True, default=repr)),
+        ai_in_production=bool(re.search(r"\b(production|deployed)\b", resume_profile_fields_to_text(
+            resume_profile, ("ai_ml_experience",)))),
     )
 
 
@@ -322,6 +328,12 @@ def _evaluate_job_admission(
         if signal.critical
         and not signal_present_in_resume(signal, production_resume_text)
     ]
+
+    # PRODUCTION_RESUME_FIELDS has no AI section. Work in production there is evidence for an AI title.
+    shown_by_ai_work = signals.ai_in_production and AI_GAP in critical_gaps
+    if shown_by_ai_work:
+        critical_gaps.remove(AI_GAP)
+        matched_specializations.append(AI_GAP)
 
     title_core_matches = [
         signal.label
@@ -474,7 +486,7 @@ def _evaluate_job_admission(
         or responsibility_matches
     )
 
-    if evidence_count >= 2 and has_concrete_fit_signal:
+    if shown_by_ai_work or (evidence_count >= 2 and has_concrete_fit_signal):
         return JobAdmissionEvaluation(
             role_family_match=family_match,
             specialization_match=specialization_match,

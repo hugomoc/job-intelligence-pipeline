@@ -180,6 +180,7 @@ class ScoringBacklogStatus:
     cached_scores: int
     unscored_candidates: int
     candidate_posting_keys: tuple[str, ...] | None = None
+    far_from_home: int = 0              # would be scored if the user would relocate
 
 
 class DailyWorkflowError(Exception):
@@ -431,6 +432,7 @@ def run_description_enrichment(
         run_summary = RunSummary(
             run_id=getattr(run, "id", None), selected=len(jobs), search_limit=budget.maximum, guard=guard,
             kind="posting_check" if actionability_only else "recent_hidden" if recent_hidden_days is not None else "daily")
+        run_summary.add_far_from_home("searches", queue_summary.get("far_from_home", 0))
         client = None
         try:
             with create_http_client() as client:
@@ -508,6 +510,7 @@ def run_description_enrichment(
             from src.enrichment import jsearch_copies
             if listings := jsearch_copies.run(resume_hash=resume_hash):
                 run_summary.add_google_listings(listings)
+                run_summary.add_far_from_home("google_listings", listings.get("far_from_home", 0))
                 log_lines.append(jsearch_copies.line(listings))
                 descriptions_updated += listings["accepted"]
 
@@ -740,10 +743,10 @@ def run_unscored_job_backlog(
             )
         scoring_attempts = summary.scores_saved + summary.jobs_failed
         try:
-            remaining = load_scoring_backlog_status(
-                resume_hash, minimum_rule_score, record_keys=scope).unscored_candidates
+            backlog = load_scoring_backlog_status(resume_hash, minimum_rule_score, record_keys=scope)
+            remaining, far = backlog.unscored_candidates, backlog.far_from_home
         except Exception as error:  # Reporting only; never fails a completed run.
-            remaining = None
+            remaining, far = None, None
             print(f"Remaining backlog count unavailable: {type(error).__name__}")
         screening_attempts = getattr(summary, "screening_attempts", 0)
         screening_saved = getattr(summary, "screening_decisions_saved", 0)
@@ -754,6 +757,10 @@ def run_unscored_job_backlog(
             f"{summary.jobs_failed}, skipped {getattr(summary, 'jobs_skipped', 0)}); "
             f"remaining eligible unscored: {'unknown' if remaining is None else remaining}",
         )
+        if far is not None:
+            outcome_lines += (f"Not scored because they are far from home: {far}",)
+            if (summary_file := getattr(enrichment_summary, "run_summary", None)) is not None:
+                summary_file.add_far_from_home("scoring", far)
         if limit_mode == "all_unscored" and remaining:
             outcome_lines += (f"Stopped at the all-unscored cap of {cap}; {remaining} eligible "
                               "jobs remain for a later run. The backlog is not fully drained.",)
@@ -910,8 +917,9 @@ def load_scoring_backlog_status(
     # The existing count helper ultimately counts this exact list. Keep its
     # scope membership so NEW→Applied/Removed can update the session count
     # without rebuilding candidates on every status interaction.
+    skipped = {}
     candidates = load_candidate_jobs(
-        resume_hash=selected_resume_hash, model_name=model_name, limit=100000,
+        skipped=skipped, resume_hash=selected_resume_hash, model_name=model_name, limit=100000,
         minimum_rule_score=minimum_rule_score, prompt_version=MATCHER_PROMPT_VERSION,
         reuse_any_model=True,
         **({"record_keys": record_keys} if record_keys is not None else {}),
@@ -926,4 +934,5 @@ def load_scoring_backlog_status(
         ),
         unscored_candidates=len(candidates),
         candidate_posting_keys=tuple(job['exact_posting_key'] for job in candidates),
+        far_from_home=skipped.get("far_from_home", 0),
     )

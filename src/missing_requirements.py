@@ -198,7 +198,8 @@ def _score(job) -> float:
 
 
 def unchecked(cards: list[dict[str, Any]], record_keys=None) -> list[dict[str, Any]]:
-    """The open jobs to ask about, in page order: 75 or more, full description, no saved answer.
+    """The open jobs to ask about, in page order: 75 or more, full description, no saved answer, and
+    a title that asks for nothing the resume does not show (its score can be older than that rule).
 
     ``cards`` is the Jobs page's list, one row per job. ``record_keys`` keeps only the jobs with
     one of these records among their copies.
@@ -210,6 +211,7 @@ def unchecked(cards: list[dict[str, Any]], record_keys=None) -> list[dict[str, A
         if (digest and digest not in found and _score(job) >= REVIEW_MIN_SCORE
                 and job.get("missing_requirements") is None and job.get("description_state") == "FULL_JD"
                 and (job.get("application_status") or "new") == "new" and not is_closed(job)
+                and not job.get("critical_skill_gaps")
                 and (wanted is None or wanted & {copy["record_key"] for copy in (job, *job.get("job_copies", ()))})):
             found[digest] = job
     return list(found.values())

@@ -1635,8 +1635,8 @@ def apply_admission_gate(
 
     ``include_low_priority`` keeps soft/uncertain target-lane jobs visible. A title that asks for
     something the resume does not show (Databricks, Power BI, Principal) is kept only with
-    ``keep_title_gaps``: the Jobs page shows such a job in Low fit, and scoring gives it a low
-    score (user decision, December 24, 2026). The description queue still leaves it out.
+    ``keep_title_gaps``: the Jobs page shows such a job in Low fit as SKIP. The description queue and,
+    since December 29, 2026 (user decision), the scoring queue leave it out.
     """
     resume_profile = load_resume_profile_payload(resume_hash, snapshot=snapshot)
 
@@ -1902,6 +1902,29 @@ def _admitted_by_description(jobs, admitted):
             or job.get("application_status") in ("applied", "removed")]
 
 
+# The Jobs page's row for a posting that was stored more than once, and the attempt shown with it.
+# ``job_locations`` reads the same rows, so the page and the queues never disagree about a job.
+ONE_ROW_PER_POSTING = """QUALIFY ROW_NUMBER() OVER (
+                    PARTITION BY posting_status_key,
+                        CASE WHEN application_status_conflict
+                                  AND application_status_record_key = record_key
+                             THEN record_key END
+                    ORDER BY
+                        CASE
+                            WHEN description IS NOT NULL
+                             AND TRIM(description) <> ''
+                            THEN 1
+                            ELSE 0
+                        END DESC,
+                        description_updated_at DESC NULLS LAST,
+                        discovered_at DESC NULLS LAST,
+                        record_key
+                ) = 1"""
+BEST_ATTEMPT_FIRST = """case when attempts.status = 'enriched' then 1 else 0 end desc,
+                            attempts.last_attempted_at desc nulls last,
+                            attempts.record_key"""
+
+
 def load_all_jobs(
     resume_hash: str | None = None,
     for_session_snapshot: bool = False,
@@ -1950,22 +1973,7 @@ def load_all_jobs(
                 SELECT *, min(discovered_at) OVER (PARTITION BY posting_status_key)
                     AS first_discovered_at
                 FROM raw_jobs_with_identity
-                QUALIFY ROW_NUMBER() OVER (
-                    PARTITION BY posting_status_key,
-                        CASE WHEN application_status_conflict
-                                  AND application_status_record_key = record_key
-                             THEN record_key END
-                    ORDER BY
-                        CASE
-                            WHEN description IS NOT NULL
-                             AND TRIM(description) <> ''
-                            THEN 1
-                            ELSE 0
-                        END DESC,
-                        description_updated_at DESC NULLS LAST,
-                        discovered_at DESC NULLS LAST,
-                        record_key
-                ) = 1
+                {one_row_per_posting}
             ),
 
             best_matches AS (
@@ -2025,13 +2033,7 @@ def load_all_jobs(
                     last_attempted_at AS enrichment_attempted_at,
                     row_number() over (
                         partition by enriched_jobs.posting_status_key
-                        order by
-                            case
-                                when status = 'enriched' then 1
-                                else 0
-                            end desc,
-                            last_attempted_at desc nulls last,
-                            attempts.record_key
+                        order by {best_attempt_first}
                     ) as enrichment_rank
                 FROM job_enrichment_attempts
                     AS attempts
@@ -2315,6 +2317,7 @@ def load_all_jobs(
             """.format(
                 excluded_job_sources=EXCLUDED_JOB_SOURCES_SQL,
                 row_key=job_groups.row_key_sql(connection, "raw_jobs.record_key", "posting_associations.local_key"),
+                one_row_per_posting=ONE_ROW_PER_POSTING, best_attempt_first=BEST_ATTEMPT_FIRST,
                 application_job_fields="".join(f"application.{field}, " for field in job_fields),
                 job_fields="".join(f"jobs.{field}, " for field in job_fields),
             ),
@@ -2486,55 +2489,110 @@ def _attach_work_location(jobs, candidate, candidate_residency):
                                         candidate.country))
 
 
-def location_order(connection, record_keys, resume_hash) -> dict:
-    """{record key: sort key} for a list of jobs to score: location group, AI score, newest.
+@dataclass(frozen=True)
+class JobLocation:
+    order: tuple                # location group, AI score, newest
+    far_from_home: bool
 
-    Every copy of each job is read together, as on the Jobs page. A copy with an unproven link
-    or another job's description adds nothing (see ``work_location.evidence``).
+
+def job_locations(connection, record_keys, resume_hash) -> dict[str, JobLocation]:
+    """{record key: where its job is}, for the search and scoring queues, in one query.
+
+    Every copy of each job is read together from the Jobs page's own rows, so a queue never skips a
+    job that the page shows, or the other way round. Nothing is saved: each run decides again, and a
+    new copy that offers remote brings a job back. A record with no row on the page is never far.
     """
     from src import job_groups, work_location
+    from src.ats_search.store import hidden_records
     if not record_keys:
         return {}
-    grouped = job_groups.active(connection)
     has_attempts = _has_enrichment_attempts(connection)
+    _register_posting_associations(connection, has_attempts=has_attempts)
+    _register_effective_application_status(connection)
+    grouped = job_groups.active(connection)
     known = {name for name, in connection.execute("""
         SELECT column_name FROM information_schema.columns
         WHERE table_schema = 'main' AND table_name = 'job_enrichment_attempts'""").fetchall()} if has_attempts else set()
-
-    def attempt(column, name=None):
-        return (f"e.{column}" if column in known else "NULL") + f" AS {name or column}"
-
-    copies_sql = """
-        SELECT DISTINCT g.record_key, g.job_group AS job, g.link_unproven, g.description_withheld
-        FROM job_groups g WHERE g.job_group IN (SELECT job_group FROM job_groups JOIN wanted USING(record_key))
-        UNION SELECT record_key, record_key, false, false FROM wanted
-        WHERE record_key NOT IN (SELECT record_key FROM job_groups)""" if grouped else """
-        SELECT record_key, record_key AS job, false AS link_unproven, false AS description_withheld FROM wanted"""
-    attempts_join = "LEFT JOIN job_enrichment_attempts e USING(record_key)" if has_attempts else ""
-    cursor = connection.execute(f"""
-        WITH wanted AS (SELECT unnest(?::VARCHAR[]) AS record_key), copies AS ({copies_sql})
-        SELECT r.record_key, c.job, c.link_unproven, c.description_withheld, r.title, r.location, r.description,
-               r.discovered_at, {attempt("status", "enrichment_status")}, {attempt("official_url_status")},
-               {attempt("official_resolved_title")}, {attempt("official_resolved_location")},
-               {attempt("resolved_candidate_location")}, {attempt("description_source")}
-        FROM copies c JOIN raw_jobs r USING(record_key)
-        {attempts_join}
+    attempts = ", ".join((f"attempts.{column}" if column in known else "NULL") + f" AS {name}" for column, name in (
+        ("status", "enrichment_status"), ("official_url_status", "official_url_status"),
+        ("official_resolved_title", "official_resolved_title"),
+        ("official_resolved_location", "official_resolved_location"),
+        ("resolved_candidate_location", "resolved_candidate_location"), ("description_source", "description_source")))
+    copy_fields = ("application.job_card, application.link_unproven, application.description_withheld" if grouped else
+                   "NULL AS job_card, false AS link_unproven, false AS description_withheld")
+    columns, rows = fetch_rows(connection, f"""
+        WITH records AS (
+            SELECT raw_jobs.record_key, title, location, description, description_updated_at, discovered_at, source,
+                   {job_groups.row_key_sql(connection, "raw_jobs.record_key", "posting_associations.local_key")}
+                       AS posting_status_key,
+                   application.application_status, application.application_status_conflict,
+                   application.application_status_record_key, {copy_fields}
+            FROM raw_jobs JOIN posting_associations USING(record_key)
+            JOIN effective_application_status application USING(record_key)
+        ), wanted AS (
+            SELECT posting_status_key, job_card FROM records WHERE record_key IN (SELECT unnest(?::VARCHAR[]))
+        ), members AS (
+            SELECT * FROM records WHERE posting_status_key IN (SELECT posting_status_key FROM wanted)
+                                     OR job_card IN (SELECT job_card FROM wanted WHERE job_card IS NOT NULL)
+        ), page_rows AS (
+            SELECT * FROM members {ONE_ROW_PER_POSTING}
+        ), page_attempts AS (
+            {f"""SELECT members.posting_status_key, {attempts}
+            FROM job_enrichment_attempts attempts JOIN members USING(record_key)
+            QUALIFY row_number() OVER (PARTITION BY members.posting_status_key ORDER BY {BEST_ATTEMPT_FIRST}) = 1"""
+             if has_attempts else f"SELECT NULL AS posting_status_key, {attempts} WHERE false"}
+        )
+        SELECT page_rows.*, page_attempts.* EXCLUDE (posting_status_key),
+               (SELECT list(record_key) FROM members WHERE members.posting_status_key = page_rows.posting_status_key)
+                   AS record_keys
+        FROM page_rows LEFT JOIN page_attempts USING(posting_status_key)
+        WHERE lower(coalesce(source, '')) NOT IN ({EXCLUDED_JOB_SOURCES_SQL})
     """, [list(record_keys)])
-    columns = [column[0] for column in cursor.description]
-    rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+    left_out = hidden_records(connection)
+    rows = [row for row in (dict(zip(columns, row)) for row in rows)
+            if row["record_key"] not in left_out or row["application_status"] != "new"]
     from src.description_attachment import annotate_description_attachments
     annotate_description_attachments(connection, rows)
     candidate = _candidate(resume_hash, connection)
     copies = {}
     for row in rows:
-        copies.setdefault(row["job"], []).append(work_location.evidence(row, candidate.residency))
-    groups = {job: work_location.classify(members, candidate).group for job, members in copies.items()}
-    return {row["record_key"]: work_location.order_key(row, groups[row["job"]]) for row in rows}
+        row["card"] = row["job_card"] or "record:" + row["record_key"]
+        residency = job_residency(row, candidate.residency)
+        copies.setdefault(row["card"], []).append(
+            work_location.evidence(dict(row, residency_status=residency.status)))
+    work = {card: work_location.classify(members, candidate) for card, members in copies.items()}
+    found = {}
+    for row in rows:
+        location = JobLocation(work_location.order_key(row, work[row["card"]].group), work[row["card"]].far_from_home)
+        for key in row["record_keys"]:
+            found.setdefault(key, location)
+        found[row["record_key"]] = location
+    nowhere = JobLocation(work_location.order_key({}), False)
+    return {key: found.get(key, nowhere) for key in record_keys}
 
 
-def _in_location_order(jobs, order):
+def queue_resume_hash(connection, resume_hash=None) -> str:
+    """The resume the Jobs page uses, when a queue was given none. "" (no home, so no job is far)
+    without a saved resume or while it is not known whose resume to use."""
+    from src.candidate_assessments import CandidateIdentityError
+    try:
+        return resume_hash or (resolve_display_resume_hash(None, snapshot=connection)
+                               if table_exists(connection, "resume_profiles") else "")
+    except CandidateIdentityError:
+        return ""
+
+
+def _without_far_jobs(jobs, locations, skipped=None):
+    """The user will not relocate (decision, December 29, 2026). ``skipped``: a dict that gets the count."""
+    near = [job for job in jobs if not locations[job["record_key"]].far_from_home]
+    if skipped is not None:
+        skipped["far_from_home"] = len(jobs) - len(near)
+    return near
+
+
+def _in_location_order(jobs, locations):
     """Ties keep the order the jobs came in."""
-    return sorted(jobs, key=lambda job: order[job["record_key"]])
+    return sorted(jobs, key=lambda job: locations[job["record_key"]].order)
 
 
 def verified_display_representative_rank(job: dict[str, Any]) -> tuple:
@@ -3193,8 +3251,9 @@ def load_candidate_jobs(
     prompt_version: str = MATCHER_PROMPT_VERSION,
     reuse_any_model: bool = False,
     record_keys: tuple[str, ...] | None = None,
+    skipped: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
-    """Load jobs eligible for AI scoring for a resume."""
+    """Load jobs eligible for AI scoring for a resume. ``skipped`` gets the count of far-away jobs left out."""
     initialize_job_eligibility_table()
     from src import job_groups
     job_groups.refresh()
@@ -3444,23 +3503,25 @@ def load_candidate_jobs(
         columns = [description[0] for description in cursor.description]
         candidates = job_groups.usable(connection, [dict(zip(columns, row)) for row in cursor.fetchall()])
         aliases = _posting_group_aliases(connection, candidates)
-        order = location_order(connection, [job["record_key"] for job in candidates], resume_hash)
+        locations = job_locations(connection, [job["record_key"] for job in candidates], resume_hash)
 
     candidate_residency = configured_residency()
     # Assessment eligibility (not UI visibility): trusted sources, or an
     # unverified job whose own stored description is a FULL_JD.
     assessable = {job["record_key"] for job in filter_assessment_eligible_jobs(candidates)}
-    # What the title asks for lowers the score and never hides the job, and few matching skills never
-    # stop a target title (user decision, December 24, 2026).
+    # Few matching skills never stop a target title (user decision, December 24, 2026). A title that asks
+    # for something the resume does not show is SKIP without asking the AI (December 29, 2026).
     admitted = {job["record_key"] for job in apply_admission_gate(
         jobs=candidates, resume_hash=resume_hash, include_low_priority=False)}
-    scored = admitted | typed_role | {job["record_key"] for job in candidates if job.get("critical_skill_gaps")
-                         or classify_job_title(job["title"]).matched_pattern is not None}
+    scored = admitted | typed_role | {job["record_key"] for job in candidates
+                                      if classify_job_title(job["title"]).matched_pattern is not None}
+    scored -= {job["record_key"] for job in candidates if job.get("critical_skill_gaps")}
     blocked = {job["posting_group"] for job in [*candidates, *aliases]
                if job["record_key"] not in typed_role and (
                    _outside_target_title(job) or classify_scoring_title(job["title"]).category == FILTERED_OUT)
                or job_residency(job, candidate_residency).status == INELIGIBLE}
-    return _in_location_order(_one_eligible_per_posting_group(candidates, assessable & scored, blocked, admitted), order)[:limit]
+    chosen = _one_eligible_per_posting_group(candidates, assessable & scored, blocked, admitted)
+    return _in_location_order(_without_far_jobs(chosen, locations, skipped), locations)[:limit]
 
 
 def count_cached_canonical_scores(
@@ -3682,7 +3743,7 @@ def load_unscreened_job_eligibility_candidates(
         columns = [description[0] for description in cursor.description]
         candidates = job_groups.usable(connection, [dict(zip(columns, row)) for row in cursor.fetchall()])
         aliases = _posting_group_aliases(connection, candidates)
-        order = location_order(connection, [job["record_key"] for job in candidates], resume_hash)
+        locations = job_locations(connection, [job["record_key"] for job in candidates], resume_hash)
 
     # Assessment eligibility (not UI visibility): trusted sources, or an
     # unverified job whose own stored description is a FULL_JD.
@@ -3690,7 +3751,8 @@ def load_unscreened_job_eligibility_candidates(
     admitted = {job["record_key"] for job in apply_admission_gate(jobs=candidates, resume_hash=resume_hash)}
     apply_admission_gate(jobs=aliases, resume_hash=resume_hash)        # attaches critical gaps only
     blocked = {job["posting_group"] for job in [*candidates, *aliases] if _posting_level_restriction(job)}
-    return _in_location_order(_one_eligible_per_posting_group(candidates, assessable & admitted, blocked), order)[:limit]
+    chosen = _one_eligible_per_posting_group(candidates, assessable & admitted, blocked)
+    return _in_location_order(_without_far_jobs(chosen, locations), locations)[:limit]
 
 
 def reviewable_job_metrics(reviewable_jobs: list[dict[str, Any]]) -> dict[str, Any]:

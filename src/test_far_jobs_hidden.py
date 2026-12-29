@@ -1,6 +1,7 @@
 """J-11: jobs the user cannot take are hidden in the New lists (user decision, December 28, 2026).
 
-He will not relocate. Only the page changes: nothing is removed, rescored or left out of a search.
+He will not relocate. This file is about the page: nothing is removed or rescored. What is no longer
+searched or scored since December 29, 2026 is in test_far_jobs_not_searched.py.
 Offline, on scratch databases.
 """
 import duckdb
@@ -156,7 +157,7 @@ def test_the_waiting_list_follows_the_same_switch(page):
     app = page()
     assert names(app, 1) == {"Waitingnear"} and "1 job far from home is hidden" in text(app, 1)
     switch(app).set_value(True).run()
-    assert names(app, 1) == {"Waitingnear", "Waitingfar"} and "far from home" not in text(app, 1)
+    assert names(app, 1) == {"Waitingnear", "Waitingfar"} and "hidden" not in text(app, 1)
 
 
 def test_without_a_home_in_the_resume_nothing_is_hidden(page):
@@ -187,8 +188,10 @@ def _saved():
         return [connection.execute(f"SELECT * FROM {table} ORDER BY ALL").fetchall() for table in ("raw_jobs", "application_status")]
 
 
-def test_hidden_jobs_are_still_searched():
+def test_the_search_plan_leaves_out_a_job_marked_far_and_counts_it():
     from src.targeted_enrichment import plan_daily_enrichment
     from src.test_enrichment_recovery import NOW as QUEUE_NOW, job
-    planned, _ = plan_daily_enrichment([job("far", location="New York, NY (Hybrid)")], now=QUEUE_NOW, candidate=ME)
-    assert [item["record_key"] for item in planned] == ["far"]
+    rows = [job("far", location="New York, NY (Hybrid)", far_from_home=True), job("near", location="San Diego, CA (Hybrid)")]
+    planned, stats = plan_daily_enrichment(rows, now=QUEUE_NOW, candidate=ME)
+    assert [item["record_key"] for item in planned] == ["near"]
+    assert (stats["far_from_home"], stats["excluded"], stats["runnable"]) == (1, 1, 1)

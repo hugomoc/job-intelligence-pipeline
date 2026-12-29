@@ -1791,13 +1791,13 @@ def build_resume_job_match(
     *args,
     **kwargs,
 ) -> ResumeJobMatch:
-    """The score of one job, kept in Low fit when its title asks for what the resume does not show."""
+    """The score of one job, kept in Low fit when its title asks for what the resume does not show.
+
+    The queues do not ask about such a job since December 29, 2026; one scored by hand still comes here.
+    """
     from src.job_admission import evaluate_job_admission
     match = _build_resume_job_match(resume_profile, job, *args, **kwargs)
     gaps = evaluate_job_admission(job, resume_profile).critical_skill_gaps
-    # The admission gate does not read the resume's AI section. Work in production there is evidence.
-    if re.search(r"\bproduction\b|\bdeployed\b", " ".join(resume_profile.ai_ml_experience), re.I):
-        gaps = [gap for gap in gaps if gap != "Machine Learning"]
     if not gaps:
         return match
     risk = f"{TITLE_GAP}: {', '.join(gaps)}"

@@ -125,7 +125,7 @@ def automatic_recovery_applies(job: dict[str, Any]) -> bool:
     title = classify_job_title(job.get("title"))
     return (str(job.get("application_status") or "new").lower() == "new"
             and title.category in {"STRONG_MATCH", "POSSIBLE_MATCH"} and title.matched_pattern is not None
-            and not job.get("critical_skill_gaps")
+            and not job.get("critical_skill_gaps") and not job.get("far_from_home")
             and (not job.get("has_current_complete_ai_assessment") or is_fit_recommended(job)))
 
 

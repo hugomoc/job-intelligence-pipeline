@@ -284,7 +284,8 @@ def test_scoring_and_screening_lists_use_the_same_order_before_their_limit():
 
     def run():
         resume = _seed(reversed([(key, place) for key, place in PLACES.items() if key != "closed"]))
-        expected = [key for key in PLACES if key != "closed"]
+        # Far from home and hybrid or on-site: not scored since December 29, 2026 (test_far_jobs_not_searched.py).
+        expected = [key for key in PLACES if key not in ("closed", "elsewhere")]
         scoring = repo.load_candidate_jobs(resume, None, 100, 0, reuse_any_model=True)
         assert [job["record_key"] for job in scoring] == expected
         assert [job["record_key"] for job in repo.load_candidate_jobs(resume, None, 2, 0, reuse_any_model=True)] == expected[:2]

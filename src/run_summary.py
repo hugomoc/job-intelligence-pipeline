@@ -33,6 +33,7 @@ BOARD_NAMES = {"greenhouse": "Greenhouse", "lever": "Lever", "ashby": "Ashby", "
                "dayforce": "Dayforce", "bamboohr": "BambooHR", "jobvite": "Jobvite", "eightfold": "Eightfold",
                "teamtailor": "Teamtailor", "gem": "Gem"}
 COMPANY_SITE = "Company's own site"
+FAR_STEPS = {"searches": "descriptions and links", "google_listings": "Google job listings", "scoring": "AI scoring"}
 
 
 def folder() -> Path:
@@ -124,6 +125,11 @@ class RunSummary:
         self.save()
         return self.data
 
+    def add_far_from_home(self, step, count) -> None:
+        """How many jobs one step left out because the user will not relocate. ``step``: a key of FAR_STEPS."""
+        self.data.setdefault("far_from_home", {})[step] = count
+        self.save()
+
     def add_google_listings(self, report) -> None:
         """What the JSearch step after enrichment did (jsearch_copies): counts only."""
         self.data["google_listings"] = report
@@ -176,6 +182,15 @@ def run_label(run) -> str:
     return f"{local_time(run['started'])} · {KINDS.get(run.get('kind'), 'Run')}"
 
 
+def far_text(counts) -> str:
+    """For example "Skipped because they are far from home: 3 jobs for descriptions and links, 1 for AI scoring"."""
+    parts = [f"{counts[step]} for {name}" for step, name in FAR_STEPS.items() if counts.get(step)]
+    if parts:
+        number, _, rest = parts[0].partition(" ")
+        parts[0] = f"{number} job{'' if number == '1' else 's'} {rest}"
+    return "Skipped because they are far from home: " + (", ".join(parts) or "none")
+
+
 def _site_row(row) -> dict:
     searched = row["searched"] or "Not searched today"
     return {"Site": row["site"], "Dates searched": searched + (" (not all)" if row["search_failed"] and row["found"] else ""),
@@ -210,6 +225,8 @@ def render(st, run) -> None:
     columns[3].metric("Searches used", f"{run['searches']['used']} of {run['searches']['limit']}")
     if run["put_off"]:
         st.write("Put off until a later run: " + "; ".join(f"{why}: {count}" for why, count in run["put_off"].items()))
+    if "far_from_home" in run:
+        st.write(far_text(run["far_from_home"]))
     if run.get("search_links_dropped"):
         st.write(f"Search results left out because Google hid the real link: {run['search_links_dropped']}")
     if listings := run.get("google_listings"):
