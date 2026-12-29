@@ -1175,6 +1175,9 @@ def validate_candidate_result(
         original_description=alert_own_description(job),
         **identity_proof,
     )
+    # J-03: a Workday posting that states a legal or internal name of the alert's company.
+    from src.enrichment import workday_names
+    validation = workday_names.accept(job, result, validation)
     if diagnostic is not None:
         observe_recording(_record_match_details, diagnostic, validation)
 
@@ -1190,7 +1193,8 @@ def validate_candidate_result(
             original_title=job.get("title"), original_company=job.get("company_name"),
             original_location=job.get("location"), original_description=alert_own_description(job),
             resolved_title=result.resolved_title,
-            resolved_company_agrees=ats_company_agrees(job.get("company_name"), result, snapshot_aliases(job)),
+            resolved_company_agrees=(ats_company_agrees(job.get("company_name"), result, snapshot_aliases(job))
+                                     or workday_names.agrees(job, result)),
             resolved_location=result.resolved_location,
             resolved_location_source=result.resolved_location_source,
             resolved_description=result.description)
@@ -1214,12 +1218,15 @@ def validate_candidate_result(
         return None
 
     company = job.get("company_name")
+    # J-03 gives a match only: verification needs the company check that this posting did not pass,
+    # even when the employer's own site links to the Workday account (chain or registry).
+    matched_only = validation.reason == workday_names.ACCEPTED
     verified = VerifiedOfficialJob(
         candidate=candidate,
         result=result,
         validation=validation,
-        official_eligible=official_verification_eligible(candidate, result, company),
-        ownership_attested=candidate_ownership_attested(candidate, result, company),
+        official_eligible=not matched_only and official_verification_eligible(candidate, result, company),
+        ownership_attested=not matched_only and candidate_ownership_attested(candidate, result, company),
         exact_original_posting=bool(identity_proof["resolved_posting_key"]
                                     and identity_proof["trusted_original_posting_key"]
                                     == identity_proof["resolved_posting_key"]),
@@ -1253,9 +1260,11 @@ def official_verification_eligible(candidate: OfficialJobCandidate, result: JobD
 def ownership_unverified_company_reason(job: dict, candidate: OfficialJobCandidate,
                                         result: JobDescriptionResult) -> str:
     """Why an ownership-unverified ATS posting fails the company rule ('' if it passes/applies not)."""
+    from src.enrichment import workday_names
     from src.verified_posting_identity import ATS_COMPANY_EVIDENCE_SOURCES, ats_company_agrees
     if (official_verification_eligible(candidate, result, job.get("company_name"))
-            or ats_company_agrees(job.get("company_name"), result, snapshot_aliases(job))):
+            or ats_company_agrees(job.get("company_name"), result, snapshot_aliases(job))
+            or workday_names.agrees(job, result)):
         return ""
     if not result.resolved_company or result.resolved_company_source not in ATS_COMPANY_EVIDENCE_SOURCES:
         return "ownership unverified: ATS-reported company evidence missing"
