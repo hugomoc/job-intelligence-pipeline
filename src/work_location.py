@@ -7,7 +7,8 @@ One shared reading of a job for the Jobs page, the scoring list and the search q
 3. one of eight groups, in the order the user wants to see them.
 
 The candidate's home area and country come from the active resume (src/candidate_location.py).
-Nothing here hides a job, changes a score or a recommendation, or calls a network service.
+Nothing here changes a score or a recommendation, drops a job from a search, or calls a network
+service. ``far_from_home`` only tells the Jobs page which New jobs to hide until the user asks.
 
 Evidence has two levels. Official: the location, title and text of the employer's own posting.
 Other: the alert's location and title, and text read elsewhere. Official evidence that says
@@ -249,6 +250,11 @@ _ON_SITE_OR_HYBRID_LABEL = re.compile(
     rf"\b(?:{_LABEL}|telecommuting\s+options|work\s+schedule){_VALUE}"
     rf"(?:on[- ]?site{_CHOICE}hybrid\b(?!\s+(?:cloud|infrastructure|data)\b)|hybrid{_CHOICE}on[- ]?site\b)"
     rf"(?!(?:[^\S\n]|[/|,(&+–—-]\n?){{0,12}}(?:\w+[^\S\n]+){{0,2}}?{_REMOTE_WORK}\b)", re.I)
+# "Work Mode: Hybrid or Remote" states no single type, but it does offer remote.
+_OFFICE_TYPE = r"(?:on[- ]?site|hybrid|in[- ]office)"
+_REMOTE_CHOICE = re.compile(
+    rf"\b(?:{_LABEL}|telecommuting\s+options|work\s+schedule){_VALUE}"
+    rf"(?:(?:{_OFFICE_TYPE}{_CHOICE}){{1,2}}{_FULL}{_REMOTE_WORK}\b|{_FULL}{_REMOTE_WORK}{_CHOICE}{_OFFICE_TYPE}\b)", re.I)
 _NUMBER = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
 _OFFICE_WORDS = r"(?:on[- ]?site|in[- ](?:the[- ]|our[- ]|an?[- ])?(?:\w+\s+)?office|in[- ]person|(?:from|to|into)\s+(?:the|our)\s+(?:\w+\s+)?office)"
 _DAYS = rf"(?P<{{0}}>\d|one|two|three|four|five)(?:\s*(?:-|–|to|or)\s*(?:\d|two|three|four|five))?\s*(?:\+\s*)?days?\s*(?:/|(?:a|per|each|every)\s+)\s*week"
@@ -286,13 +292,15 @@ class TextFacts:
     modes: frozenset = frozenset()
     countries: frozenset = frozenset()
     preferred: frozenset = frozenset()
+    remote_choice: bool = False                     # remote is one of the choices of a labelled value
 
 
 _NO_FACTS = TextFacts()
 # Raise the number when the reading changes. The saved file is also bound to the source files, but an
 # application that is still running during an update saves its old answers beside the new files.
-_facts = TextResults("work 2", lambda facts: [sorted(facts.modes), sorted(facts.countries), sorted(facts.preferred)],
-                     lambda saved: TextFacts(*map(frozenset, saved)))
+_facts = TextResults("work 3", lambda facts: [sorted(facts.modes), sorted(facts.countries), sorted(facts.preferred),
+                                              facts.remote_choice],
+                     lambda saved: TextFacts(*map(frozenset, saved[:3]), saved[3]))
 
 
 def read_description(text) -> TextFacts:
@@ -365,7 +373,8 @@ def _read_description(text) -> TextFacts:
                     named = _countries(clause) | ({_COUNTRY_BY_NAME[name]} if (
                         name := fold(_PREFERENCE.sub(" ", clause))) in _COUNTRY_BY_NAME else set())
                     preferred |= named
-    return TextFacts(frozenset(modes), frozenset(countries), frozenset(preferred))
+    return TextFacts(frozenset(modes), frozenset(countries), frozenset(preferred),
+                     bool(remote_lines and _REMOTE_CHOICE.search(kept)))
 
 
 # ---------------------------------------------------------------- one job from its copies
@@ -427,10 +436,18 @@ class WorkLocation:
     text_says_remote: bool = False
     official: Place | None = None
     official_location: str = ""
+    far_from_home: bool = False                     # not remote and elsewhere, and no copy offers remote
 
     @property
     def order(self) -> int:
         return GROUP_ORDER[self.group]
+
+
+def _offers_remote(copy: Evidence) -> bool:
+    """One copy names remote as a possibility, also when the employer's posting decides the type."""
+    return (copy.text.remote_choice or REMOTE in copy.text.modes | copy.title | copy.official_title
+            or any(place is not None and REMOTE in place.modes for place in (copy.alert, copy.official, copy.page))
+            or any(_REMOTE_WEAK.search(text) for text in (copy.alert_location, copy.official_location)))
 
 
 def classify(copies, candidate: Candidate) -> WorkLocation:
@@ -473,7 +490,8 @@ def classify(copies, candidate: Candidate) -> WorkLocation:
     named = next((copy for copy in copies if copy.official is not None), None)
     text_says_remote = REMOTE in official.text_modes | other.text_modes
     return WorkLocation(work_type, group, label, who, from_text, text_says_remote, named.official if named else None,
-                        named.official_location if named else "")
+                        named.official_location if named else "",
+                        group == "elsewhere" and candidate.home is not None and not any(map(_offers_remote, copies)))
 
 
 def _who(official, other, country, work_type) -> str:
@@ -592,12 +610,12 @@ def shown_location(copy: Evidence, work: WorkLocation, country="") -> str:
     return text
 
 
-FIELDS = ("work_type", "work_group", "work_label", "work_location")
+FIELDS = ("work_type", "work_group", "work_label", "work_location", "far_from_home")
 
 
 def fields(copy: Evidence, work: WorkLocation, country="") -> dict:
     return {"work_type": work.work_type, "work_group": work.group, "work_label": work.label,
-            "work_location": shown_location(copy, work, country)}
+            "work_location": shown_location(copy, work, country), "far_from_home": work.far_from_home}
 
 
 # ---------------------------------------------------------------- order

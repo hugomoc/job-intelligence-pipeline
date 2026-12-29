@@ -356,6 +356,8 @@ def test_cards_show_type_and_group_and_the_filter_narrows_them():
             def cards():
                 return [head.value.removeprefix("Data Engineer ") for head in app.tabs[0].subheader
                         if head.value.startswith("Data Engineer ")]
+            assert cards() == [key for key in PLACES if key != "elsewhere"]     # J-11: behind a switch
+            next(item for item in app.toggle if item.key == "jobs-show-far").set_value(True).run()
             assert cards() == list(PLACES)
             text = [item.value for item in app.tabs[0].markdown]
             assert {"**Hybrid, near you**", "**Remote · Not open to US applicants**"} <= set(text)

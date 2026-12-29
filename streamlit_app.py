@@ -55,7 +55,7 @@ from src.ui.job_recommendation_service import (
 from src import closed_jobs, missing_requirements, run_lock, run_summary, text_results
 from src.database import database_kept_open, locked_message, wait_for_lock
 from src.ui.job_copies import (LINK_WARNING, applied_note, closed_note, job_sources, matches_status, render_copies, render_repeats,
-    render_waiting, split_jobs)
+    far_note, hide_far_jobs, render_waiting, split_jobs)
 from src.score_labels import TITLE_GAP
 from src.ats_search import nice_to_have, page_text
 from src.ats_search.boards import SITES as SEARCHED_SITES
@@ -1780,6 +1780,12 @@ with jobs_tab:
         ],
     )
 
+    show_far = st.toggle(
+        "Show jobs far from home", key="jobs-show-far",
+        help="Hybrid and on-site jobs outside the home area of your resume. Remote jobs, jobs near home and jobs "
+             "whose place or type is not clear are always shown. Hidden jobs are still searched and scored.")
+    far_count = st.empty()
+
     if isinstance(selected_dates, tuple):
         start_date, end_date = selected_dates
     else:
@@ -1886,17 +1892,20 @@ with jobs_tab:
 
     pre_review_visibility_jobs = filtered_jobs
     review_bucket_counts = count_job_review_buckets(
-        pre_review_visibility_jobs, evaluation=review_evaluation
+        hide_far_jobs(pre_review_visibility_jobs, show_far)[0], evaluation=review_evaluation
     )
     filtered_jobs = filter_jobs_by_review_filter(
         pre_review_visibility_jobs,
         review_visibility_filter, evaluation=review_evaluation,
     )
     search_steps.append(("Review view", filtered_jobs))
+    filtered_jobs, far_jobs = hide_far_jobs(filtered_jobs, show_far)
+    if far_jobs:
+        far_count.caption(f"{far_note(len(far_jobs))} from this list.")
     if search_text.strip() and st.session_state["show_saved_jobs"]:
         elsewhere = job_search.hidden_note(
             search_steps, job_search.search_jobs(waiting_jobs, search_text),
-            job_search.search_jobs(archived_jobs, search_text), evaluation=review_evaluation)
+            job_search.search_jobs(archived_jobs, search_text), evaluation=review_evaluation, show_far=show_far)
         st.caption(f"{len(filtered_jobs)} found here" + (f"; {elsewhere}." if elsewhere else "; no other matches."))
 
     visible_applied_count = sum(
@@ -1955,6 +1964,7 @@ with jobs_tab:
         tuple(selected_title_fits),
         search_text.strip(),
         work_type_filter,
+        show_far,
     )
 
     if st.session_state.get(JOBS_FILTER_STATE_KEY) != pagination_filter_state:
@@ -2111,7 +2121,7 @@ with waiting_tab:
         render_waiting(st, job_search.search_jobs(waiting_jobs, search_text),
                        job_search.search_jobs(archived_jobs, search_text), render_job_listing, PAGE_SIZE_OPTIONS, paginate_items,
                        lambda jobs: similar_role_summaries(st.session_state, jobs),
-                       lambda jobs: filter_jobs_by_review_filter(jobs, REVIEW_FILTER_ALL_RELEVANT))
+                       lambda jobs: filter_jobs_by_review_filter(jobs, REVIEW_FILTER_ALL_RELEVANT), show_far)
 
 if st.session_state["show_saved_jobs"]:
     load_other_tabs_data()
