@@ -16,7 +16,7 @@ import pytest
 from src import database, drain_enrichment_backlog as drain, enrich_jobs
 from src import workflow_observability as obs
 from src.drain_enrichment_backlog import RateLimitGuard
-from src.enrichment import ats, employer_careers, public_search
+from src.enrichment import ats, employer_careers, public_search, readable_copies
 from src.enrichment.job_description import create_http_client, fetch_job_description
 from src.enrichment.rate_limit_cooldown import RATE_LIMIT_DEFERRED
 from src.test_daily_workflow_service import disposable_enrichment_database
@@ -184,32 +184,61 @@ def test_a_platform_already_known_for_the_company_is_not_a_guess(known):
     assert guard.needed() == ()
 
 
-def test_a_skipped_guess_is_checked_later_without_a_second_paid_search(world):
+def age_attempts(days):
+    """The saved lookups happened this many days ago."""
+    with database.get_connection() as connection:
+        connection.execute(f"UPDATE job_enrichment_attempts SET official_url_resolved_at = now() - INTERVAL {days} DAY,"
+                           f" last_attempted_at = now() - INTERVAL {days} DAY")
+
+
+def test_a_skipped_guess_waits_for_the_ordinary_weekly_search(world):
+    """Decision of December 28, 2026: after the seven-day cooldown, not in the next run."""
     web = Web(limited=[GREENHOUSE])
     world(web, [new_job(1)])
+    assert len(web.to("api.tavily.com")) == 1
     saved = attempt("job1")
-    assert saved["official_url_status"] != "OFFICIAL_NOT_FOUND" and saved["attempt_count"] == 0
+    assert saved["official_url_status"] == "SEARCH_DEFERRED" and saved["attempt_count"] == 0
     assert GREENHOUSE in saved["official_url_validation_reason"] and pending("job1") is None
-    # Still paused in the next run: nothing is paid for or read twice, and the check stays owed.
-    again = Web(limited=[GREENHOUSE])
-    assert world(again).jobs_processed == 1
-    assert not again.to("api.tavily.com") and not again.to("jobs.example-source.test")
-    assert attempt("job1")["official_url_resolved_at"] == saved["official_url_resolved_at"]
-    # The board answers and has nothing: only now is it "not found", dated from the search.
+    # The next runs leave the job alone, whether or not the board would answer now.
+    for days in (0, 6):
+        age_attempts(days)
+        before = attempt("job1")
+        again = Web(pages=greenhouse_pages(1))
+        assert not planned()[0] and not planned(retry_failed=False)[0]
+        assert world(again).jobs_processed == 0 and again.sent == []
+        assert attempt("job1") == before
+    # After the cooldown the board is asked again. It has nothing: only now is it "not found".
+    age_attempts(8)
     free = Web()
-    assert world(free).jobs_processed == 1
-    assert free.to(GREENHOUSE) and not free.to("api.tavily.com") and not free.to("jobs.example-source.test")
-    final = attempt("job1")
-    assert final["official_url_status"] == "OFFICIAL_NOT_FOUND" and final["attempt_count"] == 1
-    assert final["official_url_resolved_at"] == saved["official_url_resolved_at"]
-    assert not planned()[0]                                    # the ordinary seven-day wait
+    assert world(free).jobs_processed == 1 and free.to(GREENHOUSE)
+    assert len(free.to("api.tavily.com")) == 1                 # the ordinary weekly search, once
+    assert attempt("job1")["official_url_status"] == "OFFICIAL_NOT_FOUND"
+    assert not planned()[0]
 
 
 def test_a_skipped_guess_that_answers_later_gives_the_link(world):
     world(Web(limited=[GREENHOUSE]), [new_job(1)])
+    age_attempts(8)
+    assert [job["record_key"] for job in planned()[0]] == ["job1"]
     web = Web(pages=greenhouse_pages(1))
     result = world(web)
-    assert result.descriptions_updated == 1 and not web.to("api.tavily.com")
+    assert result.descriptions_updated == 1 and web.to(GREENHOUSE) and not web.to("api.tavily.com")
+    assert attempt("job1")["official_url_status"] == "MATCHED_UNVERIFIED"
+
+
+def test_a_guess_skipped_before_this_rule_waits_for_the_cooldown_too(world):
+    """A row saved by an earlier version, with only the stored reason to go by."""
+    seed([new_job(1)])
+    now = datetime.now(timezone.utc)
+    seed_attempt("job1", status="blocked", http_status=403, attempt_count=0, attempted_at=now - timedelta(days=1),
+                 official_status="SEARCH_DEFERRED", official_source="search", official_at=now - timedelta(days=1),
+                 reason=f"guessed job board not checked, rate-limited: {GREENHOUSE}")
+    readable_copies.record_search("job1")                      # its one second search is used
+    web = Web(pages=greenhouse_pages(1))
+    assert not planned()[0] and world(web).jobs_processed == 0 and web.sent == []
+    age_attempts(8)
+    assert [job["record_key"] for job in planned()[0]] == ["job1"]
+    assert world(web).descriptions_updated == 1 and web.to(GREENHOUSE) and not web.to("api.tavily.com")
     assert attempt("job1")["official_url_status"] == "MATCHED_UNVERIFIED"
 
 

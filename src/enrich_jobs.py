@@ -932,9 +932,6 @@ def needs_official_resolution(
         # A newer non-completing outcome's cooldown still does (then it resumes).
         return True
 
-    if guessed_board_owed(job):
-        return True   # a free check is still owed; it never pays for the finished search again
-
     if status not in OFFICIAL_RETRY_STATUSES and not (
             status == OFFICIAL_FOUND_VERIFIED and job.get("requires_trusted_posting_key")):
         return True
