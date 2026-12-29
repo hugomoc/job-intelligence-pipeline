@@ -109,7 +109,8 @@ def _relevant_posting(job, members):
     return (not conflicting_identity
             and classification.category in {'STRONG_MATCH', 'POSSIBLE_MATCH'}
             and classification.matched_pattern is not None
-            and not job.get('critical_skill_gaps'))
+            and not job.get('critical_skill_gaps')
+            and not job.get('far_from_home'))
 
 
 FRESH_TIMEZONE = ZoneInfo("America/Los_Angeles")
@@ -169,6 +170,13 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
                  employer_verification_pending=0, full_jd_employer_pending=0,
                  fit_recommended_employer_pending=0, cooldown=0, excluded=0, expired=0,
                  retry_disabled=0, paid_search_deferred=0, runnable=0, selected=0)
+    # Left out below like any other job the user cannot take, and counted: what this run would
+    # have searched if these jobs were not far from home.
+    far = [dict(job, far_from_home=False) for members in groups.values()
+           if any(job.get('far_from_home') for job in members) for job in members]
+    stats['far_from_home'] = plan_daily_enrichment(
+        far, retry_failed=retry_failed, minimum_words=minimum_words, now=now, actionability_only=actionability_only,
+        candidate=candidate, prioritize=False)[1]['runnable'] if far else 0
     pending_sources = Counter({str(j.get('source') or 'unknown'): 0 for j in jobs})
     all_new_pending_sources = pending_sources.copy()
     candidates, once_more = [], []

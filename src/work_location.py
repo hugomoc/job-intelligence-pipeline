@@ -7,8 +7,9 @@ One shared reading of a job for the Jobs page, the scoring list and the search q
 3. one of eight groups, in the order the user wants to see them.
 
 The candidate's home area and country come from the active resume (src/candidate_location.py).
-Nothing here changes a score or a recommendation, drops a job from a search, or calls a network
-service. ``far_from_home`` only tells the Jobs page which New jobs to hide until the user asks.
+Nothing here changes a score or a recommendation, or calls a network service. ``far_from_home``
+names the New jobs that the Jobs page hides until the user asks, and that the queues do not search,
+send to JSearch or score. It is read again each time and never saved.
 
 Evidence has two levels. Official: the location, title and text of the employer's own posting.
 Other: the alert's location and title, and text read elsewhere. Official evidence that says

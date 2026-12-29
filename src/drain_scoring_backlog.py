@@ -31,8 +31,9 @@ def drain_scores(resume_hash, *, batch_size=25, delay=0.5, report_path=None,
     profile = profile or load_cached_profile(resume_hash, model)
     if profile is None:
         raise ValueError('No current cached resume profile')
+    skipped = {}
     loader = loader or (lambda: load_candidate_jobs(resume_hash, model, 100000, 0,
-                          prompt_version=MATCHER_PROMPT_VERSION, reuse_any_model=True))
+                          prompt_version=MATCHER_PROMPT_VERSION, reuse_any_model=True, skipped=skipped))
     def using_cached_text(provider):
         def call(**kwargs):
             text = load_cached_resume_text(resume_hash)
@@ -55,6 +56,7 @@ def drain_scores(resume_hash, *, batch_size=25, delay=0.5, report_path=None,
     def persist():
         report['elapsed_seconds'] = round(time.monotonic()-started, 2)
         report['remaining_eligible_unscored'] = len(queue)
+        report['far_from_home'] = skipped.get('far_from_home', 0)      # not scored: the user will not relocate
         if report_path: write_report(Path(report_path), report)
     persist()
     while queue and not report['stop_reason']:

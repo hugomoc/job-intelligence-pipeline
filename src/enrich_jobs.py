@@ -2175,7 +2175,7 @@ def _load_enrichment_rows(resume_hash, targeted_retry_only):
         return [dict(zip(columns, row)) for row in rows]
 
 
-def _classify_enrichment_rows(jobs):
+def _classify_enrichment_rows(jobs, resume_hash=None):
     # Active user pastes: protects them from unverified refetches and applies
     # the narrow resolution_rejected exception to description_state.
     from src.description_attachment import annotate_description_attachments
@@ -2186,8 +2186,13 @@ def _classify_enrichment_rows(jobs):
         job_groups.attach_search_state(connection, jobs)
         from src.enrichment import readable_copies
         readable_copies.annotate(connection, jobs)
+        # Read here, from every copy: ``one_search_per_job`` drops some of them.
+        from src.repositories.recommendation_repository import job_locations, queue_resume_hash
+        new = [job["record_key"] for job in jobs if job.get("application_status") == "new"]
+        locations = job_locations(connection, new, queue_resume_hash(connection, resume_hash))
 
     for job in jobs:
+        job["far_from_home"] = job["record_key"] in locations and locations[job["record_key"]].far_from_home
         current_word_count = count_words(
             job.get("description")
         )
@@ -2298,7 +2303,7 @@ def load_jobs_to_enrich(
             1000 * (time.monotonic() - database_started), 1
         )
     transform_started = time.monotonic()
-    _classify_enrichment_rows(jobs)
+    _classify_enrichment_rows(jobs, resume_hash)
 
     if load_timing is not None:
         load_timing["description_classification_ms"] = round(
@@ -2327,7 +2332,7 @@ def load_jobs_to_enrich(
                 for row in _load_enrichment_rows(resume_hash, targeted_retry_only)
                 if row["record_key"] in prepared
             ]
-            _classify_enrichment_rows(jobs)
+            _classify_enrichment_rows(jobs, resume_hash)
             if automatic and not force:
                 jobs = job_groups.one_search_per_job(jobs, confirmed_expired)
             excluded = _handled_enrichment_exclusions(jobs, guarded)
@@ -2416,6 +2421,8 @@ def load_jobs_to_enrich(
             continue
         # Confirmed expired postings are not retried automatically (forced runs may).
         if not force and confirmed_expired(job):
+            continue
+        if automatic and not force and job["far_from_home"]:
             continue
         transient_search = (
             official_status_value(job) in {OFFICIAL_SEARCH_DEFERRED, OFFICIAL_INSUFFICIENT_IDENTITY}

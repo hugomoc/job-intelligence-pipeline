@@ -187,13 +187,14 @@ def _asked(connection) -> set[str]:
     return asked
 
 
-def qualifying(rows, *, candidate, asked=frozenset(), now=None) -> list[dict]:
+def qualifying(rows, *, candidate, asked=frozenset(), now=None, far_from_home=False) -> list[dict]:
     """One record per job that may be asked: remote and near home first, then the newest alert.
 
     ``rows``: the enrichment inventory, which already leaves out closed and archived jobs. The
     normal steps are finished when the job's search ended (an agency has none) and its site
     refused us or its link is protected. A search cooldown, or a guessed job board that is still
-    to be checked, does not make the job wait (PROJECT_CONTROL.md, section 2).
+    to be checked, does not make the job wait (PROJECT_CONTROL.md, section 2). ``far_from_home``
+    gives the jobs that are left out only because the user will not relocate.
     """
     from src.enrich_jobs import as_utc_datetime, confirmed_expired, paid_search_pending, prior_public_search_concluded
     from src.enrichment.daily_queue import location_group
@@ -213,6 +214,8 @@ def qualifying(rows, *, candidate, asked=frozenset(), now=None) -> list[dict]:
                              or confirmed_expired(job) or paid_search_pending(job) for job in members)):
             continue
         job = max(tried, key=lambda j: (as_utc_datetime(j.get("previous_attempted_at")) or oldest, j["record_key"]))
+        if bool(job.get("far_from_home")) is not far_from_home:
+            continue
         alert = latest_alert(members)
         if (classify_job_title(job.get("title")).category != "STRONG_MATCH" or not job.get("company_name")
                 or alert is None or alert < now - timedelta(days=ALERT_DAYS)
@@ -233,8 +236,8 @@ def _kept_answers() -> dict[str, list[dict]]:
             f"SELECT record_key, listings FROM {ANSWERS}").fetchall()}
 
 
-def _waiting_jobs(resume_hash) -> tuple[list[dict], list[dict]]:
-    """(jobs to ask, jobs asked before that still have no description)."""
+def _waiting_jobs(resume_hash) -> tuple[list[dict], list[dict], int]:
+    """(jobs to ask, jobs asked before that still have no description, jobs skipped as far from home)."""
     from src.candidate_location import candidate_for_resume
     from src.enrich_jobs import load_jobs_to_enrich
     rows = load_jobs_to_enrich(limit=None, minimum_words=80, source=None, retry_failed=True, force=False,
@@ -243,10 +246,11 @@ def _waiting_jobs(resume_hash) -> tuple[list[dict], list[dict]]:
         asked = _asked(connection)
     candidate = candidate_for_resume(resume_hash)
     waiting = qualifying(rows, candidate=candidate, asked=asked)
+    far = len(qualifying(rows, candidate=candidate, asked=asked, far_from_home=True))
     if not asked:
-        return waiting, []
+        return waiting, [], far
     fresh = {job["record_key"] for job in waiting}
-    return waiting, [job for job in qualifying(rows, candidate=candidate) if job["record_key"] not in fresh]
+    return waiting, [job for job in qualifying(rows, candidate=candidate) if job["record_key"] not in fresh], far
 
 
 # --- Requests and their limits ---------------------------------------------------------------
@@ -368,10 +372,11 @@ def run(*, resume_hash) -> dict | None:
     if not key:
         return None
     per_run, per_month = limits()
-    report = dict(asked=0, accepted=0, rejected={}, waiting=0, stopped="", month_used=0, month_limit=per_month)
+    report = dict(asked=0, accepted=0, rejected={}, waiting=0, far_from_home=0, stopped="", month_used=0,
+                  month_limit=per_month)
     try:
         report["month_used"] = month_used()
-        jobs, asked_before = _waiting_jobs(resume_hash)
+        jobs, asked_before, report["far_from_home"] = _waiting_jobs(resume_hash)
         report["waiting"] = len(jobs)
         kept = _kept_answers() if asked_before else {}
         for job in asked_before:                # free: the rules may have changed since
@@ -459,7 +464,7 @@ def main(argv=None) -> int:
         shutil.copyfile(backups[-1], copy)
         from src.score_backlog import load_latest_resume_hash
         report["month_used"] = month_used()
-        jobs, _ = _waiting_jobs(load_latest_resume_hash(""))
+        jobs, _, _ = _waiting_jobs(load_latest_resume_hash(""))
         report["waiting"] = len(jobs)
         print(f"{len(jobs)} jobs qualify; asking up to {min(wanted, len(jobs))}.\n", flush=True)
         _ask(jobs, key, most=wanted, save=False, report=report, tell=tell)

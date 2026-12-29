@@ -87,6 +87,11 @@ def with_scoring_queue_membership(job: dict[str, Any], posting_keys) -> dict[str
                                       and job.get("exact_posting_key") in posting_keys))
 
 
+def _not_searched(job) -> bool:
+    """A New job the user cannot take: the queues leave it out (src/work_location.py)."""
+    return bool(job.get("far_from_home")) and job.get("application_status", "new") == "new"
+
+
 def derive_job_pipeline_state(
     job: dict[str, Any],
     now: datetime | None = None,
@@ -114,6 +119,9 @@ def derive_job_pipeline_state(
             else:
                 code = "SCORING_EXCLUDED"
                 label = "Not eligible for AI scoring"
+        elif _not_searched(job):
+            code = "NOT_SEARCHED"
+            label = "Not searched: far from home"
         elif official_status != "FOUND_VERIFIED" and paid_search_due(
                 job, now=now, cooldown_days=OFFICIAL_RETRY_COOLDOWN_DAYS):
             # P16: owed paid search, not a failure, cooldown or official result.
@@ -205,7 +213,7 @@ def build_enrichment_details(
     add_detail(
         details,
         "Approximate enrichment queue position",
-        job.get("approximate_enrichment_queue_rank")
+        None if _not_searched(job) else job.get("approximate_enrichment_queue_rank")
         or job.get("enrichment_queue_rank"),
     )
     add_detail(
