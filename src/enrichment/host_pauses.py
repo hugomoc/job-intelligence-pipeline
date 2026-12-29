@@ -8,7 +8,8 @@ be completed without it is deferred: no failed attempt is counted and it stays e
 
 A job board tried only because the company might use it is a guess, not a need (user
 decision, December 23, 2026): the job goes on to the other boards, public search and its
-alert, and the board is checked in a later run (``GUESSED_BOARD_OWED``).
+alert. The skipped board (``GUESSED_BOARD_OWED``) is asked again with the job's ordinary
+search, after the seven-day cooldown and not in the next run (user decision, December 28, 2026).
 
 The whole run stops only when ``STOP_HOSTS`` different hosts answer 429 within
 ``STOP_WINDOW_SECONDS``: then the limit is probably on this computer, not on one site.

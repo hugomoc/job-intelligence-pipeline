@@ -249,7 +249,8 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
         # work, not a failed attempt: it continues like a first lookup, whether
         # or not deferred retries are included.
         stats['paid_search_deferred'] += budget_deferred
-        # A guessed board that was paused is unfinished work too, and free to check.
+        # A guessed board that was paused is unfinished work too: once the ordinary
+        # cooldown has passed (official_due), it is asked again with the job's search.
         guess_owed = (official_due and guessed_board_owed(job)
                       and str(job['record_key']) == str(latest['record_key']))
         employer_first = employer_first or budget_deferred or guess_owed
