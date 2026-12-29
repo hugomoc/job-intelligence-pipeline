@@ -242,6 +242,13 @@ _HYBRID_ROLE = re.compile(
     rf"|\b{_THIS_ROLE}\s+(?:is|will\s+be|will\s+(?:work|operate\s+as)|currently\s+has|offers)\s+(?:on\s+)?(?:an?\s+)?(?:currently\s+)?hybrid(?:\s+(?:role|position)\b|\b(?!\s+(?:role|position)\b)){_SKILL_MIX}"
     r"|^[\W_]*(?:full[- ]time,?\s+)?hybrid\s+(?:work(?:ing)?\s+)?(?:arrangement|schedule|position|role|job)\b" + _SKILL_MIX, re.I)
 _HYBRID_LABEL = re.compile(rf"\b(?:{_LABEL}|telecommuting\s+options|work\s+schedule){_VALUE}hybrid\b(?!\s*(?:/|or\b))", re.I)
+# "Work Mode: On-Site / Hybrid" is Hybrid (user decision, December 28, 2026). With remote as one more
+# choice this says nothing, and the single labels around it decide as before.
+_CHOICE = r"\s*(?:[/|]|,(?:\s*or\b)?|\bor\b)\s*"
+_ON_SITE_OR_HYBRID_LABEL = re.compile(
+    rf"\b(?:{_LABEL}|telecommuting\s+options|work\s+schedule){_VALUE}"
+    rf"(?:on[- ]?site{_CHOICE}hybrid\b(?!\s+(?:cloud|infrastructure|data)\b)|hybrid{_CHOICE}on[- ]?site\b)"
+    rf"(?!(?:[^\S\n]|[/|,(&+–—-]\n?){{0,12}}(?:\w+[^\S\n]+){{0,2}}?{_REMOTE_WORK}\b)", re.I)
 _NUMBER = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
 _OFFICE_WORDS = r"(?:on[- ]?site|in[- ](?:the[- ]|our[- ]|an?[- ])?(?:\w+\s+)?office|in[- ]person|(?:from|to|into)\s+(?:the|our)\s+(?:\w+\s+)?office)"
 _DAYS = rf"(?P<{{0}}>\d|one|two|three|four|five)(?:\s*(?:-|–|to|or)\s*(?:\d|two|three|four|five))?\s*(?:\+\s*)?days?\s*(?:/|(?:a|per|each|every)\s+)\s*week"
@@ -282,7 +289,9 @@ class TextFacts:
 
 
 _NO_FACTS = TextFacts()
-_facts = TextResults("work", lambda facts: [sorted(facts.modes), sorted(facts.countries), sorted(facts.preferred)],
+# Raise the number when the reading changes. The saved file is also bound to the source files, but an
+# application that is still running during an update saves its old answers beside the new files.
+_facts = TextResults("work 2", lambda facts: [sorted(facts.modes), sorted(facts.countries), sorted(facts.preferred)],
                      lambda saved: TextFacts(*map(frozenset, saved)))
 
 
@@ -326,7 +335,7 @@ def _read_description(text) -> TextFacts:
             or _REMOTE_OTHERWISE.search(text)):
         modes.add(REMOTE)
     # A label and its value can be on two lines.
-    if _HYBRID_LABEL.search(kept):
+    if _HYBRID_LABEL.search(kept) or _ON_SITE_OR_HYBRID_LABEL.search(kept):
         modes.add(HYBRID)
     if _ON_SITE_LABEL.search(kept):
         modes.add(ON_SITE)

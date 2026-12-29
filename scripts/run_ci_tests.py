@@ -169,6 +169,7 @@ CI_TESTS = [
 # pytest run executes them in full.
 PYTEST_ONLY = {
     "src/test_consolidated_workflow.py",
+    "src/test_combined_work_mode.py",
     "src/test_icims_results_frame.py",
     "src/test_p2_p3a_dispatch_membership.py",
     "src/test_ingestion_persistence_boundaries.py",
