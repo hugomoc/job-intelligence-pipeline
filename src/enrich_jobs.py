@@ -236,7 +236,9 @@ def validate_description_update(job, update, official_resolution, identity_valid
         # the ATS-reported company in exact agreement before a description is kept.
         raise ValueError("An ownership-unverified ATS description requires exact agreement "
                          "with the ATS-reported company")
-    if update.status == "enriched" and not validate_enrichment_identity(job, update).accepted:
+    from src.enrichment import workday_names
+    if update.status == "enriched" and not workday_names.accept(
+            job, update, validate_enrichment_identity(job, update)).accepted:
         raise ValueError("A description that is not covered by a verification requires its own "
                          "accepted identity")
     return False
@@ -783,8 +785,10 @@ def registry_alias_keys(job, resolved_company) -> set[str]:
 
 def registry_company_agrees(job, result) -> bool:
     """Exact ATS-reported company, or an alias independently established for this
-    employer and read from the registry itself (never from the caller)."""
-    if ats_company_agrees(job.get("company_name"), result):
+    employer and read from the registry itself (never from the caller), or a Workday
+    posting that states a legal or internal name of the alert's company (J-03, matched only)."""
+    from src.enrichment import workday_names
+    if ats_company_agrees(job.get("company_name"), result) or workday_names.agrees(job, result):
         return True
     from src import employer_ownership_registry as registry
     aliases = registry.authoritative_aliases(normalize_company_name(job.get("company_name")))
