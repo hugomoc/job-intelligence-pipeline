@@ -1218,12 +1218,15 @@ def validate_candidate_result(
         return None
 
     company = job.get("company_name")
+    # J-03 gives a match only: verification needs the company check that this posting did not pass,
+    # even when the employer's own site links to the Workday account (chain or registry).
+    matched_only = validation.reason == workday_names.ACCEPTED
     verified = VerifiedOfficialJob(
         candidate=candidate,
         result=result,
         validation=validation,
-        official_eligible=official_verification_eligible(candidate, result, company),
-        ownership_attested=candidate_ownership_attested(candidate, result, company),
+        official_eligible=not matched_only and official_verification_eligible(candidate, result, company),
+        ownership_attested=not matched_only and candidate_ownership_attested(candidate, result, company),
         exact_original_posting=bool(identity_proof["resolved_posting_key"]
                                     and identity_proof["trusted_original_posting_key"]
                                     == identity_proof["resolved_posting_key"]),

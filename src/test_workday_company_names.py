@@ -392,3 +392,110 @@ def test_the_whole_run_saves_no_match_when_the_posting_names_another_employer_or
             assert description("j03") == ""          # the company-site rule refuses it too
 
     with_temp_database(scenario)
+
+
+# ---------------------------------------------------------------- a confirmed employer site (review of 9a686c1)
+# The employer's own site links to the Workday account, so the posting's ownership is attested. A J-03
+# acceptance must still be only matched: verification needs the company check that J-03 does not pass,
+# and the save refuses a verified result without it (no description and no attempt row were saved).
+CONFIRMED = ["cisco", "morgan_lewis", "wellington", "greystar_linkedin", "chg_healthcare"]
+ALERT = "https://jobright.ai/jobs/info/0123456789abcdef01234567"
+
+
+def employer_run(case, *, registry):
+    """The whole batch when the employer's site links to the Workday account: a fresh chain from the
+    employer's generated root, or registry proof admitted before the run (the root is then not read)."""
+    from src.enrichment.employer_careers import corporate_roots
+    from src.test_enrich_jobs_official_retry import admit_chain_to_registry, insert_raw_job, ownership_proof
+    from src.test_p1c1_ownership_enforcement import Web as BatchWeb, organization, run_batch
+    careers = case.url.split("/job/")[0]
+    root = corporate_roots(case.alert_company)[0]
+    pages = {careers: f"<title>Jobs</title><a href='{case.url}'>{case.title}</a>", case.url: page(case)}
+    if registry:
+        admit_chain_to_registry(ownership_proof(case.alert_company, careers, case.url), case.alert_company)
+    else:
+        pages[root] = organization(case.alert_company, root, f"<a href='{careers}'>Careers</a>")
+    insert_raw_job("j03", source="jobright", title=case.alert_title, company_name=case.alert_company,
+                   location=case.alert_location, apply_url=ALERT)
+    web = BatchWeb(pages, status={ALERT: 404})
+    summary = run_batch("j03", web)
+    assert (root in web.requests) is not registry       # the proof used is the one this test means
+    assert case.url in web.requests
+    return summary.source_outcomes["jobright"]
+
+
+@pytest.mark.parametrize("registry", [False, True], ids=["fresh chain", "registry proof"])
+@pytest.mark.parametrize("name", CONFIRMED)
+def test_a_confirmed_employer_site_still_gives_only_a_match(name, registry):
+    from src import enrich_jobs
+    from src.test_enrich_jobs_official_retry import with_temp_database
+    from src.test_p1c1_ownership_enforcement import attempt, description
+
+    def scenario():
+        outcome = employer_run(BY_NAME[name], registry=registry)
+        row = attempt("j03")
+        assert row, "no attempt row was saved"
+        assert row["official_url_status"] == OFFICIAL_MATCHED_UNVERIFIED, row.get("official_url_validation_reason")
+        assert row["official_job_url"] is None
+        assert row["description_source"] == enrich_jobs.DESCRIPTION_SOURCE_MATCHED_UNVERIFIED
+        assert "data pipelines" in description("j03")
+        assert enrich_jobs.ownership_grade_verified_key(row) == ""
+        assert (outcome["newly_matched"], outcome["newly_verified"]) == (1, 0)
+
+    with_temp_database(scenario)
+
+
+@pytest.mark.parametrize("registry", [False, True], ids=["fresh chain", "registry proof"])
+@pytest.mark.parametrize("name", CONFIRMED)
+def test_a_confirmed_employer_site_still_verifies_a_posting_stating_the_exact_company(name, registry):
+    from src.test_enrich_jobs_official_retry import with_temp_database
+    from src.test_p1c1_ownership_enforcement import attempt, description
+
+    def scenario():
+        case = replace(BY_NAME[name], stated=BY_NAME[name].alert_company)
+        outcome = employer_run(case, registry=registry)
+        row = attempt("j03")
+        assert row["official_url_status"] == resolver.OFFICIAL_FOUND_VERIFIED, row.get("official_url_validation_reason")
+        assert row["official_job_url"] == case.url and row["official_url_source"] == "employer"
+        assert "data pipelines" in description("j03")
+        assert (outcome["newly_matched"], outcome["newly_verified"]) == (0, 1)
+
+    with_temp_database(scenario)
+
+
+
+def test_a_saved_verified_posting_read_again_is_not_accepted_by_the_j03_rule():
+    """A job whose Workday posting was verified earlier is read again directly, and Workday now states a
+    legal name. That re-read uses the identity check J-03 leaves alone: refused as before, nothing saved."""
+    from src import enrich_jobs
+    from src.enrichment.job_description import JobDescriptionResult, extract_job_description_from_html
+    from src.test_verified_official_description import in_db, persist
+    from src.verified_posting_identity import verified_posting_key_from_url
+    from src.enrichment import workday_names
+    case = BY_NAME["cisco"]
+    saved = dict(record_key="j03", title=case.alert_title, company_name=case.alert_company, source="jobright",
+                 apply_url=ALERT, location=case.alert_location, description="", current_word_count=0,
+                 description_word_count=0, needs_description_enrichment=True, official_url_status="FOUND_VERIFIED",
+                 official_job_url=case.url, verified_posting_key=verified_posting_key_from_url(case.url),
+                 verified_posting_key_source="official_found_verified", verified_posting_key_trust="trusted",
+                 official_url_source="workday", official_url_confidence=1.0)
+    fetched = extract_job_description_from_html(case.url, case.url, 200, page(case))
+    alert = JobDescriptionResult(requested_url=ALERT, final_url=ALERT, status="blocked", http_status=403,
+                                 extraction_method=None, description="", word_count=0, error_message="blocked")
+
+    def run():
+        persist(saved)
+        assert enrich_jobs.trusted_known_official_description_url(saved)
+        with patch.object(resolver, "fetch_job_description", return_value=fetched), \
+                patch.object(resolver, "fetch_dynamic_job_description", return_value=None), \
+                patch.object(enrich_jobs, "fetch_job_description", return_value=alert), \
+                patch.object(enrich_jobs, "resolve_official_job", side_effect=AssertionError("search")), \
+                patch.object(enrich_jobs, "update_job_description", return_value=True) as save:
+            outcome = enrich_jobs.process_enrichment_job(saved, object())
+        assert workday_names.agrees(saved, fetched)          # J-03 would accept this posting elsewhere
+        assert (outcome.identity_validation.accepted, outcome.identity_validation.reason) == (False, "company mismatch")
+        assert outcome.stored_status == "resolution_rejected"
+        save.assert_not_called()
+        return True
+
+    assert in_db(run)
