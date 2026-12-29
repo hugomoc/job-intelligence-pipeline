@@ -493,7 +493,7 @@ def render_assessment_badges(job: dict, pipeline_label: str) -> None:
         "display:inline-flex;align-items:center;font-weight:700;line-height:1;"
     )
     if score is None:
-        label = STATUS_LABELS.get("residency_ineligible") if recommendation == "residency_ineligible" else "Unscored"
+        label = STATUS_LABELS[recommendation] if recommendation in ("residency_ineligible", "skip") else "Unscored"
         badges = (
             f'<span style="{style}font-size:14px;" '
             f'title="{escape(pipeline_label, quote=True)}">{label}</span>'
@@ -1844,7 +1844,7 @@ with jobs_tab:
         filtered_jobs = [
             job
             for job in filtered_jobs
-            if job.get("ai_score") is None
+            if job.get("ai_score") is None and effective_recommendation(job) != "skip"
         ]
     elif recommendation_filter != "All":
         filtered_jobs = [

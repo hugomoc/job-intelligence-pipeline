@@ -173,6 +173,7 @@ PYTEST_ONLY = {
     "src/test_combined_work_mode.py",
     "src/test_far_jobs_hidden.py",
     "src/test_far_jobs_not_searched.py",
+    "src/test_title_gap_jobs_not_scored.py",
     "src/test_icims_results_frame.py",
     "src/test_p2_p3a_dispatch_membership.py",
     "src/test_ingestion_persistence_boundaries.py",

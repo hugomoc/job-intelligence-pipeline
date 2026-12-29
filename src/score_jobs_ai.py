@@ -353,7 +353,10 @@ def load_candidate_jobs(
                 if job["record_key"] not in left_out
                 and classify_scoring_title(job["title"]).category != FILTERED_OUT
                 and job_residency(job, candidate_residency).status != INELIGIBLE]
-        from src.repositories.recommendation_repository import _in_location_order, _without_far_jobs, job_locations
+        from src.repositories.recommendation_repository import (
+            _in_location_order, _without_far_jobs, apply_admission_gate, job_locations)
+        apply_admission_gate(jobs, resume_hash)             # attaches what the title asks for
+        jobs = [job for job in jobs if not job.get("critical_skill_gaps")]
         locations = job_locations(connection, [job["record_key"] for job in jobs], resume_hash)
     return _in_location_order(_without_far_jobs(jobs, locations), locations)[:limit]
 

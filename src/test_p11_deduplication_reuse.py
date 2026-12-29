@@ -525,7 +525,7 @@ def test_r2_restrictions_and_gates_stay_inside_their_own_group(isolated_db, monk
     save_proven("restricted", GH, entry)
     save_proven("independent", OTHER_REQ, entry, source="wellfound")
     _exclude_admission(monkeypatch, "restricted", admission_decision="exclude", critical_skill_gaps=["Rust"])
-    assert sorted(scoring_queue()) == ["independent", "restricted"]     # user decision, December 24, 2026
+    assert scoring_queue() == ["independent"]                    # a title gap is not scored (user decision, December 29, 2026)
     assert [job["record_key"] for job in screening_queue()] == ["independent"]
 
 

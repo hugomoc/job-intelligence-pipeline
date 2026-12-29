@@ -260,4 +260,7 @@ def effective_recommendation(job):
     """Keep saved AI analysis intact while deriving the actionable recommendation."""
     if residency_restriction(job):
         return "residency_ineligible"
+    if (job.get("critical_skill_gaps") and job.get("ai_score") is None
+            and (job.get("application_status") or "new") == "new"):
+        return "skip"               # the title decides, so the AI is not asked and there is no number
     return str(job.get("recommendation") or "").lower()

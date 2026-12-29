@@ -1,7 +1,8 @@
 """A job whose title asks for something the resume does not show is visible, with a low score.
 
 Before December 24, 2026 such a job ("Principal", "Senior/Staff", "Databricks", "Power BI") was
-hidden from the Jobs page and never scored. The scratch database and the real loaders are used;
+hidden from the Jobs page and never scored. Since December 29, 2026 the page shows it as SKIP and the
+queues do not ask the AI (test_title_gap_jobs_not_scored.py). The scratch database and the real loaders are used;
 nothing contacts a live site or an AI.
 """
 import pytest
@@ -51,8 +52,8 @@ def test_the_jobs_page_shows_them_in_low_fit_and_says_why(gap_jobs):
     assert not any(TITLE_GAP in item.value for item in compact_card_app().caption)
 
 
-def test_they_are_scored_only_with_a_full_description(gap_jobs):
-    assert queue() == {*TITLES, "plain"}
+def test_only_the_job_without_a_gap_is_scored(gap_jobs):
+    assert queue() == {"plain"}
 
 
 def test_a_target_job_with_few_matching_skills_is_scored(db, monkeypatch):  # noqa: F811

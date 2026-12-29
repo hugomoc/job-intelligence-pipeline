@@ -1635,8 +1635,8 @@ def apply_admission_gate(
 
     ``include_low_priority`` keeps soft/uncertain target-lane jobs visible. A title that asks for
     something the resume does not show (Databricks, Power BI, Principal) is kept only with
-    ``keep_title_gaps``: the Jobs page shows such a job in Low fit, and scoring gives it a low
-    score (user decision, December 24, 2026). The description queue still leaves it out.
+    ``keep_title_gaps``: the Jobs page shows such a job in Low fit as SKIP. The description queue and,
+    since December 29, 2026 (user decision), the scoring queue leave it out.
     """
     resume_profile = load_resume_profile_payload(resume_hash, snapshot=snapshot)
 
@@ -3509,12 +3509,13 @@ def load_candidate_jobs(
     # Assessment eligibility (not UI visibility): trusted sources, or an
     # unverified job whose own stored description is a FULL_JD.
     assessable = {job["record_key"] for job in filter_assessment_eligible_jobs(candidates)}
-    # What the title asks for lowers the score and never hides the job, and few matching skills never
-    # stop a target title (user decision, December 24, 2026).
+    # Few matching skills never stop a target title (user decision, December 24, 2026). A title that asks
+    # for something the resume does not show is SKIP without asking the AI (December 29, 2026).
     admitted = {job["record_key"] for job in apply_admission_gate(
         jobs=candidates, resume_hash=resume_hash, include_low_priority=False)}
-    scored = admitted | typed_role | {job["record_key"] for job in candidates if job.get("critical_skill_gaps")
-                         or classify_job_title(job["title"]).matched_pattern is not None}
+    scored = admitted | typed_role | {job["record_key"] for job in candidates
+                                      if classify_job_title(job["title"]).matched_pattern is not None}
+    scored -= {job["record_key"] for job in candidates if job.get("critical_skill_gaps")}
     blocked = {job["posting_group"] for job in [*candidates, *aliases]
                if job["record_key"] not in typed_role and (
                    _outside_target_title(job) or classify_scoring_title(job["title"]).category == FILTERED_OUT)
