@@ -109,9 +109,11 @@ def test_the_flag_switches_it_off_in_the_app(steps, monkeypatch):
 def test_a_failed_search_does_not_stop_scoring(steps, monkeypatch):
     def fails(*args, **options):
         raise service.DailyWorkflowError("The job board search stopped with an error (ValueError).")
-    monkeypatch.setattr(service, "run_job_board_search", fails)
-    app = open_app()
-    button(app, DAILY).click().run()
+    # Put back here: ``steps`` ends before ``monkeypatch``, which would leave its stand-in for later test files.
+    with monkeypatch.context() as inner:
+        inner.setattr(service, "run_job_board_search", fails)
+        app = open_app()
+        button(app, DAILY).click().run()
     assert names(steps)[-1] == "scoring" and "The next run continues it." in shown(app)
 
 
