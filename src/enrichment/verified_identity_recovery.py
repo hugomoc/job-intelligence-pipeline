@@ -23,6 +23,7 @@ from src.enrichment.job_identity import (
     validate_job_identity,
 )
 from src.enrichment.official_job_resolver import (
+    BOARD_READER_SITES,
     KNOWN_ATS_DOMAINS,
     OFFICIAL_FOUND_VERIFIED,
     ats_type_for_url,
@@ -103,6 +104,11 @@ def supported_specific_posting_key(
     try:
         host = (urlsplit(_text(url)).hostname or "").casefold().rstrip(".")
         provider = ats_type_for_url(_text(url))
+        if provider in BOARD_READER_SITES:
+            # One exact posting only: never a job list, careers home or application step (J-08).
+            from src.enrichment.ats.board_postings import posting_scope
+            if posting_scope(_text(url)) is None:
+                return ""
         if not provider:
             if not allow_employer:
                 return ""

@@ -500,9 +500,12 @@ def _source_posting_locator(url):
         return ""
     if host == "awstrack.me" or host.endswith(".awstrack.me"):
         return ""
-    if ats_type_for_url(url):
+    from src.enrichment.official_job_resolver import BOARD_READER_SITES
+    if ats_type_for_url(url) not in (None, *BOARD_READER_SITES):
         return scoped_posting_key(verified_posting_key_from_url(url), url)
-    if is_shared_recruiting_platform(url) or any(domain in host for domain in KNOWN_ATS_DOMAINS):
+    # The sites recognised for J-08 keep their exact-link identity here, as before.
+    if is_shared_recruiting_platform(url) or any(
+            domain in host for domain, kind in KNOWN_ATS_DOMAINS.items() if kind not in BOARD_READER_SITES):
         return ""
 
     path = parts.path.rstrip("/")

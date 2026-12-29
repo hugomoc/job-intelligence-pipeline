@@ -202,6 +202,8 @@ def primary_occupation(title: str | None) -> str | None:
 AUTHORITATIVE_LOCATION_SOURCES = {
     "breezy_embedded_position",
     "jobposting_json_ld", "greenhouse_remix_jobPost", "greenhouse_job_board_api", "workday_posting_api",
+    # The job site's own data for the exact posting (J-08; src/enrichment/ats/board_postings.py).
+    "oracle_requisition_api", "bamboohr_careers_api", "teamtailor_job_feed", "gem_job_board_api",
 }
 AUTHORITATIVE_CITY_MATCH = "matching authoritative city and state"
 US_REGIONS = dict(pair.split(":") for pair in (

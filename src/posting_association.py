@@ -5,7 +5,7 @@ import re
 from urllib.parse import parse_qsl, urlsplit
 
 from src.enrichment.ats.greenhouse import greenhouse_posting_scope
-from src.enrichment.official_job_resolver import ats_type_for_url
+from src.enrichment.official_job_resolver import BOARD_READER_SITES, ats_type_for_url
 from src.job_domains import is_third_party_url, posting_key_can_be_trusted
 from src.verified_posting_identity import (
     JOB_ID_QUERY_PARAMETERS, breezy_posting_scope, hosted_tenant_posting_scope,
@@ -89,7 +89,8 @@ def scoped_posting_key(stored_key: str | None, url: str | None) -> str:
         if len(ids) > 1 or "" in ids:
             return ""
         provider = ats_type_for_url(url)
-        if not provider:
+        if not provider or provider in BOARD_READER_SITES:
+            # The sites recognised for J-08 keep their exact-link identity, as before.
             # Exact specific non-ATS URLs only. A purported ATS key may never
             # pass through this branch via a substring/lookalike hostname.
             normalized = normalize_official_url(url)
