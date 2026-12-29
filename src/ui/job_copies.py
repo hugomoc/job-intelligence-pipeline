@@ -37,6 +37,20 @@ def matches_status(job, selected) -> bool:
     return status == selected.casefold() and not (status == "new" and is_closed(job))
 
 
+def hide_far_jobs(jobs, show):
+    """(shown, hidden). The user will not relocate (decision, December 28, 2026): open New jobs that are
+    hybrid or on-site far from the resume's home wait behind a switch. Applied, Removed and Closed stay."""
+    far = [] if show else [job for job in jobs if job.get("far_from_home") and matches_status(job, "New")]
+    if not far:
+        return jobs, []
+    hidden = set(map(id, far))
+    return [job for job in jobs if id(job) not in hidden], far
+
+
+def far_note(count) -> str:
+    return f"{count} job{'' if count == 1 else 's'} far from home {'is' if count == 1 else 'are'} hidden"
+
+
 def closed_note(job) -> str | None:
     """Closed, Possibly closed or Not checked, from the pages opened for this job."""
     if job.get("job_closed"):
@@ -91,7 +105,8 @@ def render_copies(st, job) -> None:
                 link.caption(target.label)
 
 
-def render_waiting(st, waiting, archived, render_job, page_sizes, paginate, earlier_roles, relevant) -> None:
+def render_waiting(st, waiting, archived, render_job, page_sizes, paginate, earlier_roles, relevant,
+                   show_far=False) -> None:
     """Jobs without a full description, newest alert first. Low-fit jobs stay out, as in the Jobs tab."""
     st.caption("These jobs have no complete description yet. A job you never acted on is archived once its latest "
                "alert is more than 45 days old: it is no longer searched, and a new alert brings it back.")
@@ -105,12 +120,16 @@ def render_waiting(st, waiting, archived, render_job, page_sizes, paginate, earl
     found = len(jobs)
     if not low_fit:
         jobs = relevant(jobs)       # only the list being shown: this runs on every click
+    low = found - len(jobs)
+    jobs, far = hide_far_jobs(jobs, show_far)
     total = max(1, -(-len(jobs) // int(size)))
     if st.session_state.get("waiting-page", 1) > total:
         st.session_state["waiting-page"] = total
     page = columns[3].number_input("Page", min_value=1, max_value=total, step=1, key="waiting-page")
     shown = paginate(jobs, int(page), int(size))
-    hidden = f" {found - len(jobs)} low-fit jobs hidden." if found > len(jobs) else ""
+    hidden = f" {low} low-fit jobs hidden." if low else ""
+    if far:
+        hidden += f" {far_note(len(far))}; the switch is in the Jobs tab."
     st.caption(f"{len(jobs)} jobs. Page {int(page)} of {total}.{hidden}")
     if not jobs:
         st.info("No jobs here.")
