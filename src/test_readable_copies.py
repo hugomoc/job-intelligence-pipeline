@@ -32,16 +32,16 @@ def copy_page(**changes):
 
 
 def recover(monkeypatch, hits, pages, name="job1", **fields):
-    world = World(pages, hits=hits)
+    world = World({ALERT: httpx.Response(403), **pages}, hits=hits)      # the alert site refuses unless given
     with recovery(monkeypatch, [job(**fields)]):
         run(world)
         return world, dict(card_job(name), attempt=attempt(name), state=stored(name))
 
 
 def assert_not_used(world, row):
-    """The copy gave nothing, so the alert's own link was read last, as before."""
+    """The copy gave nothing. It was read last, after the alert's own link (December 28, 2026)."""
     assert row["state"] != "FULL_JD" and not row["description"]
-    assert world.order[-1] == "alert"
+    assert world.order[-2:] == ["alert", "search_result"] and world.urls("alert") == [ALERT]
 
 
 def test_raymond_james_copy_on_built_in_gives_the_description(monkeypatch):
@@ -50,7 +50,7 @@ def test_raymond_james_copy_on_built_in_gives_the_description(monkeypatch):
     same_copy = "https://www.builtinaustin.com/job/lead-data-engineer-enterprise-platforms/12252943"
     world, row = recover(monkeypatch, [glassdoor, unrelated, COPY, same_copy], {COPY: copy_page(), ALERT: page()})
     assert row["state"] == "FULL_JD" and row["description_source"] == "copy_builtin"
-    assert COPY in world.urls("search_result") and world.urls("alert") == []
+    assert world.order[-2:] == ["alert", "search_result"] and world.trace[-1][2] == COPY    # the alert showed another job
     assert not {glassdoor, unrelated, same_copy} & {url for _, _, url in world.trace}
 
 

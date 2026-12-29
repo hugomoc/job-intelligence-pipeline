@@ -4255,9 +4255,10 @@ def process_enrichment_job(
 
     # R-01 retrieval order, for the description and the application link alike:
     # employer careers site, the company's ATS, public search, and only then the
-    # original alert URL. A later stage runs only for an objective that is still
-    # incomplete, whatever the alert's source. Staffing agencies keep their
-    # approved route: own listings, then the alert, then manual review (no search).
+    # original alert URL. A readable copy on another site comes after the alert, for
+    # the description only (user decision, December 28, 2026). A later stage runs only
+    # for an objective that is still incomplete, whatever the alert's source. Staffing
+    # agencies keep their approved route: own listings, then the alert, then manual review (no search).
     agency = is_staffing_agency(job.get("company_name"))
     job["retrieval_order"] = "staffing_agency" if agency else "direct_employer"
     guard = guard_of(client)
@@ -4507,27 +4508,25 @@ def process_enrichment_job(
                 official_url_validation_reason="rate-limited host paused: " + ", ".join(paused_hosts),
                 resolved_title=None, resolved_company=None, resolved_location=None)
 
-    # The company's own page that could not be proven official, else a readable copy on Built In
-    # Dice or another public page, for the description only. Its page is never a link of this job: only the text,
-    # and where it came from, are kept.
-    if (needs_description and not description_complete and not agency and not paused_hosts
-            and search_outcome is not None and public_search_concluded(job, search_outcome)):
-        from src.enrichment.readable_copies import read_copy
-        from src.enrichment.company_pages import read_page
-        copy = read_page(job)
-        applied = copy is not None and apply_or_stage(copy)
-        if applied:
-            trace_stage("company_page", "accepted")
-        else:
-            copy = read_copy(job, client)
-            applied = copy is not None and apply_or_stage(copy)
-            trace_stage("readable_copy", copy.extraction_method if applied else "none")
-        if applied:
-            updated, stored_status, stored_error = True, "enriched", None
-            if not has_link():
-                result, identity_validation = replace(copy, final_url=None), None
+    def use_text_only(page) -> bool:
+        """The page is never a link of this job: only its text, and where it came from, are kept."""
+        nonlocal result, identity_validation, stored_status, stored_error, updated
+        if page is None or not apply_or_stage(page):
+            return False
+        updated, stored_status, stored_error = True, "enriched", None
+        if not has_link():
+            result, identity_validation = replace(page, final_url=None), None
+        return True
 
-    # The original alert URL, last.
+    # The company's own page that could not be proven official, for the description only.
+    other_pages_allowed = bool(not agency and not paused_hosts and search_outcome is not None
+                               and public_search_concluded(job, search_outcome))
+    if needs_description and not description_complete and other_pages_allowed:
+        from src.enrichment.company_pages import read_page
+        if use_text_only(read_page(job)):
+            trace_stage("company_page", "accepted")
+
+    # The original alert URL: the last page that is this job's own.
     if needs_description and not description_complete and not source_reused and not source_is_company_ats:
         if job.get("link_unproven") and search_ready:
             # The stored link may open a different job, so nothing is read from it.
@@ -4570,6 +4569,21 @@ def process_enrichment_job(
 
     if known_candidate_verification is not None and known_candidate_verification.official_resolution is not None:
         absorb(known_candidate_verification.official_resolution)
+
+    # Last, a readable copy on Built In, Dice or another public page, for the description only. It
+    # shows the same company, title and place, which can still be another job of that company, so
+    # the alert's own page comes first. A job that its own page calls closed or gone needs no copy.
+    if (needs_description and not description_complete and other_pages_allowed
+            and source_result.http_status not in EXPIRED_HTTP_STATUSES
+            and not (source_fetched and reading(job, source_result).state == "CLOSED")):
+        from src.enrichment.readable_copies import read_copy
+        copy = read_copy(job, client)
+        copied = use_text_only(copy)
+        trace_stage("readable_copy", copy.extraction_method if copied else "none")
+        if copied and job["paused_hosts"]:
+            # The rate-limited alert is no longer needed: the job is not deferred for it.
+            pauses.undefer(job["record_key"], job["paused_hosts"])
+            job["paused_hosts"] = ()
 
     if not search_ready and (search_wanted or paused_hosts or (
             direct_interrupted and not objectives_met() and public_search_providers())):
