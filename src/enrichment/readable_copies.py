@@ -1,8 +1,9 @@
 """Descriptions from readable copies of a job on Built In or Dice (user decision, December 24, 2026).
 
 The public search often finds the right job on a site that may be read, although its link can
-never be the employer's. When the company site, the job boards and the search gave no full
-description, up to two such results are read before the alert's own link.
+never be the employer's. When the company site, the job boards, the search and the alert's own
+page gave no full description, up to two such results are read last (user decision, December 28,
+2026): a copy can still be another job of the same company, the alert's page is the job itself.
 
 A copy supplies the description only. It never becomes an official, verified or matched link,
 and it is accepted only on what its own page shows: the same company, the same full title, a

@@ -41,7 +41,7 @@ def test_a_page_of_the_same_job_gives_the_description_and_no_job_link(monkeypatc
         assert not row["resolved_candidate_url"] and not row["verified_posting_key"]
         assert select_job_open_target(card).url != LADDERS
         assert card_note(card) == f"Description from another site: [open page]({LADDERS}) (not verified)"
-    assert world.urls("alert") == []
+    assert world.urls("alert") == [ALERT] and world.trace[-1][2] == LADDERS     # last, after the alert showed another job
 
 
 def test_step_page_names_beast_industries(monkeypatch):

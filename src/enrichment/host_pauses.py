@@ -188,6 +188,11 @@ class RateLimitGuard:
         for host in hosts:
             self.deferred.setdefault(host, set()).add(str(record_key))
 
+    def undefer(self, record_key, hosts) -> None:
+        """The job was completed in this run without these hosts after all."""
+        for host in hosts:
+            self.deferred.get(host, set()).discard(str(record_key))
+
     def skip_guess(self, record_key, hosts) -> None:
         for host in hosts:
             self.went_on.setdefault(host, set()).add(str(record_key))
