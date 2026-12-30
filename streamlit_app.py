@@ -937,6 +937,12 @@ def show_run_error(error, text):
 
 
 from src.workflow_observability import Workflow, bind, stage
+from src import code_version, run_journal
+try:
+    code_version.startup()                # once per app start: the commit and code files it started with
+    run_journal.finish_crashed_runs()     # once per app start: a zip for each run that crashed (J-07)
+except Exception:
+    pass
 workflow_kind = next((kind for clicked, kind in (
     (run_daily_clicked, "daily"), (run_ingestion_clicked, "ingestion"),
     (enrich_descriptions_clicked, "enrichment"), (score_backlog_clicked, "scoring")
@@ -957,7 +963,8 @@ def show_workflow_recording(evaluation=None, jobs=None):
     elif observed_workflow.consolidated_publication in {"failed", "unavailable"}:
         st.warning(f"The daily workflow log was not saved: {observed_workflow.problem or 'the reason is unknown'}.")
     for name, problem in observed_workflow.log_problems.items():
-        st.warning(f"The {run_logs.NAMES[name]} log was not saved: {problem}.")
+        st.warning(f"The {run_logs.NAMES.get(name, name)} log was not saved: {problem}.")
+    run_logs.show_run_results(st, observed_workflow)
 
 
 @contextmanager
@@ -1332,10 +1339,10 @@ def enrichment_step():
         show_run_error(error, "Job descriptions could not be enriched. Please try again later.")
 
 
-def job_board_step(*, again=False):
+def job_board_step(*, again=False, workflow=None):
     """The job board search, in the daily run or alone (``again``). Scoring goes on whatever happens here."""
     try:
-        with preserve_workflow_on_error(handled=(DailyWorkflowError,)), bind(observed_workflow), \
+        with preserve_workflow_on_error(handled=(DailyWorkflowError,)), bind(workflow or observed_workflow), \
                 st.status("Searching job boards...", expanded=True) as status:
             report = run_job_board_search(
                 resume_hash=st.session_state.get("resume_hash"), again=again, enabled=search_job_boards,
@@ -1461,8 +1468,13 @@ def employer_lookup_step():
         st.warning("Employer lookups could not complete. Unresolved postings remain unconfirmed.")
 
 
+if check_current_postings_clicked and observed_workflow is None:
+    observed_workflow = Workflow("posting_check")        # the posting check saves its logs too (J-07)
 if check_current_postings_clicked and enrichment_result is None:
-    run_lock.run_to_the_end(employer_lookup_step)
+    def employer_lookup_recorded():
+        with bind(observed_workflow):
+            employer_lookup_step()
+    run_lock.run_to_the_end(employer_lookup_recorded)
 
 @contextmanager
 def reading_page_data():
@@ -1565,7 +1577,7 @@ with jobs_tab:
                     with st.spinner("Checking current posting actionability…"):
                         activity_jobs = (all_jobs if recovery_activity_keys is None else
                             [job for job in all_jobs if job["record_key"] in recovery_activity_keys])
-                        with run_lock.held(), bind(observed_workflow):
+                        with run_lock.held(), bind(observed_workflow), run_journal.in_step("13-closed-jobs"):
                             actionability_metrics = stage("actionability")(refresh_daily)(
                                 activity_jobs, guard=getattr(enrichment_result, "rate_limit_guard", None))
                     if getattr(enrichment_result, "run_summary", None) is not None:
@@ -2066,9 +2078,17 @@ with jobs_tab:
         view=(pagination_filter_state, page.current_page, int(page_size), st.session_state.get("resume_hash")))
 
 def search_boards_now():
+    board_run = Workflow("job_boards")                  # the search alone saves its logs too (J-07)
+
     def work():
-        st.session_state["board_search_result"] = (report := job_board_step(again=True)) and report.data()
-    run_lock.run_to_the_end(work)
+        st.session_state["board_search_result"] = (report := job_board_step(again=True, workflow=board_run)) \
+            and report.data()
+    try:
+        run_lock.run_to_the_end(work)
+    finally:
+        if board_run.outcome == "completed" and not st.session_state.get("board_search_result"):
+            board_run.outcome = "partial"
+        board_run.finish()
     if st.session_state["board_search_result"]:
         st.session_state["show_saved_jobs"] = True
         st.rerun()

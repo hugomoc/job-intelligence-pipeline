@@ -168,7 +168,16 @@ class RateLimitGuard:
             if now + seconds > self._until.get(host, 0):
                 self._until[host], self._basis[host] = now + seconds, basis
             self._needed.add(host)
+            from src import run_journal_steps
+            run_journal_steps.pause(host, guard=self, basis=basis)        # reporting only (J-07)
+        else:
+            from src import run_journal_steps
+            run_journal_steps.pause(host, guard=None, basis="LinkedIn's own pause rule")
         if sum(now - seen <= STOP_WINDOW_SECONDS for seen in self._latest.values()) >= STOP_HOSTS:
+            if not self.stopped:
+                from src import run_journal
+                run_journal.step_note(f"Limit reached: {STOP_HOSTS} different sites limited us within a minute, "
+                                      "so the work on more jobs stops; what was done is saved.", step="03-selection")
             self.stopped = True
 
     # One job at a time.

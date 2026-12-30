@@ -2787,6 +2787,8 @@ def score_resume_against_job_openai(
     client = OpenAI(
         api_key=api_key
     )
+    from src import run_journal_steps
+    client = run_journal_steps.watch_ai(client, "OpenAI")   # each call logged (J-07)
 
     sent: list[str] = []
     score_result = _valid_openai_score(

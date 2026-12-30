@@ -199,6 +199,8 @@ def screen_unscreened_jobs(
     if jobs:
         print(f"Screening {len(jobs)} jobs for resume fit before scoring.")
 
+    from src import run_journal, run_journal_steps     # readable run logs (J-07), reporting only
+    journal_job = None
     for index, job in enumerate(jobs, start=1):
         budget.used += 1
         attempts += 1
@@ -207,6 +209,10 @@ def screen_unscreened_jobs(
             f"{job.get('title') or 'Untitled job'} | "
             f"{job.get('company_name') or 'Unknown company'}"
         )
+        if journal_job is not None:
+            run_journal.clear_job(journal_job)
+        journal_job = run_journal.set_job(job)
+        run_journal_steps.scoring_turn(job, index, len(jobs), "eligibility screening")
 
         try:
             if use_openai_fallback:
@@ -272,6 +278,7 @@ def screen_unscreened_jobs(
 
         save_job_eligibility_decision(decision)
         screened += 1
+        run_journal_steps.screened(job, decision)
 
         if decision.analysis.decision == "eligible":
             eligible += 1
@@ -286,6 +293,8 @@ def screen_unscreened_jobs(
             f"({decision.analysis.confidence} confidence)."
         )
 
+    if journal_job is not None:
+        run_journal.clear_job(journal_job)
     return JobScreeningSummary(
         candidates_selected=len(jobs),
         screened=screened,

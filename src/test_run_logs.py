@@ -26,7 +26,9 @@ def diagnose(run, count):
 
 
 def saved(run, name="workflow"):
-    return (run.directory / f"{name}.log").read_text()
+    """A step's file, all of its parts (J-07); the recorder's final report is in 14-finish."""
+    from src import run_journal
+    return "\n".join(run_journal.read_lines(run.directory, "14-finish" if name == "workflow" else name)) + "\n"
 
 
 # --- 1. The daily log -------------------------------------------------------------------------
@@ -35,20 +37,21 @@ def test_a_daily_log_over_one_megabyte_is_saved_whole(recording):  # noqa: F811
     diagnose(recording, 8000)
     recording.finish()
     assert recording.consolidated_publication == "published", recording.problem
-    text = saved(recording)
+    text = recording.consolidated_log
     assert len(text.encode()) > obs.SUMMARY_LIMIT and text.count("\nOwnership | ") == 8000
-    assert "Final workflow report" in text and "were cut" not in text and text == recording.consolidated_log
+    assert "Final workflow report" in text and "were cut" not in text
+    # J-07: the report is in 14-finish; its candidate lines are in each step's own file instead.
+    assert "Final workflow report" in saved(recording) and "Ownership" not in saved(recording)
+    assert not (recording.directory / "workflow.log").exists()
 
 
-def test_a_log_over_its_own_limit_loses_only_its_oldest_diagnostics(recording, monkeypatch):  # noqa: F811
+def test_a_long_report_is_never_cut(recording, monkeypatch):  # noqa: F811
     monkeypatch.setattr(obs, "LOG_LIMIT", 40_000)
     diagnose(recording, 500)
     recording.finish()
-    text = saved(recording)
+    text = recording.consolidated_log
     kept = [int(line.split("candidates_found=")[1].split(" ")[0]) for line in text.splitlines() if line.startswith("Ownership")]
-    assert 0 < len(kept) < 500 and kept == list(range(500 - len(kept), 500))
-    assert f"{500 - len(kept)} older diagnostic lines were cut here" in text
-    assert len(text.encode()) <= 40_000 < len(text.encode()) + 400      # no more is cut than needed
+    assert kept == list(range(500)) and "were cut" not in text
     assert "Daily workflow | run_id=" in text and "Final workflow report" in text and "\nSearch | " in text
 
 
@@ -58,15 +61,16 @@ def test_a_log_over_its_own_limit_loses_only_its_oldest_diagnostics(recording, m
     (KeyError("x"), "KeyError: 'x'"),
 ])
 def test_a_failed_save_keeps_its_reason(recording, monkeypatch, error, reason):  # noqa: F811
-    publish = obs._publish
+    from src import run_journal
+    write = run_journal._Stream.write
 
-    def fails(path, data):
-        if path.name == "workflow.log":
+    def fails(stream, data):
+        if stream.stem == "14-finish" and b"final report" in data:
             raise error
-        publish(path, data)
-    monkeypatch.setattr(obs, "_publish", fails)
+        write(stream, data)
+    monkeypatch.setattr(run_journal._Stream, "write", fails)
     recording.finish()
-    assert recording.consolidated_publication == "failed" and recording.problem == reason
+    assert recording.consolidated_publication == "failed" and reason in recording.problem
 
 
 def test_reports_keep_their_own_limit(tmp_path):
@@ -88,27 +92,33 @@ def test_a_recorder_that_never_started_says_why(monkeypatch, tmp_path):
 # --- 2. The other logs in the run folder ------------------------------------------------------
 
 def test_the_full_enrichment_log_is_saved_with_the_run(world, recording):  # noqa: F811
+    """J-07: its lines are written to the step files while it works; no copy is saved at the end."""
     with obs.bind(recording):
         result = world(Web(pages=publishes(1)), [new_job(1), new_job(2)])
-    assert len(result.log_lines) > 5 and saved(recording, "enrichment").splitlines() == "\n".join(result.log_lines).splitlines()
-    assert (recording.directory / "enrichment.log").stat().st_mode & 0o777 == 0o600
+    assert len(result.log_lines) > 5 and not (recording.directory / "enrichment.log").exists()
+    selection = saved(recording, "03-selection")
+    assert "Turn 1 of 2: work on this job starts" in selection and "Turn 2 of 2" in selection
+    assert "Company site: Opened https://acmeanalytics1.com/" in saved(recording, "04-company-site")
+    assert (recording.directory / "04-company-site.log").stat().st_mode & 0o777 == 0o600
 
 
 def test_a_log_that_cannot_be_saved_never_fails_the_run(recording, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(obs, "_publish", lambda *args: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left on device")))
+    from src import run_journal
+    monkeypatch.setattr(run_journal._Stream, "write",
+                        lambda *args: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left on device")))
     with obs.bind(recording):
-        obs.save_run_log("enrichment", LONG)
-    assert recording.log_problems == {"enrichment": "No space left on device"}
+        obs.save_run_log("enrichment", LONG)                    # its lines are already in the step files
+        run_journal.note("a line", step="05-ats")
+    assert any("No space left on device" in problem for problem in recording.journal.problems)
     obs.save_run_log("enrichment", LONG)                        # no run is being recorded: nothing to do
 
 
-def test_a_long_log_is_cut_from_its_start(recording, monkeypatch):  # noqa: F811
+def test_a_long_log_is_never_cut_it_goes_on_in_parts(tmp_path, monkeypatch):
+    from src import run_journal
     monkeypatch.setattr(obs, "LOG_LIMIT", 2_000)
-    with obs.bind(recording):
-        obs.save_run_log("ingestion", LONG)
-    lines = saved(recording, "ingestion").splitlines()
-    assert "older lines were cut here" in lines[0] and lines[-1] == "line 1000"
-    assert int(lines[0].split()[0]) == 1000 - len(lines[1:])
+    obs._publish_parts(tmp_path, "ingestion", "\n".join(LONG) + "\n")
+    assert len(run_journal.parts(tmp_path, "ingestion")) > 3
+    assert list(run_journal.read_lines(tmp_path, "ingestion")) == list(LONG)
 
 
 # --- 3. Download ------------------------------------------------------------------------------
@@ -170,11 +180,16 @@ def test_every_log_can_be_downloaded_from_the_results_and_from_operations(isolat
     every = {f"Download {name} log" for name in ("email ingestion", "description enrichment", "AI scoring", "daily workflow")}
     results = {label: proto for block in (*app.status, app.tabs[0]) for label, proto in downloads(block).items()}
     assert every - {"Download AI scoring log"} <= results.keys()
-    assert downloads(app.tabs[-1]).keys() == every
-    assert all(proto.ignore_rerun for proto in [*results.values(), *downloads(app.tabs[-1]).values()])
+    # J-07: the zip of all logs at the end of the run, and in Operations > Run logs with each step's file.
+    assert any(label.startswith("Download all logs (zip, ") for label in results)
+    operations = downloads(app.tabs[-1])
+    assert any(label.startswith("Download all logs (zip, ") for label in operations)
+    assert "Download 00-summary · Summary" in operations
+    assert all(proto.ignore_rerun for proto in [*results.values(), *operations.values()])
 
     app = jobs_app()                                            # as after a restart
-    assert downloads(app.tabs[-1]).keys() == every and not downloads(app.tabs[0])
+    operations = downloads(app.tabs[-1])
+    assert any(label.startswith("Download all logs (zip, ") for label in operations) and not downloads(app.tabs[0])
     assert all(len(code.value.splitlines()) <= 300 for code in app.tabs[-1].code)
 
 
@@ -186,19 +201,18 @@ def test_the_saved_scoring_log_can_be_downloaded(isolated_db, jobs_app, monkeypa
 
 
 def test_the_app_says_why_the_daily_log_was_not_saved(isolated_db, jobs_app, monkeypatch, telemetry):  # noqa: F811
-    publish = obs._publish
-
-    def full(path, data):
-        if path.suffix == ".log":
-            raise OSError(errno.ENOSPC, "No space left on device")
-        publish(path, data)
-    monkeypatch.setattr(obs, "_publish", full)
+    from src import run_journal
+    monkeypatch.setattr(run_journal._Stream, "write",
+                        lambda *args: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left on device")))
     monkeypatch.setattr(service, "run_email_ingestion", lambda: summary_of(service.IngestionSummary, log_lines=LONG))
     monkeypatch.setattr(service, "run_description_enrichment", lambda **options: summary_of(service.EnrichmentSummary, log_lines=LONG))
     monkeypatch.setattr(service, "run_unscored_job_backlog",
                         lambda **options: summary_of(service.UiBacklogSummary, log_lines=LONG, resume_hash="r"))
     app = press(jobs_app(), "Ingest, enrich and score")
-    assert "The daily workflow log was not saved: No space left on device." in [warning.value for warning in app.warning]
+    warnings = [warning.value for warning in app.warning]
+    assert any(text.startswith("The daily workflow log was not saved: ") and "No space left on device" in text
+               for text in warnings)
+    assert any(text.startswith("The log of this run is incomplete: ") for text in warnings)
 
 
 # --- 4. Plain words ---------------------------------------------------------------------------
@@ -246,7 +260,7 @@ def test_the_logs_use_the_same_words(world, recording):  # noqa: F811
     recording.finish()
     assert result.queue_coverage["postings"]["pending_paid_search"] == 2
     words = "2 jobs wait for a search"
-    assert f"Enrichment coverage | status={words}" in saved(recording)
+    assert f"Enrichment coverage / status={words}" in saved(recording)
     assert words in result.log_lines[-1] and "incomplete" not in result.log_lines[-1]
 
 

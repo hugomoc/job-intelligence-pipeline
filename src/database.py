@@ -529,6 +529,7 @@ def insert_jobs(
     initialize_database()
 
     from src.workflow_observability import observe
+    from src import run_journal_emails as job_log
     inserted = 0
     skipped = 0
 
@@ -561,6 +562,7 @@ def insert_jobs(
             if existing:
                 observe(observer, "existing", record_key)
                 skipped += 1
+                job_log.stored(job, record_key, None)          # readable run logs (J-07), reporting only
                 continue
 
             job_fingerprint = create_job_fingerprint(job)
@@ -625,10 +627,12 @@ def insert_jobs(
                         title_classification.matched_pattern,
                     ],
                 )
-            except Exception:
+            except Exception as error:
                 observe(observer, "write_failed", record_key)
+                job_log.store_failed(job, record_key, error)
                 raise
             observe(observer, "committed", record_key)
+            job_log.stored(job, record_key, title_classification)   # readable run logs (J-07), reporting only
 
             inserted += 1
 

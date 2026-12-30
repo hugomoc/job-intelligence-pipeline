@@ -136,6 +136,8 @@ def detail_valid(detail):
 
 def emit(job, **detail):
     from src.workflow_observability import CURRENT, observe
+    from src import run_journal_steps
+    run_journal_steps.diagnostic(job, detail)      # the readable step files (J-07), reporting only
     run = CURRENT.get()
     if run is not None and run.health == "available":
         def record():
@@ -343,8 +345,15 @@ def observe_cohort(run, jobs, evaluation):
 
 
 def consolidated_log(run, finished):
+    from src.workflow_observability import fit_log
+    before, diagnostics, after = consolidated_parts(run, finished)
+    return fit_log(before, diagnostics, after, "diagnostic lines")
+
+
+def consolidated_parts(run, finished):
+    """The report before the candidate lines, the candidate lines, and the report after them."""
     from src.enrichment.queue_coverage import waiting_text
-    from src.workflow_observability import EXPECTED_STAGES, _stage_coverage, fit_log
+    from src.workflow_observability import EXPECTED_STAGES, _stage_coverage
 
     def display(val):
         return "unavailable" if val is None else str(val)
@@ -475,4 +484,4 @@ def consolidated_log(run, finished):
     for stage in ("enrichment_batch", "enrichment", "screening", "scoring", "backlog"):
         if not stage_has_totals(stage) and (observed := observed_metrics(stage)):
             lines.append(line(f"Observed stage counters ({stage})", observed))
-    return fit_log(before, diagnostics, lines, "diagnostic lines")
+    return before, diagnostics, lines

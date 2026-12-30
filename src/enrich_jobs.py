@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from src.ai.resume_matcher import MATCHER_PROMPT_VERSION
 from src import job_groups
+from src import run_journal, run_journal_steps   # readable run logs (J-07), reporting only
 from src.job_title_filter import classify_job_title
 from src.description_attachment import USER_PASTED_RETAINED
 
@@ -2708,6 +2709,8 @@ def process_enrichment_batch(
             f"{job.get('title') or 'Untitled job'} | "
             f"{job.get('company_name') or 'Unknown company'}"
         )
+        journal_job = run_journal.set_job(job)   # reporting only (J-07): later lines name this job
+        run_journal_steps.turn(job, index, len(jobs))
 
         try:
             options = {"search_circuit": search_circuit} if search_circuit is not None else {}
@@ -2726,6 +2729,7 @@ def process_enrichment_batch(
                 f"{job.get('company_name') or 'Unknown company'} "
                 f"[record_key={job.get('record_key')}]: {type(error).__name__}: {error}"
             )
+            run_journal_steps.processing_failed(job, error)
             processed = failed_processing_result(
                 job=job,
                 error=error,
@@ -2791,6 +2795,8 @@ def process_enrichment_batch(
             newly_matched=0,
         ))
         outcomes["jobs_processed"] += 1
+        saved = persistence_failure = None
+        deferred_by_budget = host_paused = source_cooldown_seen = search_interrupted = False
         try:
             saved = save_enrichment_attempt(
                 job=job,
@@ -2805,6 +2811,7 @@ def process_enrichment_batch(
         except Exception as error:
             # The identity guard and atomic save retain the prior attempt.
             # Do not retry the rejected result under a fetch-error disguise.
+            persistence_failure = error
             totals["persistence_error"] += 1
             accounting["persistence_errors"] += 1
             if guard is not None:
@@ -2841,6 +2848,7 @@ def process_enrichment_batch(
             updated_count += updated
             if source_cooldown and not updated:
                 stored_status = RATE_LIMIT_DEFERRED   # reported as the deferral it is
+            source_cooldown_seen = bool(source_cooldown and not updated)
             host_paused = bool(job.get("paused_hosts"))
             if host_paused:
                 log("Deferred, not failed: waiting for rate-limited host(s) " + ", ".join(job["paused_hosts"]))
@@ -2904,6 +2912,11 @@ def process_enrichment_batch(
                 f"words: {result.word_count}; "
                 f"updated: {'yes' if updated else 'no'}"
             )
+        run_journal_steps.enrichment_done(   # reporting only (J-07)
+            job, processed, saved, stored_status, persistence_error=persistence_failure,
+            deferred_by_budget=deferred_by_budget, host_paused=host_paused, source_cooldown=source_cooldown_seen,
+            search_interrupted=search_interrupted)
+        run_journal.clear_job(journal_job)
         processed_count += 1
         if guard is not None:
             guard.jobs_processed += 1
@@ -4151,6 +4164,7 @@ def process_enrichment_job(
     job["public_search_diagnostics"] = []
     job["retrieval_diagnostics"] = []
     job["employer_discovery_trace"] = []
+    run_journal_steps.watch(job)   # the same lists, also written to the run's step files (J-07)
     job["untrusted_ats_leads"] = []
     job["paid_search_redeferred"] = False
     job["paid_search_completed"] = False
@@ -4173,6 +4187,7 @@ def process_enrichment_job(
 
     def trace_stage(stage: str, outcome) -> None:
         job["recovery_trace"].append((stage, str(outcome or "inconclusive")))
+        run_journal_steps.trace(job, stage, str(outcome or "inconclusive"))   # reporting only (J-07)
 
     second_search = bool(job.get("second_search"))
     if _second_search_postponed(job, client):
@@ -4207,9 +4222,10 @@ def process_enrichment_job(
         # The known posting is reused in its own tier. If it yields no complete
         # description, the later stages run for the description only: the
         # verified link, identity and ownership evidence stay as persisted.
-        known_posting = fetch_verified_official_description(
-            job, client, persist=not defer_description_write
-        )
+        with run_journal_steps.step(run_journal_steps.step_for_url(job.get("official_job_url"))):
+            known_posting = fetch_verified_official_description(
+                job, client, persist=not defer_description_write
+            )
         trace_stage("known_verified_posting", known_posting.stored_status)
         if (known_posting.updated or not incomplete_description(known_posting.result)
                 or known_posting.result.page_state == "CLOSED"   # a closed job is not searched for
@@ -4256,6 +4272,7 @@ def process_enrichment_job(
                     or (trusted_official and job.get("manual_description_active"))):
                 pending_description = candidate
                 pending_description_trusted = trusted_official
+                run_journal_steps.description_found(job, candidate, resolution)   # reporting only (J-07)
             description_complete = description_complete or complete
             return True
         written = update_job_description(
@@ -4347,6 +4364,12 @@ def process_enrichment_job(
                 "The matched posting description was not an improvement on the existing description.")
 
     def read_source(stage: str) -> None:
+        """The alert's own page in 07-alert-link; a posting on the company's job site in 05-ats (J-07)."""
+        with run_journal_steps.step(run_journal_steps.ATS if stage == "known_ats_posting"
+                                    else run_journal_steps.ALERT):
+            _read_source(stage)
+
+    def _read_source(stage: str) -> None:
         """Request the alert URL once; its text is kept only on its own evidence."""
         nonlocal source_result, result, identity_validation, stored_status, stored_error, updated, source_fetched
         started = time.monotonic()
@@ -4534,8 +4557,12 @@ def process_enrichment_job(
                                and public_search_concluded(job, search_outcome))
     if needs_description and not description_complete and other_pages_allowed:
         from src.enrichment.company_pages import read_page
-        if use_text_only(read_page(job)):
-            trace_stage("company_page", "accepted")
+        with run_journal_steps.step(run_journal_steps.COMPANY):
+            company_page = read_page(job)
+            if use_text_only(company_page):
+                trace_stage("company_page", "accepted")
+            else:
+                run_journal_steps.company_page_unused(job, company_page)
 
     # The original alert URL: the last page that is this job's own.
     if needs_description and not description_complete and not source_reused and not source_is_company_ats:
@@ -4588,9 +4615,10 @@ def process_enrichment_job(
             and source_result.http_status not in EXPIRED_HTTP_STATUSES
             and not (source_fetched and reading(job, source_result).state == "CLOSED")):
         from src.enrichment.readable_copies import read_copy
-        copy = read_copy(job, client)
-        copied = use_text_only(copy)
-        trace_stage("readable_copy", copy.extraction_method if copied else "none")
+        with run_journal_steps.step(run_journal_steps.COPIES):
+            copy = read_copy(job, client)
+            copied = use_text_only(copy)
+            trace_stage("readable_copy", copy.extraction_method if copied else "none")
         if copied and job["paused_hosts"]:
             # The rate-limited alert is no longer needed: the job is not deferred for it.
             pauses.undefer(job["record_key"], job["paused_hosts"])

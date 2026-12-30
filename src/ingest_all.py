@@ -13,6 +13,7 @@ from typing import Any
 from dotenv import load_dotenv
 
 from src.ingestion_observer import notify, route_for
+from src import run_journal_emails as email_log      # readable run logs (J-07), reporting only
 from src.workflow_observability import cli, stage
 from src.config_loader import load_sources
 from src.connectors.yahoo_imap import ENV_PATH, read_messages
@@ -341,6 +342,7 @@ def _ingest_source(source, route, counters, attempted_keys):
 
     if parser is None:
         notify(route, "progress", "parser_unavailable")
+        email_log.folder_note(f"Folder {folder_name} ({source_name}) skipped: no email reader exists for it.")
         print(
             f"\nSkipping {source_name}: "
             "parser not implemented."
@@ -355,6 +357,8 @@ def _ingest_source(source, route, counters, attempted_keys):
     email_limit = int(source["email_limit"]) if source.get("email_limit") is not None else None
     since = ingestion_since(source)
     print(f"Eligible window: received since {since.isoformat()} ({ingestion_lookback_days(source)} days)")
+    email_log.folder_note(f"Folder {folder_name} ({source_name}): reading the emails received since "
+                          f"{since.isoformat()} ({ingestion_lookback_days(source)} days).")
 
     if email_limit is not None:
         notify(route, "metric", limit=email_limit)
@@ -386,10 +390,12 @@ def _ingest_source(source, route, counters, attempted_keys):
     except ValueError as error:
         counters["folders_failed"] += 1
         print(f"Skipping {source_name}: {error}")
+        email_log.folder_failed(folder_name, source_name, error)
         return 0, 0, 0
     except RuntimeError as error:
         counters["folders_failed"] += 1
         print(f"Skipping {source_name}: {error}")
+        email_log.folder_failed(folder_name, source_name, error)
         return 0, 0, 0
 
     counters["folders_inspected"] += 1
@@ -428,6 +434,7 @@ def _ingest_source(source, route, counters, attempted_keys):
 
     if not messages:
         print("No emails found.")
+        email_log.folder_note(f"Folder {folder_name}: no email to read.")
         counters["eligible_left_unprocessed"] += max(
             discovered - int(stats.get("duplicate_physical_messages", 0) or 0), 0)
         finish_coverage(0)
@@ -448,6 +455,7 @@ def _ingest_source(source, route, counters, attempted_keys):
             notify(route, "message", "retrieval_failed")
             pending.record(message, "retrieval_failed", parsed=False)
             print(f"\nEmail not retrieved ({message.get('retrieval_reason', 'failed')}); it stays pending.")
+            email_log.not_retrieved(source_id, message)
             continue
         if message.get("already_processed") or is_email_processed(
             source=source_id,
@@ -457,6 +465,7 @@ def _ingest_source(source, route, counters, attempted_keys):
                 pending.clear(message)   # an authoritative marker: any leftover work is done
             notify(route, "message", "marker_hit", marker_hits=1)
             source_emails_skipped += 1
+            email_log.already_read(source_id, message)
             continue
 
         notify(route, "message", "started", dispatched=1)
@@ -472,6 +481,7 @@ def _ingest_source(source, route, counters, attempted_keys):
                 f"{message['subject']}"
             )
             print(f"Reason: {error}")
+            email_log.parse_failed(source_id, message, error)
 
             # Do not mark failed emails as processed.
             # They can be retried after fixing the parser.
@@ -488,12 +498,14 @@ def _ingest_source(source, route, counters, attempted_keys):
                 "\nNo jobs extracted from email: "
                 f"{message['subject']}"
             )
+            email_log.no_jobs(source_id, message, classification)
 
             # Do not mark it processed because an empty result
             # could indicate a parser problem.
             continue
 
         notify(route, "parsed", jobs)
+        email_log.read(source_id, message, jobs)
         inserted, duplicates = insert_jobs(
             **({"observer": route.row} if route else {}),
             jobs=jobs,
@@ -521,6 +533,7 @@ def _ingest_source(source, route, counters, attempted_keys):
         print(f"Jobs parsed: {len(jobs)}")
         print(f"Inserted: {inserted}")
         print(f"Already stored: {duplicates}")
+        email_log.saved(source_id, message, inserted, duplicates)
 
     counters["previously_processed_skipped"] += source_emails_skipped
     counters["eligible_left_unprocessed"] += max(
@@ -535,6 +548,11 @@ def _ingest_source(source, route, counters, attempted_keys):
         print("Folder not fully covered: the mailbox connection ended early; remaining mail stays eligible.")
     if stats.get("outside_limit"):
         print(f"Diagnostic email_limit applied: {stats['outside_limit']} eligible emails not examined.")
+    email_log.folder_note(
+        f"Folder {folder_name} done: {discovered} emails in the window, {source_emails_skipped} already read before, "
+        f"{markers_written} read now and marked, {source_inserted} jobs added, {source_duplicates} already stored"
+        + (f"; {stats['outside_limit']} emails not examined (diagnostic limit)" if stats.get("outside_limit") else "")
+        + ("; the connection ended early, the rest stays for the next run" if stats.get("incomplete") else "") + ".")
 
     return (
         source_inserted,

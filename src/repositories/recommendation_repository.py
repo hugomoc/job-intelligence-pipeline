@@ -2587,6 +2587,8 @@ def _without_far_jobs(jobs, locations, skipped=None):
     near = [job for job in jobs if not locations[job["record_key"]].far_from_home]
     if skipped is not None:
         skipped["far_from_home"] = len(jobs) - len(near)
+        # The same jobs, for the run log (J-07 addition).
+        skipped["far_from_home_jobs"] = [job for job in jobs if locations[job["record_key"]].far_from_home]
     return near
 
 
@@ -3516,6 +3518,13 @@ def load_candidate_jobs(
     scored = admitted | typed_role | {job["record_key"] for job in candidates
                                       if classify_job_title(job["title"]).matched_pattern is not None}
     scored -= {job["record_key"] for job in candidates if job.get("critical_skill_gaps")}
+    if skipped is not None:
+        # SKIP by title without an AI call (J-12), one per posting group, for the run log (J-07 addition).
+        gaps = {}
+        for job in candidates:
+            if job.get("critical_skill_gaps") and job["record_key"] in assessable:
+                gaps.setdefault(job.get("posting_group") or job["record_key"], (job, list(job["critical_skill_gaps"])))
+        skipped["title_gap_jobs"] = list(gaps.values())
     blocked = {job["posting_group"] for job in [*candidates, *aliases]
                if job["record_key"] not in typed_role and (
                    _outside_target_title(job) or classify_scoring_title(job["title"]).category == FILTERED_OUT)

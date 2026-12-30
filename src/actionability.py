@@ -411,22 +411,30 @@ def _check_site_pages(job, connection, client, config, now, metrics):
             str(copy.get('sent_at') or copy.get('discovered_at') or ''), str(copy.get('record_key')))):
         for key, (url, _) in closed_jobs.checkable_links(copy).items():
             links.setdefault(key, (copy, url))
+    from src import run_journal_steps          # readable run logs (J-07), reporting only
     if not links:
         metrics['not_checked'] += closed_jobs.not_checked(job)
+        run_journal_steps.posting_check(job, None, "not checked: it has no link that may be opened")
         return
     last = job.get('job_page_checked_at')
     if not job.get('closed_check_due') and last is not None and now - last < timedelta(hours=config.ttl_hours):
         metrics['cache_hits'] += 1
+        run_journal_steps.posting_check(job, None, f"not checked again: checked {last:%Y-%m-%d %H:%M}")
         return
     for copy, url in links.values():
         if metrics['checks'] + metrics['job_site_checks'] >= config.batch_size:
             metrics['deferred'] += 1
+            run_journal_steps.posting_check(job, None, f"not checked: the limit of {config.batch_size} checks "
+                                                       "in one run was reached")
             return
         result = fetch_job_description(url, client)
         if result.status == RATE_LIMIT_DEFERRED:
             metrics['deferred'] += 1        # nothing was requested; the next run tries again
+            run_journal_steps.posting_check(job, None, f"not checked: {run_journal_steps.link(url)} limited us")
             continue
         state = closed_jobs.reading(copy, result)
+        run_journal_steps.posting_check(job, state.state, f"its job-site link {run_journal_steps.link(url)} "
+                                                          f"answered {result.status}", url=url)
         closed_jobs.record_page(connection, copy['record_key'], url, state, final_url=result.final_url, now=now)
         metrics['job_site_checks'] += 1
         metrics['blocked'] += result.status == 'blocked'
@@ -457,6 +465,9 @@ def refresh(jobs,connection,client,config=None,now=None):
     targets.sort(key=priority)
     metrics['candidates']=len(targets)
     from src.posting_association import association_scope
+    from src import run_journal, run_journal_steps     # readable run logs (J-07), reporting only
+    run_journal.step_note(f"Postings to check: {len(targets)} (recommended New jobs, closed jobs with a newer alert, "
+                          f"saved jobs due); at most {config.batch_size} checks in one run.", step="13-closed-jobs")
     checked_keys = set()
     for job in targets:
         # Discovery must precede employer-page checks. Without a verified page, the
@@ -466,15 +477,22 @@ def refresh(jobs,connection,client,config=None,now=None):
             continue
         if not job.get('closed_check_due') and not activity_check_due(job, config, now):
             metrics['cache_hits'] += 1
+            run_journal_steps.posting_check(job, None, "not checked again: its last check is recent")
             continue
         scope = association_scope(job) or 'record:' + job['record_key']
         if scope in checked_keys:
             metrics['deferred'] += 1
+            run_journal_steps.posting_check(job, None, "not checked again: a copy of the same posting was checked")
             continue
-        if metrics['checks']+metrics['job_site_checks']>=config.batch_size: metrics['deferred']+=1;continue
+        if metrics['checks']+metrics['job_site_checks']>=config.batch_size:
+            metrics['deferred']+=1
+            run_journal_steps.posting_check(job, None, f"not checked: the limit of {config.batch_size} checks in one "
+                                                       "run was reached")
+            continue
         try: value=check_job(job,client,config,now)
         except HostPausedSkip:
             metrics['deferred']+=1          # nothing was requested; the next run tries again
+            run_journal_steps.posting_check(job, None, "not checked: its site limited us earlier in this run")
             continue
         metrics['checks']+=1;metrics[value.status]+=1
         # An inconclusive check (network, 429, bot page, unconfirmed identity)
@@ -496,6 +514,8 @@ def refresh(jobs,connection,client,config=None,now=None):
                                 final_url=value.evidence.get('final_url'), now=now)
         metrics['closed'] += page.state == 'CLOSED'
         metrics['possibly_closed'] += page.state == 'POSSIBLY_CLOSED'
+        run_journal_steps.posting_check(job, page.state, f"its verified page answered: {value.status} ({value.reason})",
+                                        url=value.official_url)
         names=('record_key','actionability_status','actionability_checked_at','actionability_reason','actionability_posting_key','actionability_official_url','actionability_candidate_context','actionability_evidence')
         job.update(dict(zip(names,fields)))
         # An inconclusive check no longer demotes an APPLY job with an accepted description.

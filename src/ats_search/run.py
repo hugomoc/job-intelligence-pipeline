@@ -165,15 +165,20 @@ class _Run:
                 row["failed"], left = True, left + 1
                 continue
             self.tell(f"Searching {search.site.name}: {', '.join(search.roles)}")
+            from src import run_journal         # readable run logs (J-07), reporting only
             try:
                 found = providers.run(search)
                 row["searched"] = True
+                run_journal.step_note(f"Searched {search.site.name} for {', '.join(search.roles)} (posted since "
+                                      f"{search.start}): {len(found)} posting(s) found.", step="10-job-board-search")
                 with database.get_connection() as connection:
                     self.add_found(found)
                     store.save_search_date(connection, search.site.key, search.roles, self.today)
             except SearchFailed as error:
                 self.add_found(error.found)
                 row["failed"], left = True, left + 1
+                run_journal.error(error, step="10-job-board-search", job={},
+                                  what=f"searching {search.site.name}; it is made again in a later run")
         self.save()
         if not left:
             return []
@@ -243,11 +248,16 @@ class _Run:
             listing = sites.read(self.reader, known)
         except Exception as error:
             kind = error.kind if isinstance(error, Unreadable) else FAILED
+            from src import run_journal         # readable run logs (J-07), reporting only
             if kind == MISSING:
                 row["closed"] = True
+                run_journal.note(f"Posting gone (closed): {row.get('title') or ''} at {row.get('company') or ''}, "
+                                 f"{run_journal.safe_link(row.get('url'))}.", step="10-job-board-search", job={})
             else:
                 row["reads"] += kind == FAILED
                 self.failed(row["site"], error)
+                run_journal.error(error, step="10-job-board-search", job={},
+                                  what=f"reading the posting {run_journal.safe_link(row.get('url'))}")
         else:
             store.add_read(row, listing, self.settings, self.candidate)
             board = self.boards.get((row["site"], row["tenant"].casefold()))

@@ -28,13 +28,14 @@ CURRENT = ContextVar("observed_workflow", default=None)
 CURRENT_STAGE = ContextVar("observed_stage", default=None)
 REPO = Path(__file__).resolve().parents[1]
 EVENT_LIMIT = 8192
-STREAM_LIMIT = 16 * 1024 * 1024
+STREAM_LIMIT = 16 * 1024 * 1024    # each part of events.jsonl; a longer stream goes on in events.part2.jsonl
 SUMMARY_LIMIT = 1024 * 1024
-LOG_LIMIT = 16 * 1024 * 1024      # each .log file; one long run writes several thousand diagnostic lines
+LOG_LIMIT = 16 * 1024 * 1024      # each part of a .log file; lines are never cut (J-07)
 SOURCES = frozenset("linkedin indeed builtin glassdoor bebee jobleads joblookup jobright jobot ladders levels lensa remotehunter welcometothejungle wellfound ziprecruiter".split())
 OBSERVED_POSTING_SOURCES = frozenset({"glassdoor", "jobright", "linkedin"})
 STAGES = frozenset("ingestion enrichment enrichment_batch screening scoring backlog actionability resume_preparation jobs_display".split())
-KINDS = frozenset("daily ingestion enrichment scoring recent_hidden".split())
+KINDS = frozenset("daily ingestion enrichment scoring recent_hidden scoring_drain enrichment_drain job_boards "
+                  "posting_check".split())
 OUTCOMES = frozenset("started completed failed partial interrupted disabled unavailable parser_unavailable missing_credentials connect_failed auth_failed folder_failed search_failed mime_failed empty_search all_processed limited_all_processed parser_exception zero_output positive marker_hit skipped".split())
 SCAN_FIELDS = frozenset("enabled parser_available credentials connected authenticated folder_selected search_all search_unseen limit matches selected outside_limit fetch_attempts fetched fetch_failures mime_started mime_failures normalized".split()
                         # P15: header-only inventory and on-demand body downloads are measured separately.
@@ -198,23 +199,22 @@ def _reason(error) -> str:
 
 
 def fit_log(before, lines, after=(), what="lines") -> str:
-    """The log as text. Over ``LOG_LIMIT`` the oldest of ``lines`` are cut, and a note says how many."""
-    def size(rows):
-        return sum(len(row.encode("utf-8", "replace")) + 1 for row in rows)
-    note = ()
-    room = LOG_LIMIT - size(before) - size(after)
-    if size(lines) > room:
-        def cut_note(count):
-            return f"{count} older {what} were cut here to keep this log under its size limit."
-        room -= size([cut_note(len(lines))])
-        kept = len(lines)
-        for row in reversed(lines):
-            room -= size([row])
-            if room < 0:
-                break
-            kept -= 1
-        note, lines = (cut_note(kept),), lines[kept:]
-    return "\n".join([*before, *note, *lines, *after]) + "\n"
+    """The log as text, whole: no line is ever cut (J-07). A long log is saved in parts (``_publish_parts``)."""
+    return "\n".join([*before, *lines, *after]) + "\n"
+
+
+def _publish_parts(directory, stem, text) -> None:
+    """A text log in parts of at most ``LOG_LIMIT`` bytes, cut only between lines: stem.log, stem.part2.log, ..."""
+    from src.run_journal import part_name
+    data, number, start = text.encode("utf-8", "replace"), 1, 0
+    while True:
+        end = len(data) if len(data) - start <= LOG_LIMIT else data.rfind(b"\n", start, start + LOG_LIMIT) + 1
+        if end <= start:
+            end = start + LOG_LIMIT                    # one line longer than a part: split it, never drop it
+        _publish(Path(directory) / part_name(stem, number), data[start:end])
+        start, number = end, number + 1
+        if start >= len(data):
+            break
 
 
 def _publish(path, data):
@@ -249,11 +249,13 @@ def saved_runs(limit=10) -> list[dict]:
         if len(found) == limit:
             break
         try:
+            from src import run_journal
             logs = {path.stem: path for path in folder.glob("*.log")}
             if logs:
                 with (folder / "events.jsonl").open("rb") as file:
                     first = _decode(file.readline(EVENT_LIMIT + 1))
-                found.append(dict(id=first["workflow_id"], kind=first["kind"], started=first["utc"], logs=logs))
+                found.append(dict(id=first["workflow_id"], kind=first["kind"], started=first["utc"], logs=logs,
+                                  directory=folder, steps=run_journal.is_journal_run(folder)))
         except (OSError, ValueError, KeyError, TypeError):
             continue
     return sorted(found, key=lambda run: run["started"], reverse=True)
@@ -323,12 +325,33 @@ def read_prefix(path):
     routes = set()
     messages = {}
     digest = hashlib.sha256()
+    for part in _event_parts(path):
+        result = _read_part(part, events, routes, messages, digest)
+        if result is not None:
+            return events, result
+    if not events or events[-1]["event"] != "workflow_finished":
+        return events, "unfinished"
+    if _has_receipt(path, events[0]["workflow_id"], len(events), digest.hexdigest()):
+        return events, "complete"
+    return events, "unconfirmed"
+
+
+def _event_parts(path):
+    """events.jsonl, then events.part2.jsonl and the parts after it (J-07: a long stream is never cut)."""
+    from src.run_journal import parts
+    path = Path(path)
+    stem = path.name[:-len(".jsonl")] if path.name.endswith(".jsonl") else path.stem
+    return parts(path.parent, stem, ".jsonl") or [path]
+
+
+def _read_part(path, events, routes, messages, digest):
+    """Validate one part; ``None`` when it is whole, else the recording status found."""
     size = 0
     with path.open("rb") as file:
         while line := file.readline(EVENT_LIMIT + 1):
             size += len(line)
             if size > STREAM_LIMIT or len(line) > EVENT_LIMIT or not line.endswith(b"\n"):
-                return events, "partial"
+                return "partial"
             try:
                 obj = _decode(line)
                 name = obj["event"]
@@ -341,28 +364,24 @@ def read_prefix(path):
                         or not RUN_ID.fullmatch(workflow_id)
                         or stamp.tzinfo != timezone.utc or stamp.isoformat() != obj["utc"]
                         or not _payload_is_valid(name, payload)):
-                    return events, "partial"
+                    return "partial"
                 previous = events[-1] if events else None
                 if previous and (events[0]["workflow_id"] != workflow_id
                                  or previous["elapsed_ms"] > obj["elapsed_ms"]):
-                    return events, "partial"
+                    return "partial"
                 if not _valid_sequence(name, payload, first=not events,
                                        terminal=bool(previous and previous["event"] == "workflow_finished"),
                                        routes=routes, messages=messages):
-                    return events, "partial"
+                    return "partial"
                 if name == "route_started":
                     routes.add(payload["route"])
                 elif name == "message_started":
                     messages[payload["message"]] = {"route": payload["route"]}
             except (ValueError, KeyError, TypeError, RecursionError):
-                return events, "partial"
+                return "partial"
             events.append(obj)
             digest.update(line)
-    if not events or events[-1]["event"] != "workflow_finished":
-        return events, "unfinished"
-    if _has_receipt(path, events[0]["workflow_id"], len(events), digest.hexdigest()):
-        return events, "complete"
-    return events, "unconfirmed"
+    return None
 
 
 class _RecordedEvents:
@@ -457,7 +476,9 @@ class Workflow(_RecordedEvents):
         self.health = "available"
         self.lock = threading.RLock()
         self.seq = self.size = 0
+        self.part_size, self.part = 0, 1
         self.stream = self.directory = None
+        self.journal = None         # the readable step files (src/run_journal.py)
         self.links = {}
         self.owners = {}
         self.digest = hashlib.sha256()
@@ -494,6 +515,11 @@ class Workflow(_RecordedEvents):
             fd = os.open(self.directory/"events.jsonl", os.O_WRONLY|os.O_APPEND|os.O_CREAT|os.O_EXCL,0o600)
             self.stream = os.fdopen(fd,"wb")
             try:
+                from src.run_journal import Journal
+                self.journal = Journal(self.directory, kind=self.kind, run_id=self.id)
+            except Exception as error:
+                self.log_problems["steps"] = _reason(error)
+            try:
                 def git(*args):
                     return subprocess.check_output(["git","--no-optional-locks","-C",str(REPO),*args],
                                                    stderr=subprocess.DEVNULL,timeout=2).strip()
@@ -523,8 +549,10 @@ class Workflow(_RecordedEvents):
                 data = json.dumps(dict(v=1,workflow_id=self.id,seq=self.seq+1,utc=utc(),
                     elapsed_ms=int((time.monotonic()-self.start)*1000),event=name,**payload),
                     allow_nan=False,separators=(",",":")).encode()+b"\n"
-                if len(data)>EVENT_LIMIT or self.size+len(data)>STREAM_LIMIT:
-                    raise ValueError("stream limit")
+                if len(data)>EVENT_LIMIT:
+                    raise ValueError("event limit")
+                if self.part_size and self.part_size+len(data)>STREAM_LIMIT:
+                    self._next_part()
                 if self.stream.write(data) != len(data):
                     raise OSError("short event write")
                 self.digest.update(data)
@@ -532,11 +560,24 @@ class Workflow(_RecordedEvents):
                     self.stream.flush()
                 self.seq += 1
                 self.size += len(data)
+                self.part_size += len(data)
                 self.reduce(name,payload)
                 if name == "workflow_finished":
                     self.terminal_written = True
             except Exception:
                 self.health = "degraded"
+
+    def _next_part(self):
+        """events.jsonl is full: the stream goes on in the next part; nothing is cut (J-07)."""
+        from src.run_journal import part_name
+        self.stream.flush()
+        os.fsync(self.stream.fileno())
+        self.stream.close()
+        self.part += 1
+        fd = os.open(self.directory / part_name("events", self.part, ".jsonl"),
+                     os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL, 0o600)
+        self.stream = os.fdopen(fd, "wb")
+        self.part_size = 0
 
     def finish(self, *, resume=None, ui=False, evaluation=None, jobs=None):
         with self.lock:
@@ -550,6 +591,14 @@ class Workflow(_RecordedEvents):
                 self.completion_message = self._finish(resume, ui, evaluation)
                 if self.consolidated_publication == "pending":
                     self.consolidated_publication = "unavailable"
+                if self.journal is not None:
+                    from src import run_journal, run_journal_steps
+                    with bind(self), run_journal.bound(self.journal):
+                        run_journal_steps.final_counts()
+                    # Last: every step's end, the summary, then the zip of all files (src/run_journal.py).
+                    problem = None if self.health in {"available", "disabled"} else (
+                        f"the event recording was {self.health}" + (f": {self.problem}" if self.problem else ""))
+                    self.journal.finish(self.outcome, recorder_problem=problem)
             return self.completion_message
 
     def _finish(self, resume, ui, evaluation):
@@ -626,19 +675,30 @@ class Workflow(_RecordedEvents):
                 self.health = "degraded"
 
     def _publish_consolidated(self):
-        from src.workflow_diagnostics import consolidated_log
-        content = consolidated_log(self, utc())
-        _publish(self.directory / "workflow.log", content.encode("utf-8", "replace"))
-        _sync_directory(self.directory)
+        """The recorder's final report. With the step files (J-07) it goes into 14-finish, without the
+        candidate lines that each step's file already holds; without them it is saved as workflow.log."""
+        from src.workflow_diagnostics import consolidated_log, consolidated_parts
+        finished = utc()
+        content = consolidated_log(self, finished)
+        if self.journal is not None:
+            before, _, after = consolidated_parts(self, finished)
+            rows = ["The recorder's final report follows (stage coverage and counters).",
+                    *(row for row in (*before, *after) if row.strip())]
+            if any(self.journal.line("14-finish", row) is None for row in rows):
+                raise OSError(self.journal.problems[-1] if self.journal.problems else "14-finish could not be written")
+        else:
+            _publish_parts(self.directory, "workflow", content)
+            _sync_directory(self.directory)
         self.consolidated_log = content
         self.consolidated_publication = "published"
 
     def save_log(self, name, lines):
-        """Save one step's full log in the run folder. A failure is noted and never fails the run."""
-        if self.directory is None:
+        """Save one step's full log in the run folder. With the step files (J-07) its lines are already
+        there, written while the run worked. A failure is noted and never fails the run."""
+        if self.directory is None or self.journal is not None:
             return
         try:
-            _publish(self.directory / f"{name}.log", fit_log((), list(lines)).encode("utf-8", "replace"))
+            _publish_parts(self.directory, name, fit_log((), list(lines)))
         except Exception as error:
             self.log_problems[name] = _reason(error)
 
@@ -739,6 +799,8 @@ def cli(kind):
     def decorate(function):
         @wraps(function)
         def wrapped(*args,**kwargs):
+            from src import code_version
+            code_version.startup()          # the command starts: its commit and code files (J-07 addition)
             run = Workflow(kind)
             binding = CURRENT.set(run)
             try:

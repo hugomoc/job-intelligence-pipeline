@@ -246,7 +246,10 @@ def _waiting_jobs(resume_hash) -> tuple[list[dict], list[dict], int]:
         asked = _asked(connection)
     candidate = candidate_for_resume(resume_hash)
     waiting = qualifying(rows, candidate=candidate, asked=asked)
-    far = len(qualifying(rows, candidate=candidate, asked=asked, far_from_home=True))
+    far_jobs = qualifying(rows, candidate=candidate, asked=asked, far_from_home=True)
+    from src import run_journal_steps
+    run_journal_steps.far_listed(far_jobs)              # the same count, listed for the run log (J-07 addition)
+    far = len(far_jobs)
     if not asked:
         return waiting, [], far
     fresh = {job["record_key"] for job in waiting}
@@ -379,13 +382,18 @@ def run(*, resume_hash) -> dict | None:
         jobs, asked_before, report["far_from_home"] = _waiting_jobs(resume_hash)
         report["waiting"] = len(jobs)
         kept = _kept_answers() if asked_before else {}
+        from src import run_journal_steps          # readable run logs (J-07), reporting only
         for job in asked_before:                # free: the rules may have changed since
             decision = decide(job, kept.get(job["record_key"], ()))
             if decision.result is not None and _save(job, decision):
                 report["accepted"] += 1
-        _ask(jobs, key, most=per_run, save=True, report=report)
+                run_journal_steps.google_listing(job, decision, reused=True)
+        _ask(jobs, key, most=per_run, save=True, report=report, tell=run_journal_steps.google_listing)
     except Exception as error:                  # its text could hold the request, so only its type is shown
         report["stopped"] = f"An error stopped this step ({type(error).__name__})."
+        from src import run_journal
+        run_journal.error(type(error).__name__ + " (its text is not shown: it could hold the request)",
+                          step="09-google-listings", what="asking Google job listings", job={})
     return report
 
 

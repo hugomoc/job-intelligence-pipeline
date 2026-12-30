@@ -1111,6 +1111,28 @@ def validate_candidate_result(
     *,
     diagnostic: dict | None = None,
 ) -> VerifiedOfficialJob | None:
+    """``_validate_candidate_result``; while a run is recorded, one line says which rules decided (J-07)."""
+    from src import run_journal_steps
+    if not run_journal_steps.active():
+        return _validate_candidate_result(job, candidate, result, diagnostic=diagnostic)
+    seen = diagnostic if diagnostic is not None else {}       # only ever updated, never read for a decision
+    token = run_journal_steps.CHECK.set({})
+    try:
+        verified = _validate_candidate_result(job, candidate, result, diagnostic=seen)
+        check = run_journal_steps.CHECK.get()
+    finally:
+        run_journal_steps.CHECK.reset(token)
+    run_journal_steps.posting_checked(job, candidate, result, seen, check, verified)
+    return verified
+
+
+def _validate_candidate_result(
+    job: dict,
+    candidate: OfficialJobCandidate,
+    result: JobDescriptionResult,
+    *,
+    diagnostic: dict | None = None,
+) -> VerifiedOfficialJob | None:
     if result.status != "enriched":
         if diagnostic is not None:
             diagnostic.update(stage="fetch_candidate_description", reason="retrieval did not return usable posting evidence")
@@ -1178,6 +1200,8 @@ def validate_candidate_result(
     # J-03: a Workday posting that states a legal or internal name of the alert's company.
     from src.enrichment import workday_names
     validation = workday_names.accept(job, result, validation)
+    from src import run_journal_steps
+    run_journal_steps.note_validation(validation)          # reporting only (J-07)
     if diagnostic is not None:
         observe_recording(_record_match_details, diagnostic, validation)
 
@@ -1849,9 +1873,14 @@ def _resolve_direct_stage(job, client, deadline, timing):
     or only the description behind an established careers link.
     """
     from src.enrichment.employer_careers import discover_employer_candidates
-    employer_candidates = discover_employer_candidates(job, client, deadline=deadline)
+    from src import run_journal_steps
+    with run_journal_steps.step(run_journal_steps.COMPANY):   # reporting only (J-07)
+        employer_candidates = discover_employer_candidates(job, client, deadline=deadline)
+        employer_result = (resolve_from_candidates(job, client, employer_candidates, 'employer', deadline=deadline)
+                           if employer_candidates else None)
+        run_journal_steps.tier_result(job, run_journal_steps.COMPANY, employer_result,
+                                      looked=bool(employer_candidates), what="The company's own site")
     if employer_candidates:
-        employer_result = resolve_from_candidates(job, client, employer_candidates, 'employer', deadline=deadline)
         if employer_result.status in {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED}:
             text = employer_result.description_result
             if description_objective_open(job) and (text is None or incomplete_description(text)):
@@ -1867,7 +1896,15 @@ def _resolve_direct_stage(job, client, deadline, timing):
 
 
 def _resolve_ats_tier(job, client, deadline, timing):
-    """The company's ATS. None when inconclusive."""
+    """The company's ATS. None when inconclusive. Its lines go to 05-ats (J-07)."""
+    from src import run_journal_steps
+    with run_journal_steps.step(run_journal_steps.ATS):
+        found = _resolve_ats_tier_work(job, client, deadline, timing)
+        run_journal_steps.tier_result(job, run_journal_steps.ATS, found, looked=True, what="The job sites")
+        return found
+
+
+def _resolve_ats_tier_work(job, client, deadline, timing):
     ats_started = time.monotonic()
     # P10: an ATS tenant published on an employer page without organization
     # metadata is an untrusted lead (no employer provenance): ordinary ATS
@@ -1928,7 +1965,13 @@ def _mark_unrelated_leads(job, client, leads, candidates):
 
 
 def _resolve_search_stage(job, client, search_circuit, deadline, timing):
-    """Public search, the leads it supplies, then the final outcome."""
+    """Public search, the leads it supplies, then the final outcome. Its lines go to 06-web-search (J-07)."""
+    from src import run_journal_steps
+    with run_journal_steps.step(run_journal_steps.SEARCH):
+        return _resolve_search_stage_work(job, client, search_circuit, deadline, timing)
+
+
+def _resolve_search_stage_work(job, client, search_circuit, deadline, timing):
     from src.enrichment.employer_careers import discover_employer_candidates, excluded_corporate_lead
     if time.monotonic() >= deadline:
         return OfficialJobResolutionResult(

@@ -409,7 +409,16 @@ def test_consolidated_artifact_covers_daily_stages_and_uses_only_new_scores(reco
                                                                  "fresh_attempted":2,"fresh_scored":2})
         recording.event("stage_finished", stage="backlog", outcome="completed", metrics={})
     recording.finish(jobs=rows, evaluation=evaluation)
-    content = (recording.directory / "workflow.log").read_text()
+    # J-07: the report goes into 14-finish, without the candidate lines its steps' files already hold.
+    assert not (recording.directory / "workflow.log").exists()
+    from src import run_journal
+    # The report's own lines; lines about a job (with its record key and links) are allowed in step files.
+    published = "\n".join(line.text for line in map(run_journal.parse, run_journal.read_lines(
+        recording.directory, "14-finish")) if not line.record_key)
+    assert all(section in published for section in ("Email ingestion", "Enrichment", "AI screening", "Final workflow report"))
+    assert "recording_health=available / recording_evidence=complete" in published
+    assert "fixture.invalid" not in published and "synthetic-record" not in published
+    content = recording.consolidated_log
     assert all(section in content for section in ("Email ingestion", "Enrichment", "Candidate identity", "AI screening", "Final workflow report"))
     assert "recording_health=available | recording_evidence=complete" in content
     assert recording.consolidated_publication == "published"
@@ -473,18 +482,19 @@ def test_healthy_recording_of_interrupted_stage_has_only_observed_counts(recordi
 
 @pytest.mark.parametrize("fault", ["render", "write"])
 def test_consolidated_publication_failure_preserves_existing_receipt(recording, monkeypatch, fault):
-    publish = obs._publish
+    from src import run_journal
+    write = run_journal._Stream.write
 
-    def fail_write(path, content):
-        if path.name == "workflow.log":
+    def fail_write(stream, data):
+        if stream.stem == "14-finish" and b"final report" in data:
             assert recording.consolidated_log is None
             raise OSError("synthetic consolidated publication failure")
-        publish(path, content)
+        write(stream, data)
 
     if fault == "render":
         monkeypatch.setattr(diag, "consolidated_log", Mock(side_effect=ValueError("synthetic rendering failure")))
     else:
-        monkeypatch.setattr(obs, "_publish", fail_write)
+        monkeypatch.setattr(run_journal._Stream, "write", fail_write)
 
     status = recording.finish()
     assert "Workflow recording available." in status
@@ -521,7 +531,8 @@ def test_p2_last_published_daily_log_survives_streamlit_reruns():
 
     def rerun(workflow):
         scope = {"st": ui, "observed_workflow": workflow,
-                 "run_logs": SimpleNamespace(show_log=renderer, run_file_name=run_logs.run_file_name)}
+                 "run_logs": SimpleNamespace(show_log=renderer, run_file_name=run_logs.run_file_name,
+                                             NAMES=run_logs.NAMES, show_run_results=Mock())}
         exec(record_code, scope)
         scope["show_workflow_recording"]()
         exec(render_code, scope)
