@@ -35,6 +35,7 @@ from src.enrichment.job_description import (
     count_words,
     create_http_client,
     fetch_job_description,
+    location_to_save,
     is_unsafe_linkedin_posting_redirect,
 )
 from src.enrichment.host_pauses import RateLimitGuard, WorkDeadline, guard_of, host_of
@@ -3462,14 +3463,14 @@ def save_enrichment_attempt(
         getattr(official_resolution, field) if official_resolution else None
         for field in ("official_job_url", "status", "official_url_source", "official_url_resolved_at",
                       "official_url_confidence", "official_url_validation_reason", "resolved_title",
-                      "resolved_company", "resolved_location")
-    ]
+                      "resolved_company")
+    ] + [location_to_save(official_resolution) if official_resolution else None]
     key_values = [verified_posting_key, verified_posting_key_source, verified_posting_key_verified_at,
                   verified_posting_key_confidence, verified_posting_key_trust]
     # Attempt columns that carry the matched posting's evidence (the matched URL
     # lives in final_url; the UI reads it as resolved_candidate_url).
     attempt_evidence = [
-        result.final_url, result.resolved_title, result.resolved_company, result.resolved_location,
+        result.final_url, result.resolved_title, result.resolved_company, location_to_save(result),
         identity_validation.confidence if identity_validation else None,
         identity_validation.title_similarity if identity_validation else None,
         identity_validation.company_similarity if identity_validation else None,
@@ -3971,6 +3972,7 @@ def _source_redirect_match(job, source_result, identity_validation, reason):
         resolved_title=source_result.resolved_title,
         resolved_company=source_result.resolved_company,
         resolved_location=source_result.resolved_location,
+        stated_location=source_result.stated_location,
         description_result=source_result,
         identity_validation=identity_validation,
     )
@@ -4095,6 +4097,7 @@ def fetch_verified_official_description(
         resolved_title=result.resolved_title or job.get("official_resolved_title"),
         resolved_company=result.resolved_company or job.get("official_resolved_company"),
         resolved_location=result.resolved_location or job.get("official_resolved_location"),
+        stated_location=result.stated_location,
         description_result=result, identity_validation=validation,
     )
     return EnrichmentProcessingResult(result=result, stored_status=status,

@@ -106,7 +106,7 @@ class JobDescriptionResult:
     error_message: str | None
     resolved_title: str | None = None
     resolved_company: str | None = None
-    resolved_location: str | None = None
+    resolved_location: str | None = None         # what an alert's location is compared with
     resolved_job_id: str | None = None
     resolved_title_source: str | None = None
     resolved_company_source: str | None = None
@@ -130,6 +130,14 @@ class JobDescriptionResult:
     # The page's own <h1> and <title>, only for the description of a company's site
     # (company_pages). Never evidence for a link.
     page_headings: tuple[str, ...] = ()
+    # Ashby only: the places with the work type its page states. Saved and shown instead of
+    # ``resolved_location``, which still decides which alerts the posting matches (J-21).
+    stated_location: str | None = None
+
+
+def location_to_save(found) -> str | None:
+    """The location to save for a page result or a resolution: with the stated work type, when there is one."""
+    return found.stated_location or found.resolved_location
 
 
 def with_page_state(result, html_text, *, now=None):
@@ -476,6 +484,15 @@ def location_text(value: Any) -> str | None:
     return html_fragment_to_text(value.get("name") or address) or None
 
 
+def job_countries(node: dict) -> list[str]:
+    """The countries in the addresses of a JobPosting node."""
+    places = node.get("jobLocation")
+    addresses = [place.get("address") for place in (places if isinstance(places, list) else [places])
+                 if isinstance(place, dict)]
+    found = [country_text(address.get("addressCountry")) for address in addresses if isinstance(address, dict)]
+    return list(dict.fromkeys(filter(None, found)))
+
+
 def _same_page(left: Any, right: str | None) -> bool:
     if not isinstance(left, str) or not left.strip() or not right:
         return False
@@ -548,6 +565,10 @@ def extract_json_ld_job_metadata(
         countries = [country_text(item) for item in requirements]
         countries = [country for country in countries if country]
         remote = str(node.get("jobLocationType") or "").upper() == "TELECOMMUTE"
+        from src.enrichment.ats import ashby
+        metadata["stated_location"] = ashby.stated_location(
+            soup, page_url or "", metadata["location"], countries or (job_countries(node) if remote else []),
+            metadata["job_id"])
         extra_location = ("Remote" if remote else "")
         if countries:
             extra_location += (" - " if extra_location else "") + ", ".join(countries)
@@ -892,6 +913,7 @@ def _extract_job_description(requested_url, final_url, http_status, html_text, e
             resolved_title=metadata.get("title"),
             resolved_company=metadata.get("company"),
             resolved_location=metadata.get("location"),
+            stated_location=metadata.get("stated_location"),
             resolved_job_id=metadata.get("job_id"),
             resolved_title_source=metadata.get("title_source"),
             resolved_company_source=metadata.get("company_source"),
@@ -975,6 +997,7 @@ def _extract_job_description(requested_url, final_url, http_status, html_text, e
             resolved_title=metadata.get("title"),
             resolved_company=metadata.get("company"),
             resolved_location=metadata.get("location"),
+            stated_location=metadata.get("stated_location"),
             resolved_job_id=metadata.get("job_id"),
             resolved_title_source=metadata.get("title_source"),
             resolved_company_source=metadata.get("company_source"),
@@ -1007,6 +1030,7 @@ def _extract_job_description(requested_url, final_url, http_status, html_text, e
         company_evidence_conflict=bool(metadata.get("company_conflict")),
         page_headings=tuple(text for tag in (*soup.find_all("h1")[:2], soup.title) if tag is not None
                             and (text := " ".join(tag.get_text(" ", strip=True).split()))),
+        stated_location=metadata.get("stated_location"),
         resolved_employer_website=breezy.get('employer_public_url') or hosted_employer_website(
             soup, final_url or requested_url),
     )
