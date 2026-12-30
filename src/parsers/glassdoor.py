@@ -61,6 +61,8 @@ CARD_BADGES = {
     "best-led company",
 }
 CARD_AGE_PATTERN = re.compile(r"^(?:[1-9][0-9]?[hd]|30d\+|just posted)$", re.IGNORECASE)
+TEXT_LINK_PATTERN = re.compile(r"<(https://[^\s<>]+)>")
+TOP_MATCH_PATH = "/recruiter/link/matches"
 GLASSDOOR_HOSTS = {"glassdoor.com", "www.glassdoor.com"}
 
 IGNORED_COMPANY_LINES = {
@@ -370,6 +372,71 @@ def parse_card_anchors(html: str | None) -> list[dict[str, Any]]:
     return jobs
 
 
+def parse_reminder_anchors(html: str | None) -> list[dict[str, Any]]:
+    """Cards of "How is your … job search going?": title | company | "-" | location | [salary] | [badges].
+
+    As in the other layouts, each card is one anchor with its own jobListingId.
+    """
+    cards: dict[str, list[dict[str, Any]]] = {}
+    for anchor in BeautifulSoup(html or "", "html.parser").find_all("a", href=True):
+        href = anchor["href"].strip().rstrip(".,);]")
+        job_id = card_listing_id(href)
+        parts = [part for part in (clean_line(value) for value in anchor.stripped_strings) if part]
+        if not job_id or len(parts) < 4 or parts[2] != "-" or not is_location(parts[3]):
+            continue
+        fields = parse_card_anchor([parts[1], parts[0], *parts[3:]])
+        cards.setdefault(job_id, []).append(fields and card_job(fields, job_id, href))
+    return [variants[0] for variants in cards.values()
+            if variants[0] and all(job == variants[0] for job in variants)]
+
+
+def card_job(fields: tuple[str, str, str, str | None], job_id: str, href: str) -> dict[str, Any]:
+    company, title, location, salary_text = fields
+    return {
+        "source": "glassdoor",
+        "source_job_id": job_id,
+        "title": title,
+        "company_name": company,
+        "location": location,
+        "salary_text": salary_text,
+        "description": None,
+        "apply_url": href,
+    }
+
+
+def parse_top_match(text: str, html: str | None) -> dict[str, Any] | None:
+    """"Your top match at …": one card, shown in both parts of the email.
+
+    In the HTML the anchor encloses the whole card but its address is an opaque
+    click tracker. The plain text shows the same card followed by the address of
+    that anchor, which carries the jobListingId. The job is read only when the
+    text between the previous link and this one ends with exactly that card, and
+    it is the only posting link of the email. Fields come from the HTML, because
+    the text wraps long titles.
+    """
+    cards = []
+    for anchor in BeautifulSoup(html or "", "html.parser").find_all("a", href=True):
+        parts = [part for part in (clean_line(value) for value in anchor.stripped_strings) if part]
+        percent = next((i for i, part in enumerate(parts) if MATCH_PERCENT_PATTERN.fullmatch(part)), None)
+        if percent is not None:
+            cards.append((parts, parts[:percent]))
+    postings = [(match, job_id) for match in TEXT_LINK_PATTERN.finditer(text) if (job_id := card_listing_id(match[1]))]
+    if len(cards) != 1 or len(postings) != 1:
+        return None
+    (parts, details), (link, job_id) = cards[0], postings[0]
+    parsed = urlparse(link[1])
+    content = parse_qs(parsed.query).get("utm_content", [f"sm-{job_id}"])
+    fields = parse_card_anchor(details)
+    if (parsed.path != TOP_MATCH_PATH or content != [f"sm-{job_id}"] or not fields or not is_location(fields[2])
+            or len(details) != 3 + (fields[3] is not None)):
+        return None
+    before = text[:link.start()]
+    block = before[before.rfind(">") + 1:]
+    if not "".join(clean_line(block).split()).endswith("".join("".join(parts).split())):
+        return None
+    return card_job(fields, job_id, link[1])
+
+
 def bind_featured_card(
     job: dict[str, Any],
     html: str | None,
@@ -415,10 +482,14 @@ def parse_glassdoor_email(
         start_index, end_index = find_listing_range(lines)
     except ValueError:
         featured = parse_super_match_text(lines)
+        if featured and (bound := bind_featured_card(featured[0], html)):
+            return [bound]
+        if top_match := parse_top_match(text, html):
+            return [top_match]
+        if reminder_jobs := parse_reminder_anchors(html):
+            return reminder_jobs
         if not featured:
             raise
-        if bound := bind_featured_card(featured[0], html):
-            return [bound]
         raise ValueError(
             "Glassdoor featured job could not be bound to its own link."
         )

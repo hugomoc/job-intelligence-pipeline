@@ -9,7 +9,7 @@ Evidenced layout (authentic sanitized fixtures in tests/fixtures/dice/):
       <https://www.dice.com/job-detail/<posting UUID>>
       <advertised company>
       <location>
-      Posted: MM-DD-YYYY
+      Posted: MM-DD-YYYY          (or "Posted MM-DD-YYYY")
 
   The UUID in the direct job-detail URL is the Dice posting ID (``source_job_id``) and the
   canonical URL without query or fragment is ``apply_url``. It is a Dice posting ID, not an
@@ -48,7 +48,7 @@ POSTING_PATH = re.compile(r"/job-detail/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 COMPANY_PATH = re.compile(r"/company/[^/?#\s]+")
 TRACKER_HOST = "elinks.dice.com"
 TRACKER_PATH = re.compile(r"/a/sc/[A-Za-z0-9._~%=+-][A-Za-z0-9._~%=+/-]*")
-POSTED = re.compile(r"Posted: \d{2}-\d{2}-\d{4}")
+POSTED = re.compile(r"Posted:? \d{2}-\d{2}-\d{4}")
 URL = re.compile(r"https?://[^\s<>\"]+", re.IGNORECASE)
 WHOLE_LINE_URL = re.compile(r"<?(https?://[^\s<>\"]+)>?", re.IGNORECASE)
 APPLY_TEXT = re.compile(r"(?:easy )?apply(?: now)?", re.IGNORECASE)
@@ -249,7 +249,7 @@ def _job(card: Card, posting_id: str, apply_url: str) -> dict[str, Any]:
         "salary_text": None,
         "description": None,
         "apply_url": apply_url,
-        "posted_age_text": card.posted,
+        "posted_age_text": card.posted.replace("Posted ", "Posted: "),
     }
 
 
