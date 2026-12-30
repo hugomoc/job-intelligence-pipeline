@@ -295,7 +295,7 @@ def test_r2_ambiguity_guards_keep_unique_names():
     assert classify("In-office - Greater San Diego Area", san_diego) == "onsite_local"
     assert classify("Hybrid - Greater Seattle Area", seattle) == "hybrid_local"
     assert classify("In office, Tacoma", seattle) == "onsite_local"
-    assert classify("In office, Chula Vista", san_diego) == "unclear"           # also in Texas metros
+    assert classify("In office, Chula Vista", san_diego) == "accepted_state"    # also in Texas metros, but a California title city
 
 
 def test_r2_cbsa_title_guards():

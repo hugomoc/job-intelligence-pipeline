@@ -130,6 +130,7 @@ class Place:
     cities: tuple = ()                              # "City, ST" or a city or metro name alone
     states: frozenset = frozenset()
     in_states: frozenset = frozenset()              # US states that hold one of the places for certain
+    names: tuple = ()                               # its names without a state or country
 
 
 def _in_canada(option) -> bool:
@@ -162,6 +163,57 @@ def _state_of_name(name) -> str:
     return states[0] if len(states) == 1 else ""
 
 
+_AREA_WORDS = re.compile(r"^greater\s+|\s+(?:metro(?:politan)?\s+)?area$|\s+metro$", re.I)
+
+
+@lru_cache(maxsize=65536)
+def _state_of_title_city(name) -> str:
+    """The state whose metro titles, and no other state's, name this city: "Los Angeles", "Greater
+    Sacramento". Other places may have the name too. Not "Ontario": the province is better known."""
+    name = _AREA_WORDS.sub("", str(name))
+    states = "-".join(sorted(us_metro.metro_title_states(name)))
+    return states if states in US_REGIONS and fold(name) not in _PROVINCE_NAMES else ""
+
+
+@lru_cache(maxsize=65536)
+def _could_mean(name, state) -> bool:
+    """A name without a state that may be a place in this state: "Pasadena" is in California and in
+    Texas. False when it is better known elsewhere: a major foreign city, a Canadian province, or the
+    first city in the title of another state's metro area ("Richmond, VA"). A USGS neighborhood counts
+    only when no state has a Census place of that name, so "Plano" is not the one in California."""
+    name = _AREA_WORDS.sub("", str(name))
+    if country_of_city(name) or fold(name) in _PROVINCE_NAMES or any(
+            state not in states.split("-") for states in us_metro.metro_title_states(name, first_only=True)):
+        return False
+    known = us_metro.place_states(name)
+    return (state in known or (us_metro.normalize_place(name), state) in us_metro.tables().counties
+            or (not known and neighborhoods.listed_in(name, state)))
+
+
+def _names_without_state(option, named) -> list:
+    """The names of this option that have no state or country beside them. "Pasadena, TX", "Pasadena -
+    Texas" and "US, TX, Pasadena" have one; "Los Angeles, New York" is two cities."""
+    if named - {"US"} or _US_NAMED.search(fold(re.sub(_US_DOTS, "US", option))):
+        return []
+    parts = [re.sub(r"\s+\d{5}(?:-\d{4})?$", "", part) for part in _location_parts(option)]     # "NY 11561"
+    states = [_STATE_BY_LABEL[part.casefold()] if part in US_REGIONS or part.casefold() in US_REGIONS.values() else ""
+              for part in parts]
+
+    def has_state(number) -> bool:
+        name, after = parts[number], next((at for at in range(number + 1, len(parts)) if states[at]), None)
+        if after == number + 1 and parts[after] == states[after]:
+            return True
+        # "Westwood, Boston, MA" is one place. "Long Beach, Chicago, New York" is three.
+        if after is not None and _could_be_in(name, states[after]) and (
+                after == number + 1 or not us_metro.metro_title_states(parts[after], first_only=True)):
+            return True
+        return number > 0 and all(states[:number]) and (           # "TX, Pasadena"
+            parts[number - 1] == states[number - 1] or _could_be_in(name, states[number - 1]))
+
+    return [name for number, name in enumerate(parts)
+            if not states[number] and fold(name) not in _NOT_A_PLACE and not has_state(number)]
+
+
 def _certain_states(option, named, pairs, listed) -> set:
     """The US states where one of the places of this option is. ``listed``: every state it names."""
     if (named and "US" not in named) or _in_canada(option):
@@ -170,8 +222,9 @@ def _certain_states(option, named, pairs, listed) -> set:
     right = {state for city, state in pairs if _could_be_in(city, state)}
     # "San Francisco, New York" is two cities; "San Francisco, NY" is one.
     with_state = {fold(city) for city, state in pairs if re.search(rf",\s*{state}\b", option)}
-    return (listed - (wrong - right)) | {_state_of_name(part) for part in _location_parts(option)
-                                         if fold(part) not in with_state} - {""}
+    named_alone = {_state_of_name(part) for part in _location_parts(option) if fold(part) not in with_state}
+    named_alone |= {_state_of_title_city(name) for name in _names_without_state(option, named)}
+    return (listed - (wrong - right)) | named_alone - {""}
 
 
 def _option_countries(option) -> set:
@@ -211,7 +264,7 @@ def read_location(text) -> Place:
     text = " ".join(unescape(str(text or "")).split())
     if not text:
         return Place()
-    modes, countries, remote_countries, cities, states, in_states = set(), set(), set(), [], set(), set()
+    modes, countries, remote_countries, cities, states, in_states, names = set(), set(), set(), [], set(), set(), []
     remote_place = False
     for option in _OPTION.split(_WITHIN.sub(" ", text)):
         found, named = _modes(option), _option_countries(option)
@@ -226,6 +279,7 @@ def read_location(text) -> Place:
             or part.casefold() in US_REGIONS.values()}
         states |= listed
         in_states |= _certain_states(bare, named, pairs, listed)
+        names += _names_without_state(bare, named)
         here = [f"{city}, {state}" for city, state in pairs]
         if not here:
             here = [part for part in _location_parts(bare) if fold(part) not in _NOT_A_PLACE
@@ -241,7 +295,7 @@ def read_location(text) -> Place:
     if REMOTE in modes and len(modes) > 1 and remote_place:
         modes = {REMOTE}            # "San Francisco (Hybrid); Remote - US": remote is one of the places
     return Place(frozenset(modes), frozenset(countries), frozenset(remote_countries), tuple(dict.fromkeys(cities)),
-                 frozenset(states), frozenset(in_states))
+                 frozenset(states), frozenset(in_states), tuple(dict.fromkeys(names)))
 
 
 _TITLE_SUBJECT = re.compile(r"\bremote\s+(?:sensing|support|monitoring|access|desktop|patient|care|device|operations)\b", re.I)
@@ -512,18 +566,20 @@ def _alert_near_home(copy: Evidence, home) -> bool:
     return copy.official is None and _any_near(copy.alert.cities, home)
 
 
-def _accepted_places(copies, candidate) -> list:
-    """The places in a state where the candidate may move, within the state of the resume's home. As
-    everywhere, a copy's official posting decides when it names a place; one such place is enough."""
+def _accepted_places(copies, candidate) -> tuple[list, bool]:
+    """The places in a state where the candidate may move, within the state of the resume's home, and
+    whether another name could be in one. As everywhere, a copy's official posting decides when it
+    names a place; one such place is enough."""
     home = candidate.home
     states = residency_eligibility.accepted_states() if home is not None else frozenset()
     if (home and (home.state or candidate.residency.state)) not in states:
-        return []
+        return [], False
     places = []
     for copy in copies:
         named = copy.official is not None and (copy.official.cities or copy.official.states)
         places += [copy.official] if named else [place for place in (copy.page, copy.alert) if place is not None]
-    return [place for place in places if place.in_states & states]
+    return ([place for place in places if place.in_states & states],
+            any(_could_mean(name, state) for place in places for name in place.names for state in states))
 
 
 def _accepted_words(places, home) -> str:
@@ -531,7 +587,7 @@ def _accepted_words(places, home) -> str:
     states = residency_eligibility.accepted_states()
     names = sorted({US_REGIONS[state].title() for place in places for state in place.in_states & states})
     cities = [city for place in places for city in place.cities if (
-        city.rpartition(", ")[2] if ", " in city else _state_of_name(city)) in states]
+        city.rpartition(", ")[2] if ", " in city else _state_of_name(city) or _state_of_title_city(city)) in states]
     # "San Francisco, Seattle, New York": the reader kept another city of the list.
     unnamed = any(place.in_states & states - place.states and not set(place.cities) & set(cities) for place in places)
     near = "not near you" if (cities or unnamed) and not any(_may_be_near(city, home) for city in cities) else "place not clear"
@@ -564,7 +620,8 @@ def classify(copies, candidate: Candidate) -> WorkLocation:
     residency_blocked = (any(copy.residency_status == INELIGIBLE for copy in copies)
                          and not any(copy.residency_status == "ELIGIBLE" for copy in copies))
     near, known = _near_home(official.places, other.places, candidate)
-    accepted = _accepted_places(copies, candidate)
+    accepted, maybe_accepted = _accepted_places(copies, candidate)
+    known = known and not maybe_accepted            # "Pasadena": not certain, so not elsewhere
     if who == NOT_OPEN or residency_blocked:
         group = "not_open"
     elif work_type == REMOTE:

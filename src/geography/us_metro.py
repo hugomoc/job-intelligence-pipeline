@@ -152,6 +152,18 @@ def cbsa_for_title(label):
     return None
 
 
+def metro_title_states(name, first_only=False) -> set:
+    """The states ("CA", "NC-SC") of every metropolitan area whose title names this city; with
+    ``first_only``, of those that name it first: "Richmond, VA", not "Houston-Pasadena-..., TX"."""
+    name, found = normalize_place(name), set()
+    for code in tables().principal.get(name, ()):
+        kind, title = tables().cbsa[code]
+        cities, _, states = title.rpartition(", ")
+        if kind == "metro" and (not first_only or normalize_place(cities.split("-")[0]) == name):
+            found.add(states)
+    return found
+
+
 def cbsa_for_name(name):
     """The one CBSA a bare place name refers to, or None if it is ambiguous.
 

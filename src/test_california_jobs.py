@@ -72,9 +72,9 @@ def test_a_job_outside_california_stays_hidden(place):
     assert far and words.endswith(", not near you")
 
 
+# Without the state: see test_california_city_names.py.
 @pytest.mark.parametrize("name", ["San Jose", "Pasadena", "Glendale", "Ontario", "Long Beach", "Oakland", "Los Angeles"])
-def test_a_name_that_other_states_have_too_is_read_as_before(name):
-    assert shown(row(f"{name} (Hybrid)")) == (True, "Hybrid, not near you")
+def test_a_name_that_other_states_have_too_is_in_california_with_the_state(name):
     assert shown(row(f"{name}, CA (Hybrid)")) == (False, HYBRID_TEXT)
 
 
