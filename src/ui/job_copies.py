@@ -8,7 +8,8 @@ from src.closed_jobs import is_closed, not_checked
 from src.ui.date_filters import matches_date_range, pacific_date
 
 STATUS_LABELS = {"applied": "Applied", "removed": "Removed"}
-REASON_LABELS = {"url": "Same link", "jd": "Same description", "title": "Same title words"}
+REASON_LABELS = {"url": "Same link", "jd": "Same description", "title": "Same title words",
+                 "page": "Same page on the company's site"}
 _OLDEST = datetime.min.replace(tzinfo=timezone.utc)
 
 

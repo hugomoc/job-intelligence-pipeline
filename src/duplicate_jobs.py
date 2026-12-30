@@ -31,7 +31,7 @@ from src.similar_role_history import (
 )
 from src.residency_eligibility import INELIGIBLE
 
-URL, DESCRIPTION, TITLE = "url", "jd", "title"
+URL, DESCRIPTION, TITLE, PAGE = "url", "jd", "title", "page"
 
 # Chosen from the stored descriptions; see the evidence table in PROJECT_CONTROL.md section 3.
 SAME_DESCRIPTION = 0.70            # equal title words: share of the shorter text found in the other
@@ -365,6 +365,12 @@ class Copy:
     seen: datetime
     description: str = ""            # an accepted full description only
     stated_scopes: tuple[str, ...] = ()   # official postings its unverified links name; they only separate jobs
+    page: str = ""                   # the company's own page ``description`` was read from (``company_pages.same_page_key``)
+
+    @cached_property
+    def plain_text(self) -> str:
+        """The description without spaces and letter case."""
+        return "".join(self.description.split()).casefold()
 
 
 @dataclass
@@ -471,6 +477,7 @@ class Matcher:
         self._similarity = {}
         self._office = {}
         self.remote_jobs = defaultdict(set)      # posting -> postings that are the same remote job in other states
+        self.page_jobs = defaultdict(set)        # posting -> postings read from the same page of the company's site
 
     def _prepare_descriptions(self):
         """Clean only descriptions that can be compared with another posting's."""
@@ -676,6 +683,10 @@ class Matcher:
         for posting in (left, right):
             if any(where.countries and "us" not in where.countries for where in map(place, posting.facts.locations)):
                 return True
+        return self._residency_separates(left, right)
+
+    def _residency_separates(self, left: Posting, right: Posting) -> bool:
+        """Different limits, or only one copy closed to the candidate: together it would hide the other."""
         return self.residency is not None and (self._different_residency(left, right) or (
             (INELIGIBLE in self._residency_of(left)) != (INELIGIBLE in self._residency_of(right))))
 
@@ -718,10 +729,66 @@ class Matcher:
         return any(here & members[a] and there & members[b]
                    for a in members for b in self.remote_jobs[a] if b in members)
 
+    # One page on the company's own site (user decision, December 29, 2026)
+
+    def _page_blocked(self, left: Posting, right: Posting) -> bool:
+        """``_blocked`` for copies of one page, whose places may differ, also officially."""
+        return (frozenset((left.group, right.group)) in self.separated or self.different_requisitions(left, right)
+                or self._residency_separates(left, right))
+
+    def _same_page(self, left: Posting, right: Posting) -> Match | None:
+        """The same page, the same whole text, company and title words. The place says nothing more."""
+        for a in left.copies:
+            for b in right.copies:
+                if (a.page and a.page == b.page and self._relation(a.company, b.company) == "same"
+                        and same_title(a.title, b.title) and a.plain_text and a.plain_text == b.plain_text):
+                    if self._page_blocked(left, right):
+                        return None
+                    places = sorted({copy.observation.location or "no place stated" for copy in (a, b)})
+                    return Match(a.observation.key, b.observation.key, PAGE, 1.0,
+                                 "the same description" + (f", for {' and '.join(places)}" if len(places) > 1 else ""),
+                                 company_pair(a.company, b.company) if a.company != b.company else None)
+        return None
+
+    def _page_through_others(self, left: Posting, right: Posting, together) -> bool:
+        """Copies in different places that belong to one job because other members share a page.
+
+        Each fits the place of a member, and those members are connected by the page. Two copies
+        with pages of their own, both different, are two jobs (decision, December 22, 2026).
+        """
+        if self._page_blocked(left, right) or not self._comparable(left, right):
+            return False
+        here, there = ({copy.page for copy in posting.copies} - {""} for posting in (left, right))
+        if here and there and here.isdisjoint(there):
+            return False
+        score = self.description_score(left, right)
+        if score is not None and score < DIFFERENT_DESCRIPTION:
+            return False
+
+        def fits(posting):
+            return {member.group for member in together
+                    if any(compatible_place(a.place, b.place) for a in posting.copies for b in member.copies)}
+        members, goal = {posting.group for posting in together}, fits(right)
+        # Steps between members of one remote job count too, but at least one step must be a page.
+        found = {(group, False) for group in fits(left)}
+        waiting = list(found)
+        while waiting:
+            group, by_page = waiting.pop()
+            if by_page and group in goal:
+                return True
+            steps = {(other, True) for other in self.page_jobs[group] & members}
+            steps |= {(other, by_page) for other in self.remote_jobs[group] & members}
+            waiting += steps - found
+            found |= steps
+        return False
+
     def _contradict(self, left: Posting, right: Posting, together=()) -> bool:
         """Two members that can never be in one job, even through a third copy."""
+        if right.group in self.page_jobs[left.group]:
+            return False
         if not any(compatible_place(a.place, b.place) for a in left.copies for b in right.copies):
-            return not self._remote_through_others(left, right, together)
+            return not (self._remote_through_others(left, right, together)
+                        or self._page_through_others(left, right, together))
         if self._blocked(left, right) or not self._comparable(left, right):
             return True
         score = self.description_score(left, right)
@@ -801,6 +868,16 @@ class Matcher:
                 result.company_pairs.setdefault(match.companies, match)
         # After the text matches in one place, so none of those changes.
         for _, left, right, match in sorted(by_state, key=lambda item: item[:3]):
+            join(left, right, match)
+        # After every match by text, so none of those changes, and before those by title alone, so a
+        # copy without a description follows the copy in its own city.
+        by_page = []
+        for left, right in candidates:
+            if match := self._same_page(left, right):
+                self.page_jobs[left.group].add(right.group)
+                self.page_jobs[right.group].add(left.group)
+                by_page.append((left.group, right.group, match))
+        for left, right, match in sorted(by_page, key=lambda item: item[:2]):
             join(left, right, match)
         for left, right in candidates:
             if (found := self.by_title(left, right)) and not self._blocked(left, right):
