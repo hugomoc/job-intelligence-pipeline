@@ -4,12 +4,13 @@ One shared reading of a job for the Jobs page, the scoring list and the search q
 
 1. work type: remote, hybrid, on-site, not stated or conflicting;
 2. who can apply: open to the candidate's country, not open, or not clear;
-3. one of eight groups, in the order the user wants to see them.
+3. one of nine groups, in the order the user wants to see them.
 
 The candidate's home area and country come from the active resume (src/candidate_location.py).
 Nothing here changes a score or a recommendation, or calls a network service. ``far_from_home``
 names the New jobs that the Jobs page hides until the user asks, and that the queues do not search,
-send to JSearch or score. It is read again each time and never saved.
+send to JSearch or score. It is read again each time and never saved. A job with a place in a state
+where the candidate may move (``accepted_states``) is never far (user decision, December 30, 2026).
 
 Evidence has two levels. Official: the location, title and text of the employer's own posting.
 Other: the alert's location and title, and text read elsewhere. Official evidence that says
@@ -24,6 +25,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from html import unescape
 
+from src import residency_eligibility
 from src.enrichment.job_identity import (
     US_REGIONS, _PLACE, _STATE_BY_LABEL, _STATEMENT_NEGATION, _US_DOTS, _WEAK, _countries, _location_parts, _sentences,
     _statement_countries, posting_location_statement, remote_work_statement,
@@ -42,11 +44,16 @@ OPEN, NOT_OPEN, NOT_CLEAR = "open", "not_open", "not_clear"
 # The order of the Jobs page, the scoring list and the search queue.
 GROUPS = ("remote_open", "remote_check", "hybrid_local", "onsite_local", "local_type_unknown", "unclear",
           "elsewhere", "not_open")
-GROUP_ORDER = {name: number for number, name in enumerate(GROUPS, 1)}
+# A job in a state where the candidate may move, not near home: after the jobs near home and before
+# every other place. The numbers of the eight groups above stay as they are.
+ACCEPTED_STATE = "accepted_state"
+GROUP_ORDER = {name: number for number, name in enumerate(GROUPS, 1)} | {ACCEPTED_STATE: 5.5}
+ORDERED_GROUPS = tuple(sorted(GROUP_ORDER, key=GROUP_ORDER.get))
 GROUP_NAMES = {
     "remote_open": "Remote, open to you", "remote_check": "Remote, check where they hire",
     "hybrid_local": "Hybrid near home", "onsite_local": "On-site near home",
-    "local_type_unknown": "Near home, type not stated", "unclear": "Place or type not known",
+    "local_type_unknown": "Near home, type not stated", ACCEPTED_STATE: "In a state where you may move",
+    "unclear": "Place or type not known",
     "elsewhere": "Not remote and elsewhere", "not_open": "Not open to you",
 }
 
@@ -100,6 +107,8 @@ _COUNTRY_BY_NAME = {fold(name): code for code, name in COUNTRY_NAMES.items()
                     if fold(name) not in US_REGIONS.values()} | {"uk": "GB", "usa": "US", "us": "US", "czech republic": "CZ"}
 _US_NAMED = re.compile(r"\b(?:us|usa|united states)\b")
 _CANADIAN_PROVINCES = frozenset({"ON", "BC", "AB", "QC", "MB", "SK", "NS", "NB", "NL", "PE"})
+_PROVINCE_NAMES = frozenset({"ontario", "british columbia", "alberta", "quebec", "manitoba", "saskatchewan", "nova scotia",
+                             "new brunswick", "newfoundland and labrador", "prince edward island"})
 _OPTION = re.compile(r"[;/|]|\s+or\s+|,\s*or\s+")            # lower case only: "Portland, OR"
 _PAIR = re.compile(r"([^,;|/()]+),\s*(" + "|".join(sorted(map(re.escape, _STATE_BY_LABEL), key=len, reverse=True))
                    + r")(?=\s*(?:[,;|/()]|$|\s-))", re.I)
@@ -120,6 +129,49 @@ class Place:
     remote_countries: frozenset = frozenset()       # of its remote or country-only alternatives
     cities: tuple = ()                              # "City, ST" or a city or metro name alone
     states: frozenset = frozenset()
+    in_states: frozenset = frozenset()              # US states that hold one of the places for certain
+
+
+def _in_canada(option) -> bool:
+    """"Waterloo, Ontario, CA": here CA is the country. "Ontario, CA" alone is the city in California."""
+    parts = _location_parts(option)
+    return len(parts) > 2 and parts[-1] == "CA" and fold(parts[-2]) in _PROVINCE_NAMES
+
+
+def _could_be_in(city, state) -> bool:
+    """False for a name that is listed in other states but not in this one ("Vancouver, CA")."""
+    known = us_metro.place_states(city)
+    return (not known or state in known or neighborhoods.listed_in(city, state)
+            or bool(us_metro.cbsa_for_county(city, state)))
+
+
+@lru_cache(maxsize=65536)
+def _state_of_name(name) -> str:
+    """The state of a well-known city or metro area written without one: "San Francisco", "San Francisco
+    Bay Area". Empty for a small place and for a name that is also a place in another state or country."""
+    states = us_metro.place_states(name)
+    if states:
+        state = next(iter(states))
+        code = us_metro.cbsa_for_place(name, state)
+        known = (len(states) == 1 and not country_of_city(name) and code is not None
+                 and us_metro.tables().cbsa[code][0] == "metro")
+        return state if known else ""
+    code = us_metro.cbsa_for_metro_label(name) or us_metro.cbsa_for_metro_label(
+        re.sub(r"\s+bay\s+area$", " area", str(name), flags=re.I))
+    states = us_metro.cbsa_title(code).rpartition(", ")[2].split("-") if code else ()
+    return states[0] if len(states) == 1 else ""
+
+
+def _certain_states(option, named, pairs, listed) -> set:
+    """The US states where one of the places of this option is. ``listed``: every state it names."""
+    if (named and "US" not in named) or _in_canada(option):
+        return set()
+    wrong = {state for city, state in pairs if not _could_be_in(city, state)}
+    right = {state for city, state in pairs if _could_be_in(city, state)}
+    # "San Francisco, New York" is two cities; "San Francisco, NY" is one.
+    with_state = {fold(city) for city, state in pairs if re.search(rf",\s*{state}\b", option)}
+    return (listed - (wrong - right)) | {_state_of_name(part) for part in _location_parts(option)
+                                         if fold(part) not in with_state} - {""}
 
 
 def _option_countries(option) -> set:
@@ -159,7 +211,7 @@ def read_location(text) -> Place:
     text = " ".join(unescape(str(text or "")).split())
     if not text:
         return Place()
-    modes, countries, remote_countries, cities, states = set(), set(), set(), [], set()
+    modes, countries, remote_countries, cities, states, in_states = set(), set(), set(), [], set(), set()
     remote_place = False
     for option in _OPTION.split(_WITHIN.sub(" ", text)):
         found, named = _modes(option), _option_countries(option)
@@ -169,9 +221,11 @@ def read_location(text) -> Place:
         pairs = [(city, state) for city, state in pairs if fold(city) not in _NOT_A_PLACE
                  and (fold(city) not in US_REGIONS.values() or state in us_metro.place_states(city))
                  and fold(city) not in _COUNTRY_BY_NAME]
-        states |= {state for _, state in pairs} | {
+        listed = {state for _, state in pairs} | {
             _STATE_BY_LABEL[part.casefold()] for part in _location_parts(bare) if part in US_REGIONS
             or part.casefold() in US_REGIONS.values()}
+        states |= listed
+        in_states |= _certain_states(bare, named, pairs, listed)
         here = [f"{city}, {state}" for city, state in pairs]
         if not here:
             here = [part for part in _location_parts(bare) if fold(part) not in _NOT_A_PLACE
@@ -187,7 +241,7 @@ def read_location(text) -> Place:
     if REMOTE in modes and len(modes) > 1 and remote_place:
         modes = {REMOTE}            # "San Francisco (Hybrid); Remote - US": remote is one of the places
     return Place(frozenset(modes), frozenset(countries), frozenset(remote_countries), tuple(dict.fromkeys(cities)),
-                 frozenset(states))
+                 frozenset(states), frozenset(in_states))
 
 
 _TITLE_SUBJECT = re.compile(r"\bremote\s+(?:sensing|support|monitoring|access|desktop|patient|care|device|operations)\b", re.I)
@@ -437,7 +491,8 @@ class WorkLocation:
     text_says_remote: bool = False
     official: Place | None = None
     official_location: str = ""
-    far_from_home: bool = False                     # not remote and elsewhere, and no copy offers remote or is near
+    # Not remote and elsewhere, no copy offers remote or is near, and no place is in an accepted state.
+    far_from_home: bool = False
 
     @property
     def order(self) -> int:
@@ -455,6 +510,32 @@ def _alert_near_home(copy: Evidence, home) -> bool:
     """A copy without an official place of its own, for a city near home. One page can serve several
     cities (J-04), so another copy's official place elsewhere never hides it."""
     return copy.official is None and _any_near(copy.alert.cities, home)
+
+
+def _accepted_places(copies, candidate) -> list:
+    """The places in a state where the candidate may move, within the state of the resume's home. As
+    everywhere, a copy's official posting decides when it names a place; one such place is enough."""
+    home = candidate.home
+    states = residency_eligibility.accepted_states() if home is not None else frozenset()
+    if (home and (home.state or candidate.residency.state)) not in states:
+        return []
+    places = []
+    for copy in copies:
+        named = copy.official is not None and (copy.official.cities or copy.official.states)
+        places += [copy.official] if named else [place for place in (copy.page, copy.alert) if place is not None]
+    return [place for place in places if place.in_states & states]
+
+
+def _accepted_words(places, home) -> str:
+    """"in California (not near you)", or "(place not clear)" when it could be near home."""
+    states = residency_eligibility.accepted_states()
+    names = sorted({US_REGIONS[state].title() for place in places for state in place.in_states & states})
+    cities = [city for place in places for city in place.cities if (
+        city.rpartition(", ")[2] if ", " in city else _state_of_name(city)) in states]
+    # "San Francisco, Seattle, New York": the reader kept another city of the list.
+    unnamed = any(place.in_states & states - place.states and not set(place.cities) & set(cities) for place in places)
+    near = "not near you" if (cities or unnamed) and not any(_may_be_near(city, home) for city in cities) else "place not clear"
+    return f"in {' or '.join(names)} ({near})"
 
 
 def classify(copies, candidate: Candidate) -> WorkLocation:
@@ -483,6 +564,7 @@ def classify(copies, candidate: Candidate) -> WorkLocation:
     residency_blocked = (any(copy.residency_status == INELIGIBLE for copy in copies)
                          and not any(copy.residency_status == "ELIGIBLE" for copy in copies))
     near, known = _near_home(official.places, other.places, candidate)
+    accepted = _accepted_places(copies, candidate)
     if who == NOT_OPEN or residency_blocked:
         group = "not_open"
     elif work_type == REMOTE:
@@ -491,9 +573,12 @@ def classify(copies, candidate: Candidate) -> WorkLocation:
         group = "unclear"
     elif near:
         group = {HYBRID: "hybrid_local", ON_SITE: "onsite_local"}.get(work_type, "local_type_unknown")
+    elif accepted:
+        group = ACCEPTED_STATE                      # so never far from home
     else:
         group = "elsewhere" if work_type != NOT_STATED and known else "unclear"
-    label = _label(work_type, group, who, preferred, near, known, candidate)
+    label = _label(work_type, group, who, preferred, near, known, candidate,
+                   _accepted_words(accepted, candidate.home) if group == ACCEPTED_STATE else "")
     named = next((copy for copy in copies if copy.official is not None), None)
     text_says_remote = REMOTE in official.text_modes | other.text_modes
     return WorkLocation(work_type, group, label, who, from_text, text_says_remote, named.official if named else None,
@@ -567,7 +652,7 @@ def _may_be_near(city, home) -> bool:
     return home.contains(f"{bare}, {home.state}")
 
 
-def _label(work_type, group, who, preferred, near, known, candidate) -> str:
+def _label(work_type, group, who, preferred, near, known, candidate, accepted="") -> str:
     text = {NOT_STATED: "Work type not stated", CONFLICTING: "Work type unclear: sources disagree"}.get(work_type, work_type)
     if group == "not_open":
         if who == NOT_OPEN:
@@ -579,9 +664,17 @@ def _label(work_type, group, who, preferred, near, known, candidate) -> str:
         return text + (f" · {', '.join(sorted(map(country_label, preferred)))} preferred" if preferred else "")
     if near:
         return f"{text}, near you" if work_type in (HYBRID, ON_SITE) else f"Near you · {text}"
+    if accepted:
+        return f"{text}, {accepted}" if work_type in (HYBRID, ON_SITE) else f"{accepted[0].upper()}{accepted[1:]} · {text}"
     if work_type in (HYBRID, ON_SITE) and candidate.home is not None:
         return f"{text}, not near you" if known else f"{text}, place not clear"
     return text
+
+
+def outside_accepted() -> str:
+    """", outside California", for the texts that say why a job is left out."""
+    names = sorted(US_REGIONS[state].title() for state in residency_eligibility.accepted_states())
+    return f", outside {' and '.join(names)}" if names else ""
 
 
 # ---------------------------------------------------------------- the location shown on the card

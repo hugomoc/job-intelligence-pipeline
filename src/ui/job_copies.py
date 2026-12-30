@@ -39,8 +39,8 @@ def matches_status(job, selected) -> bool:
 
 
 def hide_far_jobs(jobs, show):
-    """(shown, hidden). The user will not relocate (decision, December 28, 2026): open New jobs that are
-    hybrid or on-site far from the resume's home wait behind a switch. Applied, Removed and Closed stay."""
+    """(shown, hidden). The user will not move there (decisions, December 28 and 30, 2026): open New jobs
+    that are hybrid or on-site far from the resume's home wait behind a switch. Applied, Removed and Closed stay."""
     far = [] if show else [job for job in jobs if job.get("far_from_home") and matches_status(job, "New")]
     if not far:
         return jobs, []

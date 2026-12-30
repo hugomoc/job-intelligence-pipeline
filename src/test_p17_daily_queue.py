@@ -58,8 +58,8 @@ def test_uneven_sources_and_stable_within_lane_priority():
     ("In-office - Greater San Diego Area", "onsite_local"),
     ("San Diego County (Hybrid)", "hybrid_local"),
     ("Escondido, CA (Hybrid)", "hybrid_local"),
-    ("Los Angeles, CA (On-site)", "elsewhere"), ("Los Angeles, CA (Hybrid)", "elsewhere"),
-    ("San Diego, TX (Onsite)", "elsewhere"), ("CA (Onsite)", "unclear"),
+    ("Los Angeles, CA (On-site)", "accepted_state"), ("Los Angeles, CA (Hybrid)", "accepted_state"),
+    ("San Diego, TX (Onsite)", "elsewhere"), ("CA (Onsite)", "accepted_state"),
     ("San Diego, CA", "local_type_unknown"), ("San Diego, CA (Not onsite)", "local_type_unknown"),
     ("San Diego, CA (Hybrid / Onsite)", "hybrid_local"),
     ("San Diego, CA (Hybrid Onsite)", "hybrid_local"),
@@ -109,7 +109,7 @@ def test_local_modes_are_ordered_and_reported_separately():
     ledger = Coverage()
     planned, stats = plan_daily_enrichment(rows, now=NOW, coverage=ledger, residency=US_CA, home=SAN_DIEGO)
     assert keys(planned) == ["remote", "second", "fourth", "peer", "first", "third", "other"]
-    counts = {"remote_open": 1, "onsite_local": 2, "hybrid_local": 3, "elsewhere": 1}
+    counts = {"remote_open": 1, "onsite_local": 2, "hybrid_local": 3, "accepted_state": 1}
     assert stats["selected_by_geography"] == stats["eligible_by_geography"] == counts
     report = ledger.finish(SearchRequestBudget(0))
     for unit in ("records", "postings"):
