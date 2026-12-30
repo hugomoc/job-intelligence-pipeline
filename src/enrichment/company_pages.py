@@ -9,9 +9,11 @@ again here; nothing is requested.
 
 Right pages that were refused (user approval, December 30, 2026), all for the description only:
 the company's short name stated on its own site (J-15: "CoStar" for CoStar Realty Information,
-with a confirmed city); a three-letter name or a leading internal number, and a code in place of
-the company (J-16: ICF, "1 DexCom Inc", "IIIIIIUS"); "Remote only, Austin" and the city in a
-Workday address when the stated place has none (J-17); and an alert without a place (J-19).
+with a confirmed city), or a longer one that begins with the alert's name on a site that is that
+name ("Ford Motor Company" for Ford on ford.com, with a confirmed city); a three-letter name or a
+leading internal number, and a code in place of the company (J-16: ICF, "1 DexCom Inc",
+"IIIIIIUS"); "Remote only, Austin" and the city in a Workday address when the stated place has
+none (J-17); and an alert without a place (J-19).
 """
 from __future__ import annotations
 
@@ -141,6 +143,15 @@ def leading_name(alert, stated) -> bool:
     alert_words, stated_words = company_key(alert).split(), company_key(stated).split()
     return (0 < len(stated_words) < len(alert_words) and alert_words[:len(stated_words)] == stated_words
             and len("".join(stated_words)) >= 4 and not _GENERAL_WORDS.issuperset(stated_words))
+
+
+def longer_name(alert, stated) -> bool:
+    """The alert's company is the leading words of the longer stated name: "Ford" for Ford Motor
+    Company. "Columbia University" never is for Columbia Southern University."""
+    from src.duplicate_jobs import company_key
+    alert_words, stated_words = company_key(alert).split(), company_key(stated).split()
+    return (0 < len(alert_words) < len(stated_words) and stated_words[:len(alert_words)] == alert_words
+            and not _GENERAL_WORDS.issuperset(alert_words))
 
 
 def exact_company(job, result) -> bool:
@@ -304,12 +315,14 @@ def rejection(job, result) -> str:
         return "the page says that the job is closed"
     from src.enrichment.readable_copies import same_company
     alert, stated = without_code(job.get("company_name"), result), stated_company(result)
-    # The stated name is the company's when it is the same, the site's full name, or its leading words
-    # (J-15); a code is no stated name (J-16). A site that carries only the first word of the stated
-    # name is not enough: two companies with similar names never match.
+    # The stated name is the company's when it is the same, the site's full name, its leading words
+    # (J-15), or a longer name that begins with it on a site that is the alert's full name; a code is
+    # no stated name (J-16). A site that carries only the first word of the stated name is not enough
+    # by itself: two companies with similar names never match.
     accepted = not stated or same_company(alert, stated) or site_match(stated, result.final_url) == "full"
     short = not accepted and leading_name(alert, stated)
-    if result.company_evidence_conflict or not (accepted or short):
+    longer = not accepted and match == "full" and longer_name(alert, stated)
+    if result.company_evidence_conflict or not (accepted or short or longer):
         return "the page names another company"
     if compare_posting_evidence(job, result)["requisition_conflict"]:
         return "another requisition"
@@ -320,10 +333,11 @@ def rejection(job, result) -> str:
     if problem := _location_problem(job, result, title):
         return f"location not confirmed: {problem}"
     place = alert_place(job)
-    if (match == "part" or short) and not (_anchor(place) and location_confirmed(
+    if (match == "part" or short or longer) and not (_anchor(place) and location_confirmed(
             place, place_of(result), result.resolved_location_source, result.description)[0]):
         return ("the site carries only a part of the company's name, and no city confirms it" if match == "part" else
-                "the page states only a part of the company's name, and no city confirms it")
+                "the page states only a part of the company's name, and no city confirms it" if short else
+                "the page states a longer company name than the alert, and no city confirms it")
     return "no full description" if incomplete_description(result) else ""
 
 

@@ -136,6 +136,31 @@ def test_which_paused_sites_are_possibly_the_companys():
     assert possibly_the_companys(dict(company_name="Acme", title="Data Engineer"), "example.test", ())
 
 
+@pytest.mark.parametrize("company", [None, "", "  "])
+@pytest.mark.parametrize("url", [
+    f"https://{OTHER_TENANT}/en-US/careers/job/Remote/Product-Manager_R9",
+    "https://boards.greenhouse.io/otherco/jobs/101", "https://careers.otherco.com/careers/job/9"])
+def test_without_a_company_name_a_paused_site_is_possibly_the_companys(company, url):
+    """Nothing shows that the site belongs to another company, and the check never fails."""
+    from urllib.parse import urlsplit
+
+    from src.enrichment.host_pauses import possibly_the_companys
+    job = dict(company_name=company, title="Senior Data Engineer", location="",
+               apply_url="https://alerts.jobfeed-one.test/view/1")
+    assert possibly_the_companys(job, urlsplit(url).hostname, [url]) is True
+
+
+@pytest.mark.parametrize("company", [None, ""])
+def test_a_job_without_a_company_name_waits_for_the_paused_site(company):
+    from src.enrich_jobs import _company_pauses
+    from src.enrichment.host_pauses import RateLimitGuard
+    pauses = RateLimitGuard()
+    pauses.begin_job()
+    pauses.observe(httpx.Response(429, request=httpx.Request("GET", OTHER_POSTING)))
+    job = dict(company_name=company, title="Senior Data Engineer", apply_url="https://alerts.jobfeed-one.test/view/1")
+    assert _company_pauses(job, pauses, set()) == (OTHER_TENANT,)
+
+
 # --- 2. The company's short name (J-15) -----------------------------------------------------
 
 def test_costar_page_that_states_only_costar_gives_the_description(monkeypatch):
@@ -170,6 +195,46 @@ def test_highmark_left_out_by_the_user_stays_refused_by_its_title(monkeypatch):
                   location="Pittsburgh, PA")
     pages = {url: page(title="Senior Data Engineer", company="Highmark Inc", location="Pittsburgh, PA")}
     assert not company_used(recover(monkeypatch, [url], pages, **fields)[1])
+
+
+FORD = "https://careers.ford.com/careers/job/55501-data-engineer"
+FORD_JOB = dict(title="Data Engineer", company="Ford", location="Dearborn, MI")
+
+
+def longer_name(monkeypatch, url, stated, page_place=None, **fields):
+    """The alert's short name is the whole name of the site, and the page states a longer one."""
+    fields = {**FORD_JOB, **fields}
+    html = page(title=fields["title"], company=stated, location=page_place or fields["location"] or "Dearborn, MI")
+    return recover(monkeypatch, [url], {url: html}, **fields)[1]
+
+
+@pytest.mark.parametrize("company, url, stated", [
+    ("Ford", FORD, "Ford Motor Company"),
+    ("Colliers", "https://careers.colliers.com/careers/job/55502-data-engineer", "Colliers International"),
+    ("Deloitte", "https://apply.deloitte.com/careers/job/55503-data-engineer", "Deloitte US")])
+def test_a_longer_stated_name_on_the_companys_own_site_gives_the_description(monkeypatch, company, url, stated):
+    row = longer_name(monkeypatch, url, stated, company=company)
+    assert company_used(row) and no_link(row)
+
+
+@pytest.mark.parametrize("stated, page_place, fields", [
+    ("Ford Motor Company", "Austin, TX", {}),                                   # another city
+    ("Ford Motor Company", "Remote, US", dict(location="Remote, US")),          # no city to confirm
+    ("Ford Motor Company", "Dearborn, MI, US", dict(location="")),              # no place: the exact name (J-19)
+    ("Harrison Ford Motors", None, {}),                                         # not the leading words
+    ("Fordham University", None, {})])                                          # not the whole word
+def test_a_longer_stated_name_still_needs_the_leading_words_and_a_city(monkeypatch, stated, page_place, fields):
+    assert not company_used(longer_name(monkeypatch, FORD, stated, page_place, **fields))
+
+
+@pytest.mark.parametrize("company, url, stated", [
+    ("Columbia University", "https://careers.columbia.edu/careers/job/55504-data-engineer", "Columbia Southern University"),
+    # The site carries only a part of the alert's name, so it is not a full match.
+    ("Harris Computer", "https://careers.harris.com/careers/job/55505-data-engineer", "Harris Computer Systems Europe"),
+    # Only general words, on a site with their initials.
+    ("Global Health Data", "https://careers.ghd.com/careers/job/55506-data-engineer", "Global Health Data Robotics")])
+def test_a_similar_partial_or_general_name_stays_refused(monkeypatch, company, url, stated):
+    assert not company_used(longer_name(monkeypatch, url, stated, company=company))
 
 
 # --- 3. Short and numbered names (J-16) ------------------------------------------------------

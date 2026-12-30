@@ -254,13 +254,16 @@ def possibly_the_companys(job, host, asked) -> bool:
     ownership registry or the company's own careers site led to it; or when this job's search
     returned a posting there with the job's title (user decision, December 30, 2026: Rapid7's
     Workday account mymoose carries no "Rapid7"). With no address to judge, it is possibly the
-    company's. Only what this run already holds is read; nothing is requested.
+    company's. A job without a company name has nothing that shows the site to be another
+    company's, so it is possibly the company's too. Only what this run already holds is read;
+    nothing is requested.
     """
     import re
+    from src.duplicate_jobs import company_key
     from src.enrichment.company_pages import name_match, site_match
     from src.enrichment.readable_copies import _words
     from src.verified_posting_identity import recruitment_scope
-    if not asked or host == host_of(job.get("apply_url")):
+    if not asked or host == host_of(job.get("apply_url")) or not company_key(job.get("company_name")):
         return True
     from src.enrichment.ats.base import company_slug_candidates
     from src.enrichment.company_pages import _GENERAL_WORDS
