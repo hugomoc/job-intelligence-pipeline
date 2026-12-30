@@ -6,6 +6,11 @@ with "Apply Now →"; there the card is read from the plain-text part, where the
 title line and the "Apply Now →" line carry the same apply-with-ai URL. That
 shared URL binds the card to its own posting; the HTML links are opaque
 trackers and are never used. A card without a location is not emitted.
+
+Newer "Latest Remote Job Matches" emails also show sponsored cards ("View Job →")
+and "Auto Apply" cards ("Apply for me →"), bound in the same way. An "Auto Apply"
+card is saved with the posting's own page, never with the address that starts an
+application.
 """
 
 import re
@@ -66,6 +71,16 @@ LOCATION_PATTERN = re.compile(
 )
 
 APPLY_NOW_PREFIX = "Apply Now →"
+UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+# The button of each kind of card, and the only address it may have.
+CARD_LINKS = {
+    APPLY_NOW_PREFIX: re.compile(rf"/apply-with-ai/({UUID})", re.IGNORECASE),
+    "Apply for me →": re.compile(rf"/apply-with-ai/({UUID})/auto-apply", re.IGNORECASE),
+    "View Job →": re.compile(rf"/sponsored-job/({UUID})", re.IGNORECASE),
+}
+CARD_HOSTS = {"remotehunter.com", "www.remotehunter.com"}
+LINE_URL_PATTERN = re.compile(r"\(\s*(https?://[^\s)]+)\s*\)$")
+SPONSORED_PLACE_PATTERN = re.compile(r"[A-Za-z .'-]+, [A-Z]{2}|Remote|United States")
 WRAPPED_URL_PATTERN = re.compile(r"^\(\s*https?://\S+\s*\)$")
 ARRANGEMENTS = {"remote", "hybrid", "on-site", "onsite"}
 COMPACT_DETAIL_PATTERN = re.compile(
@@ -380,7 +395,7 @@ def parse_remotehunter_email(
         segment_start = index + 1
 
     if not jobs:
-        return parse_apply_now_cards(text)
+        return parse_apply_now_cards(text) or parse_match_cards(text)
 
     return jobs
 
@@ -461,5 +476,48 @@ def parse_apply_now_cards(text: str) -> list[dict[str, Any]]:
             "posted_age_text": None,
         })
     # A posting ID shown with two different cards identifies neither.
+    return [variants[0] for variants in by_id.values()
+            if all(variant == variants[0] for variant in variants)]
+
+
+def line_url(line: str) -> str | None:
+    match = LINE_URL_PATTERN.search(line)
+    return match[1] if match else None
+
+
+def parse_match_cards(text: str) -> list[dict[str, Any]]:
+    """Company, title with its link, details, and a button with the same link."""
+    lines = joined_text_lines(text)
+    by_id: dict[str, list[dict[str, Any]]] = {}
+    for index in range(3, len(lines)):
+        action = strip_url(lines[index])
+        if action not in CARD_LINKS:
+            continue
+        company_name, title_line, details = lines[index - 3:index]
+        url = line_url(lines[index])
+        parsed = urlparse(url or "")
+        posting = CARD_LINKS[action].fullmatch(parsed.path)
+        title = strip_url(title_line)
+        if (not posting or parsed.scheme != "https" or parsed.netloc.casefold() not in CARD_HOSTS
+                or line_url(title_line) != url or not title or line_url(company_name) or line_url(details)
+                or company_name.casefold() in SECTION_MARKERS):
+            continue
+        if SPONSORED_PLACE_PATTERN.fullmatch(details):
+            salary, location = None, details
+        elif not (fields := card_details([details])):
+            continue
+        else:
+            salary, location = fields
+        by_id.setdefault(posting[1], []).append({
+            "source": "remotehunter",
+            "source_job_id": posting[1],
+            "title": title,
+            "company_name": company_name,
+            "location": location,
+            "salary_text": salary,
+            "description": None,
+            "apply_url": parsed._replace(path=parsed.path.removesuffix("/auto-apply")).geturl(),
+            "posted_age_text": None,
+        })
     return [variants[0] for variants in by_id.values()
             if all(variant == variants[0] for variant in variants)]

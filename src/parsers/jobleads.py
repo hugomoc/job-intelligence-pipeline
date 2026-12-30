@@ -1,4 +1,4 @@
-"""Parser for JobLeads job-alert emails (multi-job digest layout).
+"""Parser for JobLeads job-alert emails (multi-job digest and single-job layouts).
 
 Evidenced layout (authentic sanitized fixtures in tests/fixtures/jobleads/):
 each job card is its own table holding header strings (title, then the
@@ -11,9 +11,12 @@ link, which must hold header text before its "•" rows and no other posting.
 If any validated posting in the email cannot be bound, the email yields
 nothing and stays unmarked. Missing values stay unknown (empty company,
 ``None`` location). Résumé-review, profile and marketing emails have no
-posting links and yield nothing. The single "top pick" layout is not supported (no authentic fixture):
-it shows card text inside links, so it is not bound and its email stays
-unmarked for a future parser.
+posting links and yield nothing.
+
+The single-job email ("Fresh match", "Today's top job match", "Top pick today")
+has one posting, and its link encloses the whole card: title, "• company",
+"• place | work arrangement", "• employment type | salary" and the button. It is
+read only in that exact form, and only when the link's address names the title.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from bs4 import BeautifulSoup, Comment, Tag
 # /<country>/job/<role>--<place>--<hex native id>; the ID is the final "--" segment.
 POSTING_PATH = re.compile(r"/[a-z]{2}/job/[a-z0-9-]+--([0-9a-f]{8,})/?", re.IGNORECASE)
 BULLET = "•"
+SINGLE_JOB_ACTION = "view full details and apply"
 CALL_TO_ACTION = "view job"   # the only link text inside an evidenced digest card
 WORK_ARRANGEMENT = re.compile(r"(remote|hybrid|on-?site|in[- ]office)", re.IGNORECASE)
 SALARY = re.compile(r"(?:[A-Z]{3}|[$€£])\s?[\d.,]+(?:\s*[kK])?(?:\s*-\s*[\d.,]+(?:\s*[kK])?)?.*")
@@ -162,6 +166,42 @@ def parse_card(container, url: str, native_id: str) -> dict[str, Any] | None:
     }
 
 
+def parse_single_job(soup, url: str, native_id: str) -> dict[str, Any] | None:
+    anchors = [anchor for anchor in soup.find_all("a", href=True)
+               if (posting := canonical_posting(anchor["href"])) and posting[0] == url]
+    if len(anchors) != 1:
+        return None
+    values = [text for string in anchors[0].find_all(string=True)
+              if not isinstance(string, Comment) and string.parent.name not in ("style", "script")
+              and (text := clean(str(string)))]
+    if len(values) != 5 or values[-1].casefold() != SINGLE_JOB_ACTION or values[0].startswith(BULLET):
+        return None
+    title, rows = values[0], values[1:4]
+    if not all(row.startswith(BULLET) for row in rows):
+        return None
+    company, place, terms = (row.removeprefix(BULLET).strip() for row in rows)
+    location, separator, arrangement = (part.strip() for part in place.rpartition("|"))
+    employment, _, salary = (part.strip() for part in terms.partition("|"))
+    if (not company or "|" in company or not separator or not location or not WORK_ARRANGEMENT.fullmatch(arrangement)
+            or not EMPLOYMENT_TYPE.fullmatch(employment) or (salary and not SALARY.fullmatch(salary))
+            or any(pattern.fullmatch(company) for pattern in (GENERIC_COMPANY, WORK_ARRANGEMENT, SALARY, EMPLOYMENT_TYPE))):
+        return None
+    named = urlsplit(url).path.split("/job/")[1].split("--")[0]
+    if re.sub(r"[^a-z0-9]", "", title.casefold()) != named.casefold().replace("-", ""):
+        return None
+    return {
+        "source": "jobleads",
+        "source_job_id": native_id,
+        "title": title,
+        "company_name": company,
+        "location": f"{location} ({arrangement})",
+        "salary_text": salary or None,
+        "description": None,
+        "apply_url": url,
+        "posted_age_text": None,
+    }
+
+
 def parse_jobleads_email(
     text: str = "",
     html: str | None = None,
@@ -193,6 +233,10 @@ def parse_jobleads_email(
             jobs[url] = job
     # A validated posting that no link could bind means the email is not fully understood:
     # return nothing, so it stays unmarked and eligible for a later parser.
+    if len(postings) == 1 and not jobs:
+        url = next(iter(postings))
+        job = parse_single_job(soup, url, canonical_posting(url)[1])
+        return [job] if job else []
     if postings != set(jobs):
         return []
     return list(jobs.values())

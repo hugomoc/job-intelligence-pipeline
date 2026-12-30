@@ -153,6 +153,11 @@ def find_job_starts(lines: list[str]) -> list[int]:
     return starts
 
 
+def is_work_mode(value: str) -> bool:
+    """"Remote", "Hybrid", "In Office", or several of them ("Hybrid and Remote")."""
+    return all(part in LOCATION_MARKERS for part in re.split(r",\s*(?:and\s+)?|\s+and\s+", value.casefold()))
+
+
 def digest_fields(anchor: Tag) -> list[str] | None:
     matches = []
     for container in [anchor, *anchor.find_all("div")]:
@@ -170,7 +175,7 @@ def digest_fields(anchor: Tag) -> list[str] | None:
             ]
             labels.extend(clean_text(span.get_text(" ", strip=True)) for span in spans)
         if (len(labels) in {4, 5} and all(labels[:4])
-                and labels[2].casefold() in LOCATION_MARKERS
+                and is_work_mode(labels[2])
                 and not is_salary(labels[3])
                 and labels[3].casefold() not in LOCATION_MARKERS
                 and (len(labels) == 4 or is_salary(labels[4]))):

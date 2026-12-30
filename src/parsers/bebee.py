@@ -1,6 +1,7 @@
 """Parser for beBee job-digest emails."""
 
 import re
+import unicodedata
 from typing import Any
 from urllib.parse import urlparse
 
@@ -13,8 +14,9 @@ BEBEE_JOB_HOST_PATTERN = re.compile(
 )
 
 JOB_LINE_PATTERN = re.compile(
-    r"^\d+\.\s+(?P<title>.+?)\s+[—-]\s+(?P<company>.+?)\s+·\s+(?P<details>.+)$"
+    r"^\d+\.\s+(?P<heading>.+?\s+[—-]\s+.+?)\s+·\s+(?P<details>.+)$"
 )
+NUMBERED_LINE = re.compile(r"\d+\.\s")
 RECOMMENDATION_HEADING = re.compile(
     r"([1-9][0-9]*) (more roles?|roles? today|more compan(?:y|ies) hiring)", re.IGNORECASE,
 )
@@ -25,6 +27,11 @@ FEATURED_HEADING = re.compile(r"(?:featured role|.+, this one['’]s for you)", 
 FEATURED_BADGE = re.compile(r"(?:[A-Z][a-z]{2}, [A-Z][a-z]{2} [0-9]{1,2}|Applicants: .+)")
 FEATURED_MATCH_BADGE = re.compile(r" \((?:[0-9]{1,2}|100)% match\)$", re.IGNORECASE)
 FEATURED_LINK_LABELS = {"view role", "view role and apply"}
+# Shown on its own line under the featured job, after the place.
+FEATURED_WORK_CODES = {"full_remote"}
+# A posting link ends in "<title>-<company>-<place>--<id>". Only the country is left when there is no place.
+COUNTRY_SLUGS = {"us", "usa", "united-states"}
+LONGEST_SLUG = 99       # beBee cuts longer ones
 WORK_ARRANGEMENTS = {"hybrid", "remote", "on-site", "onsite", "in office", "in-office"}
 PUBLIC_POSTING_PATH = re.compile(r"/us/jobs/[A-Za-z0-9][A-Za-z0-9_-]*/?")
 # Plain-text list layouts. Each item is followed on the next line by the bare
@@ -99,6 +106,8 @@ def extract_source_job_id(url: str) -> str | None:
 
 def find_next_job_url(lines: list[str], start_index: int) -> str | None:
     for line in lines[start_index + 1 : start_index + 5]:
+        if NUMBERED_LINE.match(line):
+            return None         # the next job: its link is not this one's
         candidate = clean_text(line).strip("<>")
 
         if is_bebee_job_url(candidate):
@@ -131,6 +140,58 @@ def public_posting_url(url: str) -> str | None:
             or parts.params or parts.query or parts.fragment):
         return None
     return url
+
+
+def split_heading(heading: str) -> tuple[str, str] | None:
+    """(title, company). The company follows the last long dash, as in the digests (J-13).
+
+    With short dashes only, one dash is clear; with more, nothing says which one it is.
+    """
+    title, separator, company = heading.rpartition(" — ")
+    if separator:
+        return title, company
+    parts = re.split(r"\s+[—-]\s+", heading)
+    return (parts[0], parts[1]) if len(parts) == 2 else None
+
+
+def slug_pattern(value: str) -> str:
+    """How beBee writes a title or company in a link; the word after a "/" may be left out."""
+    value = re.sub(r"[™®©]|\((?:[mfdwx]/)+[mfdwx]\)", "", value.casefold())
+    value = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode()
+    words = []
+    for word in re.split(r"[\s-]+", re.sub(r"[^a-z0-9\s/-]", "", value)):
+        first, *others = [part for part in word.split("/") if part] or [""]
+        if first:
+            words.append(first + "".join(f"(?:-{part})?" for part in others))
+    return "-".join(words)
+
+
+def posting_slug(url: str) -> str:
+    return (extract_source_job_id(url) or "").rpartition("--")[0]
+
+
+def link_names_card(job: dict[str, Any]) -> bool:
+    """The link itself names this title and company."""
+    title, company = slug_pattern(job["title"]), slug_pattern(job["company_name"])
+    slug = posting_slug(job["apply_url"])
+    if not title or not company or not slug:
+        return False
+    if job["location"] is None:
+        # "Title — Place" looks the same as "Title — Company"; the country right after the name tells them apart.
+        return (job["company_name"].casefold() not in WORK_ARRANGEMENTS
+                and bool(re.fullmatch(f"{title}-{company}-(?:{'|'.join(sorted(COUNTRY_SLUGS))})", slug)))
+    if re.match(f"{title}-{company}(?:-|$)", slug):
+        return True
+    return len(slug) >= LONGEST_SLUG and bool(re.match(f"{title}-", slug))
+
+
+def parse_card_without_place(card: str, url: str) -> dict[str, Any] | None:
+    """"Title — Company", with nothing after it. The place stays empty."""
+    title, separator, company = card.rpartition(" — ")
+    if (not separator or " · " in card or not title or not company
+            or title.startswith("—") or title.endswith("—") or company.endswith("—")):
+        return None
+    return dict(build_job(title, company, "", url), location=None)
 
 
 def parse_digest_card(card: str, url: str) -> dict[str, Any] | None:
@@ -176,6 +237,11 @@ def parse_featured(lines: list[str]) -> tuple[dict[str, Any], bool] | None:
     url = view_link or apply_link
     if not fields or not url:
         return None
+    if len(fields) > 1 and all(FEATURED_BADGE.fullmatch(line) or line in FEATURED_WORK_CODES for line in fields[1:]):
+        job = parse_card_without_place(FEATURED_MATCH_BADGE.sub("", fields[0]), url)
+        return (job, bool(view_link)) if job else None
+    if len(fields) > 2 and fields[2] in FEATURED_WORK_CODES:
+        del fields[2]
     if len(fields) == 1:
         card = fields[0]
     elif (" · " not in fields[0] and not FEATURED_BADGE.fullmatch(fields[1])
@@ -251,14 +317,28 @@ def parse_recommendations(lines: list[str]) -> list[dict[str, Any]] | None:
         return []
 
     jobs = {}
+    left_out = set()
+    without_place = False
     for card, link in zip(lines[start:end:2], lines[start + 1:end:2]):
         label, _, href = link.partition(": ")
         url = public_posting_url(href) if label.casefold() == "view role" else None
-        if not card.startswith("* ") or not url or not (job := parse_digest_card(card[2:], url)):
+        if not card.startswith("* ") or not url:
+            return []
+        if job := parse_card_without_place(card[2:], url):
+            without_place = True
+            if not link_names_card(job):
+                left_out.add(job["source_job_id"])      # not certain: nothing is read from this card
+                continue
+        elif not (job := parse_digest_card(card[2:], url)):
             return []
         prior = jobs.setdefault(job["source_job_id"], job)
         if prior != job:
             return []
+
+    if without_place:
+        # Such a digest was never read before. Its other cards must not carry another job's link either.
+        left_out.update(key for key, job in jobs.items() if not link_names_card(job))
+    jobs = {key: job for key, job in jobs.items() if key not in left_out}
 
     prelude = lines[:index]
     if COMPANIES_HIRING_HEADING.search(heading[2]) and is_title_only_featured(prelude):
@@ -269,7 +349,9 @@ def parse_recommendations(lines: list[str]) -> list[dict[str, Any]] | None:
             return []
         job, has_public_view_link = featured
         posting_id = job["source_job_id"]
-        if recommendation := jobs.get(posting_id):
+        if posting_id in left_out:
+            pass
+        elif recommendation := jobs.get(posting_id):
             for key in ("title", "company_name", "location", "salary_text"):
                 observed, advertised = job[key], recommendation[key]
                 if observed and advertised and observed != advertised:
@@ -347,6 +429,7 @@ def parse_bebee_email(
         return recommendations
 
     jobs: list[dict[str, Any]] = []
+    unclear = False
 
     for index, line in enumerate(lines):
         match = JOB_LINE_PATTERN.match(line)
@@ -354,13 +437,17 @@ def parse_bebee_email(
         if not match:
             continue
 
+        if not (heading := split_heading(match["heading"])):
+            unclear = True
+            continue
+
         apply_url = find_next_job_url(lines, index)
 
         if not apply_url:
             continue
 
-        jobs.append(build_job(match["title"], match["company"], clean_text(match["details"]), apply_url))
+        jobs.append(build_job(*heading, clean_text(match["details"]), apply_url))
 
-    if not jobs and text:
+    if not jobs and text and not unclear:
         return parse_list_layout(lines)
     return jobs

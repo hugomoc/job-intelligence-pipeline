@@ -127,6 +127,57 @@ def extract_employment_type(details: str) -> str | None:
     return None
 
 
+VIEWED_HEADING = re.compile(r"Jobs You Viewed at (?P<company>.+)", re.IGNORECASE)
+VIEWED_ACTION = "finish applying"
+
+
+def viewed_job_ids(line: str) -> tuple[str, str] | None:
+    """(listing ID, company ID) of a "Finish applying" link."""
+    match = re.fullmatch(r"<(https://\S+)>", line)
+    parsed = urlparse(match[1]) if match else None
+    if not parsed or parsed.netloc.lower() not in {"wellfound.com", "www.wellfound.com"} or parsed.path != "/jobs":
+        return None
+    query = parse_qs(parsed.query)
+    values = [query.get(key, []) for key in ("apply_to_job_listing_id", "apply_to_startup_id")]
+    return tuple(value[0] for value in values) if all(len(v) == 1 and v[0].isdigit() for v in values) else None
+
+
+def parse_viewed_jobs(lines: list[str]) -> list[dict[str, Any]]:
+    """"Jobs You Viewed at COMPANY": per job "*", title, place, "Finish applying" and its own link.
+
+    Every line must follow that order and every link must belong to the same company; otherwise nothing is read.
+    """
+    headings = [index for index, line in enumerate(lines) if VIEWED_HEADING.fullmatch(line)]
+    if len(headings) != 1:
+        return []
+    company = VIEWED_HEADING.fullmatch(lines[headings[0]])["company"]
+    jobs: dict[str, dict[str, Any]] = {}
+    startups = set()
+    index = headings[0] + 1
+    while index < len(lines) and lines[index] == "*":
+        block = lines[index + 1:index + 5]
+        ids = viewed_job_ids(block[3]) if len(block) == 4 else None
+        if (not ids or block[2].casefold() != VIEWED_ACTION or ids[0] in jobs
+                or any(line == "*" or line.startswith("<") for line in block[:2])):
+            return []
+        startups.add(ids[1])
+        jobs[ids[0]] = {
+            "source": "wellfound",
+            "source_job_id": ids[0],
+            "title": block[0],
+            "company_name": company,
+            "location": block[1],
+            "salary_text": None,
+            "description": None,
+            "apply_url": block[3].strip("<>"),
+            "posted_age_text": None,
+        }
+        index += 5
+    if len(startups) != 1 or sum(line.casefold() == VIEWED_ACTION for line in lines) != len(jobs):
+        return []
+    return list(jobs.values())
+
+
 def parse_wellfound_email(
     text: str = "",
     html: str | None = None,
@@ -173,4 +224,4 @@ def parse_wellfound_email(
             }
         )
 
-    return jobs
+    return jobs or parse_viewed_jobs(lines)
