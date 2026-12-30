@@ -161,6 +161,7 @@ def _without_locale(path):
 def _from_page(reader: Reader, listing: Listing, url: str | None = None) -> Listing:
     """The posting's own JobPosting data and text."""
     from src.enrichment.closed_notice import CLOSED
+    from src.enrichment.job_description import location_to_save
     result, _ = reader.page(listing.site, url or listing.url)
     if result.page_state == CLOSED:
         return replace(listing, closed=True)
@@ -168,7 +169,7 @@ def _from_page(reader: Reader, listing: Listing, url: str | None = None) -> List
         "jobposting_json_ld", "breezy_embedded_position") and not result.company_evidence_conflict else ""
     return replace(listing, title=_line(result.resolved_title) or listing.title,
                    company=_company(company) or listing.company,
-                   location=_line(result.resolved_location) or listing.location,
+                   location=_line(location_to_save(result)) or listing.location,
                    description=result.description if result.status == "enriched" else listing.description)
 
 

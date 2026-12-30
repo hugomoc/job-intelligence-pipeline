@@ -329,6 +329,7 @@ class OfficialJobResolutionResult:
     # because the careers posting above it had none that is complete. It never
     # replaces this resolution's link, identity or ownership evidence.
     ats_continuation: OfficialJobResolutionResult | None = None
+    stated_location: str | None = None      # as in JobDescriptionResult: saved instead of resolved_location
 
 
 def now_utc() -> datetime:
@@ -1229,7 +1230,9 @@ def _validate_candidate_result(
         if saved_location and saved_location != result.resolved_location:
             # The posting is abroad for an alert of only "Remote": keep its real place and countries.
             from dataclasses import replace as _replace
-            result = _replace(result, resolved_location=saved_location)
+            _, separator, countries = saved_location.partition(" (countries: ")
+            result = _replace(result, resolved_location=saved_location, stated_location=(
+                result.stated_location and result.stated_location + separator + countries))
 
     # Posting identity is not employer ownership. An ATS-hosted posting whose
     # tenant ownership is not attested needs exact agreement with the company
@@ -1371,6 +1374,7 @@ def choose_verified_candidate(
                 resolved_title=best.result.resolved_title,
                 resolved_company=best.result.resolved_company,
                 resolved_location=best.result.resolved_location,
+                stated_location=best.result.stated_location,
             )
 
     if not best.official_eligible:
@@ -1388,6 +1392,7 @@ def choose_verified_candidate(
             resolved_title=best.result.resolved_title,
             resolved_company=best.result.resolved_company,
             resolved_location=best.result.resolved_location,
+            stated_location=best.result.stated_location,
             description_result=best.result,
             identity_validation=best.validation,
         )
@@ -1403,6 +1408,7 @@ def choose_verified_candidate(
         resolved_title=best.result.resolved_title,
         resolved_company=best.result.resolved_company,
         resolved_location=best.result.resolved_location,
+        stated_location=best.result.stated_location,
         description_result=best.result,
         identity_validation=best.validation,
         # 'registry': an authoritative registry entry's recorded chain (P1c-2);
