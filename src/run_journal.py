@@ -371,7 +371,8 @@ class JobOutcome:
     assessment_detail: str = ""           # "81% REVIEW" for an AI score; the title gap for a SKIP without AI
     reasons: list = field(default_factory=list)
     main: Reason | None = None
-    worked: bool = False                  # selected, ingested, scored or checked in this run
+    worked: bool = False                  # looked up, scored or checked in this run; not only read from an email
+    looked_up: bool = False               # its turn in the description steps (03 to 08) came
 
     def add_reason(self, reason: Reason) -> None:
         if not any(r.words == reason.words and r.objective == reason.objective and r.detail == reason.detail
@@ -446,6 +447,8 @@ class Journal:
         self.far: dict[str, dict] = {name: {} for name, _ in FAR_STEPS}   # far from home: what each step left out
         self.sites: dict[str, Counter] = defaultdict(Counter)            # postings checked, by job site
         self.unrecognized = Counter()                                    # postings on sites not recognized
+        self.left_out: dict[str, tuple[str, str]] = {}   # record key -> (why it was not worked on, and of a copy, why
+        self.not_reached = ""                            # the job it copies was left out); else this reason
         self.settings: dict[str, object] = {}
         self.code: dict = {}
         try:

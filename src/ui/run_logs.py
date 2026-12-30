@@ -1,4 +1,4 @@
-"""Run logs on screen (Operations > Run logs).
+"""Run logs on screen: the latest run at the top of the page, and every saved run in Operations > Run logs.
 
 Runs saved with step files (J-07): choose a run, then a step, with that step's totals at the top; find a
 job's lines across all steps; download all logs as one zip. Older runs open as before: the end of each
@@ -7,6 +7,7 @@ log on screen and a button that downloads all of it.
 from __future__ import annotations
 
 from collections import deque
+from datetime import datetime, timezone
 from pathlib import Path
 
 from src import run_journal
@@ -159,17 +160,58 @@ def show_saved_logs(st) -> None:
 
 
 def show_run_results(st, workflow) -> None:
-    """At the end of a run: the summary's main numbers and the zip of all logs."""
+    """At the end of a run: a log problem and which code ran. Its numbers and zip are at the top of the page."""
     journal = getattr(workflow, "journal", None)
     if journal is None:
         return
-    from src.run_journal_summary import summary_numbers
-    numbers = summary_numbers(journal)
-    if numbers:
-        columns = st.columns(len(numbers))
-        for column, (label, value) in zip(columns, numbers.items()):
-            column.metric(label, value)
     if journal.problems:
         st.warning("The log of this run is incomplete: " + "; ".join(journal.problems) + ". The run itself went on.")
     show_run_info(st, journal.directory)
-    show_zip(st, journal.directory, place="results")
+
+
+def has_zip(directory) -> bool:
+    return directory is not None and run_journal.find_zip(Path(directory)) is not None
+
+
+def zip_covers(started_at) -> bool:
+    """Whether the scoring that began then belongs to a saved run whose zip holds its log."""
+    if started_at is None:
+        return False
+    try:
+        moment = started_at if started_at.tzinfo else started_at.replace(tzinfo=timezone.utc)
+        for run in saved_runs():
+            files = run_journal.parts(run["directory"], "11-ai-scoring")
+            if files and has_zip(run["directory"]) and datetime.fromisoformat(run["started"]) <= moment and (
+                    moment.timestamp() <= max(path.stat().st_mtime for path in files)):
+                return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def show_latest_run(st, *, place="top") -> None:
+    """The latest finished run, above everything else: its date, its main numbers and the zip of all its logs.
+
+    Everything is read from the run's folder, so it is the same after a click, a refresh or a restart."""
+    from src.run_journal_summary import saved_numbers
+    runs = saved_runs()
+    working = [run for run in runs if run_journal.still_working(run["directory"])]
+    finished = next((run for run in runs if run not in working), None)
+    if working:
+        st.info(f"The run started {local_time(working[0]['started'])} is still working. Its numbers and its zip of all "
+                "logs are shown here when it ends.")
+    if finished is None:
+        return
+    st.markdown(f"**Latest finished run: {local_time(finished['started'])} · {KINDS.get(finished['kind'], 'Run')}**")
+    if not finished.get("steps"):
+        st.caption("This run has no zip of all logs. Its logs are in Operations, under Run logs.")
+        return
+    numbers = saved_numbers(finished["directory"])
+    if numbers:
+        shown = list(numbers.items())
+        for first in range(0, len(shown), 3):                 # three in a row, so that no label is cut
+            for column, (label, value) in zip(st.columns(3), shown[first:first + 3]):
+                column.metric(label, f"{value:,}")
+    else:
+        st.caption("This run has no totals: it did not finish, or its summary could not be written.")
+    show_zip(st, finished["directory"], place=place)

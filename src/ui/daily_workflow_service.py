@@ -324,7 +324,7 @@ def refresh_rule_matches() -> int:
 def load_daily_enrichment_plan(*, limit=None, minimum_words=80, source=None,
                                retry_failed=True, resume_hash=None,
                                actionability_only=False, recent_hidden_days=None,
-                               include_fresh_cohort=False, coverage=None, decisions=None):
+                               include_fresh_cohort=False, coverage=None, decisions=None, loaded=None):
     """Full stored inventory, then the SAME pure selector for UI and execution.
 
     No generic 10,000-row truncation, no authoritative-reuse writes. Production
@@ -335,6 +335,7 @@ def load_daily_enrichment_plan(*, limit=None, minimum_words=80, source=None,
         limit=limit, minimum_words=minimum_words, source=source,
         retry_failed=retry_failed, force=False, resume_hash=resume_hash,
         deduplicate=False, inventory_only=True,
+        **({} if loaded is None else {"loaded": loaded}),       # for the run log only
     )
     # Read on the job board itself by the job board search: no paid search is spent on them again.
     from src.ats_search.boards import SITES
@@ -411,6 +412,7 @@ def run_description_enrichment(
                                               retry_failed=retry_failed)
         ledger = Coverage()
         decisions = []                           # (job, chosen, reason), for 03-selection (J-07)
+        loaded = {}                              # the rows behind them: a copy has no decision of its own
         with run_journal.in_step("03-selection"):
             jobs, queue_summary = load_daily_enrichment_plan(
                 limit=limit, minimum_words=minimum_words, source=source,
@@ -419,9 +421,11 @@ def run_description_enrichment(
                 include_fresh_cohort=True, coverage=ledger,
                 decisions=(lambda job, chosen, reason: decisions.append((job, chosen, reason)))
                 if run_journal.current() is not None else None,
+                **({"loaded": loaded} if run_journal.current() is not None else {}),
             )
         run_journal_steps.duplicates()
-        run_journal_steps.selection(decisions, queue_summary, limit=limit, search_limit=search_request_limit)
+        run_journal_steps.selection(decisions, queue_summary, limit=limit, search_limit=search_request_limit,
+                                    loaded=loaded)
         fresh = queue_summary.pop("fresh_cohort", None)
         log_lines: list[str] = [
             f"Jobs selected for enrichment/employer verification: {len(jobs)}",
