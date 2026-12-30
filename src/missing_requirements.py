@@ -248,11 +248,15 @@ def check(jobs: list[dict[str, Any]], resume_hash: str, *, client=None, limit: i
     client = client or get_gemini_client()
     quota_reached = threading.Event()
 
+    from src import run_journal, run_journal_steps     # readable run logs (J-07), reporting only
+    journal = run_journal.current()
+
     def ask(job):
         if quota_reached.is_set():
             return None
         try:
-            return _ask(client, job, resume_text)
+            with run_journal.bound(journal), run_journal.for_job(job), run_journal.ai_purpose("missing requirements"):
+                return _ask(client, job, resume_text)
         except Exception as error:
             if is_gemini_daily_quota_error(error):
                 quota_reached.set()
@@ -267,15 +271,22 @@ def check(jobs: list[dict[str, Any]], resume_hash: str, *, client=None, limit: i
                 items = answer.result()
                 if items is None:
                     not_asked += 1
+                    run_journal.result("Not asked: the daily AI quota was reached.", run_journal.SKIPPED,
+                                       step="12-missing-requirements", job=job)
                     continue
                 with database.get_connection() as connection:
                     connection.execute(
                         f"INSERT OR REPLACE INTO {TABLE} (resume_hash, description_hash, record_key, items_json, model_name) "
                         "VALUES (?, ?, ?, ?, ?)", [resume_hash, job["hash"], job["record_key"], json.dumps(items), MODEL])
                 checked += 1
+                run_journal.result(f"Checked: {len(items)} missing requirement(s) saved.", run_journal.SUCCEEDED,
+                                   step="12-missing-requirements", job=job)
             except Exception as error:
                 failed += 1
                 print(f"Missing requirements not saved for one job: {type(error).__name__}")
+                run_journal.error(error, step="12-missing-requirements", job=job, what="checking missing requirements")
+                run_journal.result("Not checked: the AI call or the save failed.", run_journal.FAILED,
+                                   step="12-missing-requirements", job=job)
     return CheckSummary(len(asked), checked, failed, not_asked)
 
 

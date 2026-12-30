@@ -379,13 +379,18 @@ def run(*, resume_hash) -> dict | None:
         jobs, asked_before, report["far_from_home"] = _waiting_jobs(resume_hash)
         report["waiting"] = len(jobs)
         kept = _kept_answers() if asked_before else {}
+        from src import run_journal_steps          # readable run logs (J-07), reporting only
         for job in asked_before:                # free: the rules may have changed since
             decision = decide(job, kept.get(job["record_key"], ()))
             if decision.result is not None and _save(job, decision):
                 report["accepted"] += 1
-        _ask(jobs, key, most=per_run, save=True, report=report)
+                run_journal_steps.google_listing(job, decision, reused=True)
+        _ask(jobs, key, most=per_run, save=True, report=report, tell=run_journal_steps.google_listing)
     except Exception as error:                  # its text could hold the request, so only its type is shown
         report["stopped"] = f"An error stopped this step ({type(error).__name__})."
+        from src import run_journal
+        run_journal.error(type(error).__name__ + " (its text is not shown: it could hold the request)",
+                          step="09-google-listings", what="asking Google job listings", job={})
     return report
 
 

@@ -60,6 +60,9 @@ def log_scoring_failure(job: dict, index: int, total: int, provider: str, error:
           + ' | ' + sanitize_diagnostic_text(job.get('company_name') or 'Unknown company'))
     print('  Provider: ' + provider)
     print('  Error: ' + type(error).__name__ + ': ' + scoring_error_message(error))
+    from src import run_journal          # readable run logs (J-07): every caught error, reporting only
+    run_journal.error(f"{type(error).__name__}: {scoring_error_message(error)}", step="11-ai-scoring", job=job,
+                      what=f"{stage.lower()} with {provider} ({index} of {total})")
 
 
 def log_scoring_skip(job, index, total, reason, details=None):
@@ -70,6 +73,8 @@ def log_scoring_skip(job, index, total, reason, details=None):
     print(f'  Position: {index}/{total}')
     log_job_identity(job, details)
     print('  Reason: ' + sanitize_diagnostic_text(reason))
+    from src import run_journal_steps    # readable run logs (J-07), reporting only
+    run_journal_steps.scoring_skip(job, reason)
 
 
 def exhausted_gemini_503(error):

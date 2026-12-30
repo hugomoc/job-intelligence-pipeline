@@ -205,12 +205,23 @@ def capture_stdout_lines(function, *args, **kwargs):
 
 from src.enrichment.queue_coverage import status_text
 from src.workflow_observability import CURRENT, save_run_log, stage, stage_counts
+from src import run_journal, run_journal_steps     # readable run logs (J-07), reporting only
 
 
 @waits_for_database(DailyWorkflowError)
 @stage("ingestion")
 def run_email_ingestion() -> IngestionSummary:
     """Read configured folders, parse emails, store jobs, and refresh rules."""
+    with run_journal.in_step("01-emails"):
+        run_journal.count("job_observations", 0)
+        try:
+            return _run_email_ingestion()
+        except DailyWorkflowError as error:
+            run_journal.error(error.__cause__ or error, what="email ingestion stopped")
+            raise
+
+
+def _run_email_ingestion() -> IngestionSummary:
     try:
         sources = load_sources()
         from src.workflow_observability import configured_ingestion_sources
@@ -311,7 +322,7 @@ def refresh_rule_matches() -> int:
 def load_daily_enrichment_plan(*, limit=None, minimum_words=80, source=None,
                                retry_failed=True, resume_hash=None,
                                actionability_only=False, recent_hidden_days=None,
-                               include_fresh_cohort=False, coverage=None):
+                               include_fresh_cohort=False, coverage=None, decisions=None):
     """Full stored inventory, then the SAME pure selector for UI and execution.
 
     No generic 10,000-row truncation, no authoritative-reuse writes. Production
@@ -359,7 +370,7 @@ def load_daily_enrichment_plan(*, limit=None, minimum_words=80, source=None,
             actionability_only=actionability_only, lensa_cap=lensa_cap, prioritize=not scoped,
             candidate=candidate_for_resume(resume_hash),
             resume_order=continuation.remaining() if continuation else (),
-            coverage=coverage if not scoped else None)
+            coverage=coverage if not scoped else None, decisions=decisions)
         if continuation and continuation.warning:
             stats["continuation_warning"] = True
     if include_fresh_cohort:
@@ -395,12 +406,18 @@ def run_description_enrichment(
         if (limit is not None and limit < 1) or search_request_limit < 0:
             raise ValueError("Positive batch size and nonnegative search budget required")
         ledger = Coverage()
-        jobs, queue_summary = load_daily_enrichment_plan(
-            limit=limit, minimum_words=minimum_words, source=source,
-            retry_failed=retry_failed, resume_hash=resume_hash,
-            actionability_only=actionability_only, recent_hidden_days=recent_hidden_days,
-            include_fresh_cohort=True, coverage=ledger,
-        )
+        decisions = []                           # (job, chosen, reason), for 03-selection (J-07)
+        with run_journal.in_step("03-selection"):
+            jobs, queue_summary = load_daily_enrichment_plan(
+                limit=limit, minimum_words=minimum_words, source=source,
+                retry_failed=retry_failed, resume_hash=resume_hash,
+                actionability_only=actionability_only, recent_hidden_days=recent_hidden_days,
+                include_fresh_cohort=True, coverage=ledger,
+                decisions=(lambda job, chosen, reason: decisions.append((job, chosen, reason)))
+                if run_journal.current() is not None else None,
+            )
+        run_journal_steps.duplicates()
+        run_journal_steps.selection(decisions, queue_summary, limit=limit, search_limit=search_request_limit)
         fresh = queue_summary.pop("fresh_cohort", None)
         log_lines: list[str] = [
             f"Jobs selected for enrichment/employer verification: {len(jobs)}",
@@ -506,9 +523,13 @@ def run_description_enrichment(
         )
 
         descriptions_updated = batch_summary.descriptions_updated
+        run_journal_steps.enrichment_finished(batch_summary, client, budget, sent, accounting)
         if run_summary.data["kind"] == "daily":
             from src.enrichment import jsearch_copies
-            if listings := jsearch_copies.run(resume_hash=resume_hash):
+            with run_journal.in_step("09-google-listings"):
+                listings = jsearch_copies.run(resume_hash=resume_hash)
+            run_journal_steps.google_listings_finished(listings)
+            if listings:
                 run_summary.add_google_listings(listings)
                 run_summary.add_far_from_home("google_listings", listings.get("far_from_home", 0))
                 log_lines.append(jsearch_copies.line(listings))
@@ -587,6 +608,7 @@ def run_description_enrichment(
         )
 
     except Exception as error:
+        run_journal.error(error, step="03-selection", what="description enrichment stopped", job={})
         print(
             "Description enrichment failed: "
             f"{type(error).__name__}: {error}"
@@ -631,9 +653,14 @@ def run_job_board_search(resume_hash=None, *, again=False, enabled=None, enrichm
     """
     from src.ats_search import run as board_search
     try:
-        report = board_search.run(resume_hash=resume_hash or load_latest_resume_hash(get_model_name()), again=again,
-                                  enabled=enabled, guard=getattr(enrichment_summary, "rate_limit_guard", None), tell=tell)
+        with run_journal.in_step("10-job-board-search"):
+            report = board_search.run(resume_hash=resume_hash or load_latest_resume_hash(get_model_name()), again=again,
+                                      enabled=enabled, guard=getattr(enrichment_summary, "rate_limit_guard", None),
+                                      tell=tell)
+            run_journal_steps.job_board_finished(report)
+        run_journal_steps.duplicates()
     except Exception as error:
+        run_journal.error(error, step="10-job-board-search", what="the job board search stopped", job={})
         if locked_message(error):
             raise
         print(f"Job board search failed ({type(error).__name__}).")
@@ -733,20 +760,22 @@ def run_unscored_job_backlog(
                 screening_limit=screening_budget.limit)
             log_lines = ("No eligible unscored jobs; no screening or scoring provider requests were made.",)
         else:
-            summary, log_lines = capture_stdout_lines(
-                score_backlog,
-                resume_hash=resume_hash,
-                limit=effective_limit,
-                minimum_rule_score=minimum_rule_score,
-                **({"record_keys": scope} if scope is not None else {}),
-                screening_budget=screening_budget,
-            )
+            with run_journal.in_step("11-ai-scoring"):
+                summary, log_lines = capture_stdout_lines(
+                    score_backlog,
+                    resume_hash=resume_hash,
+                    limit=effective_limit,
+                    minimum_rule_score=minimum_rule_score,
+                    **({"record_keys": scope} if scope is not None else {}),
+                    screening_budget=screening_budget,
+                )
         scoring_attempts = summary.scores_saved + summary.jobs_failed
         try:
             backlog = load_scoring_backlog_status(resume_hash, minimum_rule_score, record_keys=scope)
             remaining, far = backlog.unscored_candidates, backlog.far_from_home
+            remaining_keys = backlog.candidate_posting_keys
         except Exception as error:  # Reporting only; never fails a completed run.
-            remaining, far = None, None
+            remaining, far, remaining_keys = None, None, None
             print(f"Remaining backlog count unavailable: {type(error).__name__}")
         screening_attempts = getattr(summary, "screening_attempts", 0)
         screening_saved = getattr(summary, "screening_decisions_saved", 0)
@@ -757,6 +786,9 @@ def run_unscored_job_backlog(
             f"{summary.jobs_failed}, skipped {getattr(summary, 'jobs_skipped', 0)}); "
             f"remaining eligible unscored: {'unknown' if remaining is None else remaining}",
         )
+        run_journal_steps.scoring_finished(summary, limit_lines, remaining=remaining, far=far, eligible=eligible_before,
+                                           cap=cap if limit_mode == "all_unscored" else None,
+                                           remaining_keys=remaining_keys)
         if far is not None:
             outcome_lines += (f"Not scored because they are far from home: {far}",)
             if (summary_file := getattr(enrichment_summary, "run_summary", None)) is not None:
@@ -806,8 +838,11 @@ def run_unscored_job_backlog(
             + ("",)
         )
         if workflow == "ingest_enrich_score":
-            log_lines += (check_missing_after_scoring(
-                getattr(summary, "saved_record_keys", ()), summary.resume_hash),)
+            with run_journal.in_step("12-missing-requirements"):
+                missing_line = check_missing_after_scoring(
+                    getattr(summary, "saved_record_keys", ()), summary.resume_hash)
+                run_journal.step_note(missing_line)
+            log_lines += (missing_line,)
         combined_log_lines = (
             enrichment_log_lines
             + ("AI scoring",)
@@ -864,6 +899,7 @@ def run_unscored_job_backlog(
         return result
 
     except Exception as error:
+        run_journal.error(error, step="11-ai-scoring", what="scoring stopped", job={})
         if run_id:
             finish_scoring_run(
                 run_id,

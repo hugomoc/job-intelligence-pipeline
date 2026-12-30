@@ -325,6 +325,8 @@ def evaluate_job_eligibility_openai(
     selected_model = model_name or get_openai_screening_model_name()
     prompt = build_job_eligibility_prompt(resume_profile, job)
     client = OpenAI(api_key=api_key)
+    from src import run_journal_steps
+    client = run_journal_steps.watch_ai(client, "OpenAI")   # each call logged (J-07)
 
     try:
         response = client.chat.completions.create(

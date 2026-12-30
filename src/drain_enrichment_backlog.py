@@ -275,6 +275,12 @@ def drain(client, *, batch_size=250, delay=0.5, max_jobs=None,
 
 
 def main():
+    """The description drain saves its logs like a daily run: one file per step and a zip (J-07)."""
+    from src.workflow_observability import cli
+    cli("enrichment_drain")(_main)()
+
+
+def _main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--batch-size', type=int, default=250)
     parser.add_argument('--delay', type=float, default=0.5)

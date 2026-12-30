@@ -106,6 +106,8 @@ def drain_scores(resume_hash, *, batch_size=25, delay=0.5, report_path=None,
                     else:
                         report['failed'] += 1;persist();continue
                 save(resume_hash=resume_hash, match=match)
+                from src import run_journal_steps   # readable run logs (J-07), reporting only
+                run_journal_steps.scored(job, match, 'OpenAI' if use_openai else 'Gemini')
                 report['scored'] += 1;report['openai' if use_openai else 'gemini'] += 1
                 emit(f"Saved {report['scored']}: {job['title']} | {job['company_name']}")
                 persist()
@@ -126,6 +128,17 @@ def drain_scores(resume_hash, *, batch_size=25, delay=0.5, report_path=None,
 
 
 def main():
+    """The scoring drain saves its logs like a daily run: one file per step and a zip (J-07)."""
+    from src import run_journal
+    from src.workflow_observability import cli
+
+    def recorded():
+        with run_journal.in_step("11-ai-scoring"), run_journal.ai_purpose("fit score"):
+            _main()
+    cli("scoring_drain")(recorded)()
+
+
+def _main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--batch-size',type=int,default=25);p.add_argument('--delay',type=float,default=0.5)
     p.add_argument('--report',type=Path,required=True);p.add_argument('--resume-hash')
@@ -140,8 +153,12 @@ def main():
     report = drain_scores(rh,batch_size=a.batch_size,delay=a.delay,report_path=a.report,
                           max_attempts=a.max_attempts)
     if report['scored']:
+        from src import run_journal
         from src.ui.job_recommendation_service import run_dbt_build
-        run_dbt_build()
+        with run_journal.in_step("14-finish"):
+            run_journal.step_note("dbt refresh starts: new scores were saved.")
+            run_dbt_build()
+            run_journal.step_note("dbt refresh done.")
         report['dbt_was_run'] = True
         write_report(a.report, report)
     print(report,flush=True)

@@ -493,12 +493,14 @@ def get_gemini_client() -> genai.Client:
             "GEMINI_API_KEY is missing from .env."
         )
 
-    return genai.Client(
+    client = genai.Client(
         api_key=api_key,
         http_options=types.HttpOptions(
             timeout=60_000,
         ),
     )
+    from src import run_journal_steps
+    return run_journal_steps.watch_ai(client, "Gemini")   # each call logged (J-07)
 
 
 def get_model_name() -> str:

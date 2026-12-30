@@ -1,4 +1,5 @@
 """Discovery-only public search. Never promote snippets to posting identity."""
+from src import run_journal   # readable run logs (J-07), reporting only
 from dataclasses import dataclass
 import math
 import os
@@ -60,6 +61,15 @@ def reserve_search_request(client, provider):
     budget = getattr(client, "search_request_budget", None)
     if budget is not None:
         budget.reserve(provider)
+
+
+def _reserve_or_note(client, provider):
+    """``reserve_search_request``; a search the limit refuses is noted as not sent (J-07)."""
+    try:
+        reserve_search_request(client, provider)
+    except SearchBudgetExhausted:
+        run_journal.provider(provider.capitalize(), "search", not_sent=1)
+        raise
 
 @dataclass(frozen=True)
 class SearchResponse:
@@ -199,9 +209,10 @@ def serper_request(client, body, purpose=search_credits.DESCRIPTIONS) -> list:
     if not key:
         metric(client, "serper", "auth_configuration")
         raise PublicSearchError("serper", "auth_configuration")
-    reserve_search_request(client, "serper")
+    _reserve_or_note(client, "serper")
     metric(client, "serper", "search_requests")
     search_credits.count("serper", purpose)
+    run_journal.provider("Serper", "search", sent=1)          # reporting only (J-07)
     try:
         # Request-scoped header; never set it on the shared ATS/source client.
         # Disable redirects so credentials cannot travel to another host.
@@ -230,8 +241,12 @@ def serper_request(client, body, purpose=search_credits.DESCRIPTIONS) -> list:
         category = None
     if category:
         metric(client, "serper", category)
+        run_journal.provider("Serper", "search", failed=1)
         raise PublicSearchError("serper", category)
     metric(client, "serper", "successful_responses")
+    credits = payload.get("credits")
+    if isinstance(credits, (int, float)) and not isinstance(credits, bool):
+        run_journal.provider("Serper", "search", credits=credits)     # as Serper reports them
     organic = payload["organic"]
     if not organic:
         metric(client, "serper", "no_result_searches")
@@ -249,6 +264,7 @@ def serper_search(query, client):
     if prior is not None:
         # Served from this run's cache: no provider request, no budget charge.
         metric(client, "serper", "cache_hits")
+        run_journal.provider("Serper", "search", reused=1)
         return prior
     output = _search_hits(serper_request(client, {"q": query, "num": 10}), "link")
     save_cached_response(client, "serper", query, output)
@@ -268,10 +284,12 @@ def tavily_answer(client, body, purpose) -> dict:
         raise PublicSearchError("tavily", "auth_configuration")
     if not search_credits.available("tavily", purpose):
         metric(client, "tavily", "quota_exhausted")
+        run_journal.provider("Tavily", "search", not_sent=1)      # the month's credits kept by the app's rule
         raise PublicSearchError("tavily", "quota_exhausted")
-    reserve_search_request(client, "tavily")
+    _reserve_or_note(client, "tavily")
     metric(client, "tavily", "search_requests")
     search_credits.count("tavily", purpose)
+    run_journal.provider("Tavily", "search", sent=1)
     try:
         response = client.post(
             TAVILY_URL,
@@ -298,6 +316,7 @@ def tavily_answer(client, body, purpose) -> dict:
         category = None
     if category:
         metric(client, "tavily", category)
+        run_journal.provider("Tavily", "search", failed=1)
         raise PublicSearchError("tavily", category)
 
     try:
@@ -324,6 +343,7 @@ def tavily_search(query, client):
     if prior is not None:
         # Served from this run's cache: no provider request, no budget charge.
         metric(client, "tavily", "cache_hits")
+        run_journal.provider("Tavily", "search", reused=1)
         return prior
     output = _search_hits(tavily_request(client, {"query": query, "max_results": 10}), "url")
     save_cached_response(client, "tavily", query, output)

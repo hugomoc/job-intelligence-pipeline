@@ -139,13 +139,16 @@ def fresh_cohort(jobs, *, now=None):
 
 def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=80, now=None,
                           actionability_only=False, lensa_cap=None, residency=None, home=None, candidate=None,
-                          resume_order=(), coverage=None, prioritize=True):
+                          resume_order=(), coverage=None, prioritize=True, decisions=None):
     """One exact-identity queue for execution and diagnostics; no I/O.
 
     Employer verification is independent of description retrieval. Historical
     negative/ambiguous searches use the existing seven-day official retry policy.
     Oldest attempts sort first so a completed unsuccessful lookup rotates behind
     the untouched backlog. Fingerprints never merge postings.
+
+    ``decisions``: optional ``(job, chosen, reason)`` callback for the run log (J-07); it never changes
+    what is selected.
     """
     from collections import Counter
     from datetime import datetime, timedelta, timezone
@@ -185,6 +188,8 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
         unhandled = _unhandled_members(members)
         if not unhandled:
             stats['excluded'] += 1
+            _left_out(decisions, members, "applied or removed by you" if not any(
+                job.get("application_status_conflict") for job in members) else "its copies have conflicting statuses")
             continue
         job = dict(_representative(unhandled))
         if not trusted_key(job) and not paid_search_pending(job):
@@ -214,6 +219,7 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
         # A 404/closed signal on the source URL or verified posting ends automatic retry.
         if any(confirmed_expired(member) for member in members):
             stats['expired'] += 1
+            _left_out(decisions, [job], "closed or expired posting")
             continue
         schedule = {k: v for k, v in job.items() if not k.startswith('pending_')}
         if not trusted_key(job):
@@ -227,6 +233,7 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
                     and (not job.get('has_current_complete_ai_assessment') or is_fit_recommended(job)))
         if not relevant:
             stats['excluded'] += 1
+            _left_out(decisions, [job], lambda: _irrelevant_reason(job, members))
             continue
         pending = not trusted_key(job)
         full = description_state(job) == 'FULL_JD'
@@ -307,6 +314,10 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
             and (alerted := readable_copies.latest_alert(members)) is not None
             and alerted >= as_utc_datetime(now) - timedelta(days=readable_copies.SECOND_SEARCH_ALERT_DAYS))
         if not runnable and not second_search:
+            _left_out(decisions, [job], lambda: _not_due_reason(
+                job, latest, now, full=full, pending=pending, cooling=cooling, historical=historical,
+                retry_failed=retry_failed, description_wanted=description_wanted, description_due=description_due,
+                actionability_only=actionability_only, recommended=recommended))
             continue
         # A resumed paid search refreshes its own stale source stage under the
         # existing description rules, without the ordinary retry toggle (fresh
@@ -398,6 +409,8 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
     for index, j in zip(turns, second_searches):
         ordered[index] = j
     selected = select_with_lensa_cap(ordered, limit, lensa_cap)
+    if decisions is not None:
+        _report_selection(decisions, ordered, selected, limit, lensa_cap)
     if coverage is not None:
         coverage.plan(groups, ordered, selected, candidate, _unhandled_members, _representative)
     if prioritize:
@@ -493,3 +506,67 @@ def plan_recent_hidden_recovery(jobs, visible_jobs, limit, *, days=5, now=None,
                  recent_personal_history_preserved=preserved_history, selected=len(selected),
                  selected_by_source=dict(Counter(j['source'] for j in selected)))
     return selected, stats
+
+
+# --- Reasons for the run log (J-07). Reporting only: they never change what is selected. ---------------
+
+def _left_out(decisions, members, reason) -> None:
+    if decisions is None:
+        return
+    try:
+        decisions(members[0], False, reason() if callable(reason) else reason)
+    except Exception:
+        pass
+
+
+def _irrelevant_reason(job, members) -> str:
+    from src.posting_association import association_scope
+    classification = classify_job_title(job.get('title'))
+    if job.get('far_from_home'):
+        return "far from home (you will not relocate)"
+    if not job.get('application_status_group') and len({association_scope(j) for j in members} - {''}) > 1:
+        return "its copies point to different postings"
+    if classification.category not in {'STRONG_MATCH', 'POSSIBLE_MATCH'} or classification.matched_pattern is None:
+        return f"title gap: {classification.reason or 'the title is not a target role'}"
+    if job.get('critical_skill_gaps'):
+        return "title gap: a critical skill is missing"
+    return "already scored and not recommended"
+
+
+def _not_due_reason(job, latest, now, *, full, pending, cooling, historical, retry_failed, description_wanted,
+                    description_due, actionability_only, recommended) -> str:
+    from src.actionability import trusted_key
+    from src.enrich_jobs import OFFICIAL_RETRY_COOLDOWN_DAYS, as_utc_datetime
+    from datetime import timedelta
+    if actionability_only and not recommended:
+        return "the posting check only looks up recommended jobs"
+    if not pending and (full or not description_wanted):
+        return "nothing to do: its link is verified and its description is complete" if full else (
+            "nothing to do: its link is verified")
+    if historical and not retry_failed:
+        return "retries are turned off for this run"
+    if description_wanted and not description_due:
+        return "waiting time after a protected link was skipped"
+    if cooling:
+        last = as_utc_datetime(latest.get('official_url_resolved_at')) or as_utc_datetime(
+            latest.get('previous_attempted_at'))
+        when = f" after {(last + timedelta(days=OFFICIAL_RETRY_COOLDOWN_DAYS)).astimezone():%Y-%m-%d}" if last else ""
+        return f"waiting time: the next lookup is due{when}"
+    if pending and not trusted_key(job):
+        return "waiting time: the lookup is not due yet"
+    return "not due: no open objective can be worked on now"
+
+
+def _report_selection(decisions, ordered, selected, limit, lensa_cap) -> None:
+    chosen = {id(job) for job in selected}
+    try:
+        for rank, job in enumerate(selected, 1):
+            decisions(job, True, f"turn {rank} of {len(selected)} ({str(job.get('daily_queue_kind') or '').replace('_', ' ')})")
+        for job in ordered:
+            if id(job) not in chosen:
+                reason = (f"the batch limit of {limit} jobs was reached" if limit is not None and len(selected) >= limit
+                          else "the Lensa limit for one run was reached" if lensa_cap is not None
+                          else "not chosen in this run")
+                decisions(job, False, reason + "; it keeps its turn for the next run")
+    except Exception:
+        pass

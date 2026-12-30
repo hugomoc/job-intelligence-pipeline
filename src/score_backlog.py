@@ -198,14 +198,16 @@ def score_backlog(
         reuse_any_model=True,
     )
 
-    screening_summary = screen_unscreened_jobs(
-        resume_hash=selected_resume_hash,
-        resume_profile=resume_profile,
-        limit=limit,
-        model_name=model_name,
-        **({"record_keys": record_keys} if record_keys is not None else {}),
-        budget=screening_budget,
-    )
+    from src import run_journal, run_journal_steps     # readable run logs (J-07), reporting only
+    with run_journal.ai_purpose("eligibility screening"):
+        screening_summary = screen_unscreened_jobs(
+            resume_hash=selected_resume_hash,
+            resume_profile=resume_profile,
+            limit=limit,
+            model_name=model_name,
+            **({"record_keys": record_keys} if record_keys is not None else {}),
+            budget=screening_budget,
+        )
     screening_attempts = getattr(screening_summary, "attempts", 0)
     screening_saved = getattr(screening_summary, "screened", 0)
     print(screening_status_line(screening_budget.limit,
@@ -243,8 +245,13 @@ def score_backlog(
     use_openai_fallback = False
 
     last_position = 0
+    journal_job = None
+    purpose = run_journal._PURPOSE.set("fit score")
     for index, job in enumerate(candidate_jobs, start=1):
         last_position = index
+        if journal_job is not None:
+            run_journal.clear_job(journal_job)
+        journal_job = run_journal.set_job(job)
         from src.candidate_assessments import scoring_claim
         if screening_failed_for_job(screening_summary, job):
             jobs_skipped += 1
@@ -265,6 +272,7 @@ def score_backlog(
                 f"Scoring {index}/{len(candidate_jobs)}: "
                 f"{title} | {company}"
             )
+            run_journal_steps.scoring_turn(job, index, len(candidate_jobs))
 
             log_job_identity(job, claim_details)
             try:
@@ -316,6 +324,8 @@ def score_backlog(
                     except ResumeMatcherError as fallback_error:
                         log_scoring_failure(job, index, len(candidate_jobs), "OpenAI", fallback_error)
                         jobs_failed += 1
+                        run_journal_steps.not_scored(job, "the AI calls failed (Gemini, then OpenAI)",
+                                                     result=run_journal.FAILED)
                         print(
                             "OpenAI fallback also failed for this job."
                         )
@@ -342,6 +352,7 @@ def score_backlog(
                     elif match.recommendation == "consider":
                         stage_counts("scoring", review=1)
                     openai_scores_saved += 1
+                    run_journal_steps.scored(job, match, "OpenAI, after Gemini failed")
 
                     print(
                         "Saved fallback score: "
@@ -357,6 +368,7 @@ def score_backlog(
                     and is_openai_quota_exhausted(error)
                 ):
                     jobs_failed += 1
+                    run_journal_steps.not_scored(job, "the OpenAI quota is used up", result=run_journal.FAILED)
                     print(
                         "OpenAI quota is exhausted. "
                         "Stopping the remaining backlog scoring requests."
@@ -364,6 +376,7 @@ def score_backlog(
                     break
 
                 jobs_failed += 1
+                run_journal_steps.not_scored(job, "the AI call failed", result=run_journal.FAILED)
                 continue
 
             save_job_score(
@@ -381,6 +394,7 @@ def score_backlog(
                 openai_scores_saved += 1
             else:
                 gemini_scores_saved += 1
+            run_journal_steps.scored(job, match, "OpenAI" if use_openai_fallback else "Gemini")
 
             print(
                 "Saved score: "
@@ -389,6 +403,9 @@ def score_backlog(
                 f"({match.analysis.confidence} confidence)"
             )
 
+    if journal_job is not None:
+        run_journal.clear_job(journal_job)
+    run_journal._PURPOSE.reset(purpose)
     for index, job in enumerate(candidate_jobs[last_position:], start=last_position+1):
         jobs_skipped += 1
         stage_counts("scoring", provider_stop=1)
@@ -398,7 +415,14 @@ def score_backlog(
 
     if scores_saved:
         print("Refreshing dbt analytics...")
-        run_dbt_build()
+        with run_journal.in_step("14-finish"):
+            run_journal.step_note("dbt refresh starts: new scores were saved.")
+            try:
+                run_dbt_build()
+            except Exception as error:
+                run_journal.error(error, what="the dbt refresh failed", job={}, caught=False)
+                raise
+            run_journal.step_note("dbt refresh done.")
         dbt_was_run = True
 
     return BacklogSummary(
