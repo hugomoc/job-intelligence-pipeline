@@ -262,7 +262,7 @@ def no_place_problem(job, result) -> str:
         return "the alert has no location, and the page does not state the alert's company exactly"
     if not _in_the_us(result):
         return "the alert has no location, and the page is not in the US or remote in the US"
-    if len(postings_of_this_title(job, [*job.get(_READ, ()), result])) > 1:
+    if len(set(job.get(_READ, ())) | postings_of_this_title(job, [result])) > 1:
         return "the alert has no location, and the search found more than one open posting with this title"
     return ""
 
@@ -336,8 +336,11 @@ def keep(job, result) -> None:
 
 
 def read(job, result) -> None:
-    """Every page read for the job in this run, for the alerts without a place (J-19). In memory only."""
-    job.setdefault(_READ, []).append(result)
+    """The open postings of the job's company and title read in this run, by address, for the alerts
+    without a place (J-19). Only the addresses' keys are kept, so the job stays plain data."""
+    found = postings_of_this_title(job, [result])
+    if found:
+        job.setdefault(_READ, []).extend(sorted(found))
 
 
 def read_page(job):

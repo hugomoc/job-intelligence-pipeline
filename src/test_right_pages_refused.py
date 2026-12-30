@@ -362,3 +362,20 @@ def test_an_alert_without_a_place_takes_a_built_in_copy(monkeypatch):
     world, row = recover(monkeypatch, [COPY], {COPY: page(title=TITLE, company=COMPANY, location="Remote, US")},
                          location="")
     assert row["state"] == "FULL_JD" and row["description_source"] == "copy_builtin"
+
+
+def test_a_job_stays_plain_data_after_its_pages_are_noted():
+    """The resolution graph saves the job as JSON: only the postings' address keys are kept on it."""
+    import json
+    from src.enrichment import company_pages
+    from src.enrichment.official_job_resolver import OfficialJobCandidate, fetch_candidate_description
+    html = acme()
+    client = httpx.Client(transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, text=html, headers={"content-type": "text/html"}, request=request)))
+    with client:
+        result = fetch_candidate_description(OfficialJobCandidate(url=ACME_POSTING, label="", source="search"), client,
+                                             require_full_jd=True)
+    job = dict(record_key="job1", company_name="Acme Analytics", title="Senior Data Engineer", location="")
+    company_pages.read(job, result)
+    company_pages.read(job, result)
+    assert json.loads(json.dumps(job))["pages_read"] and company_pages.no_place_problem(job, result) == ""
