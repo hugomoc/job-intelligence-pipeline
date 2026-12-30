@@ -531,7 +531,7 @@ def _irrelevant_reason(job, members) -> str:
     if not job.get('application_status_group') and len({association_scope(j) for j in members} - {''}) > 1:
         return "its copies point to different postings"
     if classification.category not in {'STRONG_MATCH', 'POSSIBLE_MATCH'} or classification.matched_pattern is None:
-        return f"title gap: {classification.reason or 'the title is not a target role'}"
+        return "the title is not a target role" + (f" ({classification.reason})" if classification.reason else "")
     if job.get('critical_skill_gaps'):
         from src.score_labels import TITLE_GAP
         return f"{TITLE_GAP}: {', '.join(job['critical_skill_gaps'])}"

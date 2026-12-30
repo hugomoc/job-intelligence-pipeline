@@ -407,8 +407,8 @@ def render_persisted_scoring_log(
         resume_hash=resume_hash,
     )
 
-    if latest_run is None:
-        return
+    if latest_run is None or run_logs.zip_covers(latest_run.started_at):
+        return                       # its log is in the run's zip, at the top of the page
 
     completed = (
         latest_run.completed_at
@@ -807,6 +807,7 @@ st.set_page_config(
 )
 
 st.title("Job Intelligence")
+latest_run_place = st.empty()       # filled below, and again when a run of this page ends
 
 if st.session_state.get("status_change_error"):
     st.error(st.session_state.pop("status_change_error"))
@@ -948,7 +949,22 @@ workflow_kind = next((kind for clicked, kind in (
     (enrich_descriptions_clicked, "enrichment"), (score_backlog_clicked, "scoring")
 ) if clicked), None)
 observed_workflow = Workflow(workflow_kind, recent_hidden_recovery) if workflow_kind else None
+
+
+def show_latest_run(place):
+    try:
+        with latest_run_place.container():
+            run_logs.show_latest_run(st, place=place)
+    except OSError as error:
+        latest_run_place.warning(f"The latest run could not be read: {error.strerror or error}.")
+
+
+show_latest_run("before-run" if observed_workflow else "top")
+latest_run_shown = observed_workflow is None                     # a run of this page: shown again when it ends
+
+
 def show_workflow_recording(evaluation=None, jobs=None):
+    global latest_run_shown
     if observed_workflow is None:
         return
     status = observed_workflow.finish(resume=st.session_state.get("resume_hash"), ui=True,
@@ -957,8 +973,13 @@ def show_workflow_recording(evaluation=None, jobs=None):
         st.warning(status)
     else:
         st.caption(status)
+    if not latest_run_shown:
+        latest_run_shown = True
+        show_latest_run("top")
     if observed_workflow.kind == "daily" and observed_workflow.consolidated_publication == "published":
-        st.session_state["last_consolidated_daily_log"] = tuple(observed_workflow.consolidated_log.splitlines())
+        # A run with a zip has this log in it, at the top of the page.
+        st.session_state["last_consolidated_daily_log"] = () if run_logs.has_zip(getattr(
+            observed_workflow, "directory", None)) else tuple(observed_workflow.consolidated_log.splitlines())
         st.session_state["last_consolidated_daily_file"] = run_logs.run_file_name("workflow", observed_workflow)
     elif observed_workflow.consolidated_publication in {"failed", "unavailable"}:
         st.warning(f"The daily workflow log was not saved: {observed_workflow.problem or 'the reason is unknown'}.")
@@ -1442,8 +1463,10 @@ if workflow_kind:
     run_lock.run_to_the_end(clicked_steps)
     run_steps_finished = True
 
-with preserve_workflow_on_error():
-    render_persisted_scoring_log(st.session_state.get("resume_hash"))
+scoring_log_place = st.container()
+if observed_workflow is None:            # else below, once it is known whether the run's zip holds this log
+    with preserve_workflow_on_error():
+        render_persisted_scoring_log(st.session_state.get("resume_hash"))
 
 # A manual posting check first resolves missing trusted identities using the
 # SAME bounded queue, then reloads saved metadata before checking activity.
@@ -1602,6 +1625,8 @@ with jobs_tab:
             if not failed:
                 observed_workflow.outcome = "partial" if workflow_kind == "daily" else "failed"
         show_workflow_recording(review_evaluation, all_jobs)
+        with preserve_workflow_on_error(), scoring_log_place:
+            render_persisted_scoring_log(st.session_state.get("resume_hash"))
     run_logs.show_log(st, "workflow", st.session_state.get("last_consolidated_daily_log", ()), place="results",
                       file_name=st.session_state.get("last_consolidated_daily_file"))
 

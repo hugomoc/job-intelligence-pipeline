@@ -179,9 +179,10 @@ def test_every_log_can_be_downloaded_from_the_results_and_from_operations(isolat
     app = press(jobs_app(), "Ingest, enrich and score")
     every = {f"Download {name} log" for name in ("email ingestion", "description enrichment", "AI scoring", "daily workflow")}
     results = {label: proto for block in (*app.status, app.tabs[0]) for label, proto in downloads(block).items()}
-    assert every - {"Download AI scoring log"} <= results.keys()
-    # J-07: the zip of all logs at the end of the run, and in Operations > Run logs with each step's file.
-    assert any(label.startswith("Download all logs (zip, ") for label in results)
+    # December 30: the zip at the top of the page replaces the daily workflow and AI scoring boxes of a run that has one.
+    assert every - {"Download AI scoring log", "Download daily workflow log"} <= results.keys()
+    assert not {"Download AI scoring log", "Download daily workflow log"} & results.keys()
+    assert any(label.startswith("Download all logs (zip, ") for label in downloads(app.main))
     operations = downloads(app.tabs[-1])
     assert any(label.startswith("Download all logs (zip, ") for label in operations)
     assert "Download 00-summary · Summary" in operations

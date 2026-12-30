@@ -6,6 +6,7 @@ noted in the run's log problems and the run goes on with the same decisions.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import re
 
 from src import run_journal as rj
 
@@ -414,6 +415,7 @@ def enrichment_done(job, processed, saved, stored_status, *, persistence_error=N
         journal.set_results(job, description=description, link=link_result, posting=posting,
                             description_from=rj.BY_CODE[source_step].title if updated and source_step in rj.BY_CODE
                             else None, reasons=reasons)
+        journal.outcome_of(job).looked_up = True
         # The save, in the file of the step the description came from.
         code = source_step or journal.last_step.get(key, ALERT)
         if persistence_error is not None:
@@ -459,6 +461,9 @@ def turn(job, index: int, total: int) -> None:
         journal = rj.current()
         if journal is None:
             return
+        journal.set_results(job, description={"FULL_JD": "complete", "PARTIAL_JD": "partial"}.get(
+            job.get("description_state"), "missing"))
+        journal.outcome_of(job).looked_up = True
         kind = str(job.get("daily_queue_kind") or "").replace("_", " ")
         text = f"Turn {index} of {total}: work on this job starts" + (f" ({kind})" if kind else "") + "."
         if str(job.get("record_key")) in journal.steps["03-selection"].results:
@@ -581,7 +586,59 @@ def duplicates() -> None:
     rj.guarded(write)
 
 
-def selection(decisions, stats, *, limit, search_limit) -> None:
+COPY_CHOSEN = "a copy of a job chosen for this run"
+COPY_LEFT_OUT = "a copy of a job that was left out"
+TURN_NEVER_CAME = "chosen, but its turn did not come"
+HOLD_WORDS = {"handled": "applied or removed by you", "closed": "closed or expired posting", "archived": "archived",
+              "no_recent_alert": "its description is complete and it has no recent alert"}
+
+
+def reason_head(reason) -> str:
+    """The reason alone, without its place, date, skill or other detail, so that it is counted once."""
+    return re.split(r"[:;(]", str(reason or ""), maxsplit=1)[0].strip().rstrip(".")
+
+
+def _copies_left_out(journal, listed, loaded) -> None:
+    """The jobs read from this run's emails that have no line of their own in 03-selection.
+
+    The queue holds one line per job, and the loader takes out what is on hold, so a copy is never decided on
+    by itself. ``listed``: job group -> (its record, chosen, its reason) for the lines already written."""
+    from src.ats_search.boards import SITES
+    if "rows" not in loaded:
+        return
+    rows = {str(row.get("record_key")): row for row in loaded["rows"]}
+    kept = {_group(row): row.get("source") for row in loaded.get("kept") or ()}
+    read, reasons = journal.steps["01-emails"].jobs_in, {}
+    for key, (title, company) in read.items():
+        if key in journal.left_out:
+            continue
+        row, detail = rows.get(key), ""
+        if row is None:
+            words = "it has no link to look up"           # the only rows the loader does not read
+        elif _group(row) in listed:
+            other, picked, reason = listed[_group(row)]
+            words, detail = (COPY_CHOSEN, "") if picked else (COPY_LEFT_OUT, reason_head(reason))
+        elif row.get("job_hold"):
+            words = HOLD_WORDS.get(row["job_hold"], str(row["job_hold"]).replace("_", " "))
+        elif _group(row) not in kept:
+            words = "another copy already has its description and link"
+        elif kept[_group(row)] in SITES:
+            words = "the job board search reads this job on the job board itself"
+        else:
+            words = "it was outside this run's selection"
+        journal.left_out[key] = (words, detail)
+        text = words + (f": {reason}" if detail else "") + (
+            f"; the copy in the queue is record {other[:12]}" if words in (COPY_CHOSEN, COPY_LEFT_OUT) else "")
+        journal.result("03-selection", dict(record_key=key, title=title, company_name=company), rj.SKIPPED,
+                       f"Left out: {text}.")
+        reasons[words] = reasons.get(words, 0) + 1
+    if reasons:
+        rj.step_note(f"Read from this run's emails, without a line of their own in the queue: {sum(reasons.values())} ("
+                     + "; ".join(f"{words} {count}" for words, count in sorted(reasons.items(), key=lambda item: -item[1]))
+                     + ").", step="03-selection")
+
+
+def selection(decisions, stats, *, limit, search_limit, loaded=None) -> None:
     def write():
         journal = rj.current()
         if journal is None:
@@ -595,21 +652,25 @@ def selection(decisions, stats, *, limit, search_limit) -> None:
         for job in far:
             far_planned(job)
         far_keys = {str(job.get("record_key")) for job in far}
-        reasons = {}
+        reasons, listed = {}, {}
         for job, picked, reason in kept:
-            if reason.startswith("far from home"):
-                if str(job.get("record_key")) in far_keys:
-                    head = "far from home"
-                    reasons[head] = reasons.get(head, 0) + 1
-                    continue
+            key, head = str(job.get("record_key")), reason_head(reason)
+            listed[_group(job)] = (key, picked, reason)
+            journal.left_out[key] = (TURN_NEVER_CAME if picked else head, "")
+            if not picked:
+                reasons[head] = reasons.get(head, 0) + 1
+            if head == "far from home":
+                if key in far_keys:
+                    continue                             # its line, with the place, is already written
                 reason = f"far from home (place: {place_of(job)}); it would have nothing to do otherwise"
             journal.result("03-selection", job, rj.SUCCEEDED if picked else rj.SKIPPED,
                            ("Chosen: " if picked else "Left out: ") + reason + ".")
-            if not picked:
-                head = reason.split(":")[0].split(";")[0]
-                reasons[head] = reasons.get(head, 0) + 1
         for reason, total in sorted(reasons.items(), key=lambda item: -item[1]):
             rj.step_note(f"Left out, {reason}: {total}.", step="03-selection")
+        if stats.get("recovery_mode") == "recent_hidden":
+            journal.not_reached = "this run only looked for recent hidden jobs"
+        elif loaded is not None:
+            _copies_left_out(journal, listed, loaded)
     rj.guarded(write)
 
 
@@ -1064,6 +1125,22 @@ def posting_checked(job, candidate, result, seen, check, verified) -> None:
                 counts["rejected:" + first.removeprefix("the ").split(" (")[0]] += 1
             counts["j03"] += int(rule.startswith("Workday legal-name rule"))
     rj.guarded(write)
+
+
+def known_site(host) -> bool:
+    """A job board or site that the app already knows, its country sites included. For the summary only."""
+    from src.enrichment.employer_careers import NON_EMPLOYER_LEAD_DOMAINS
+    from src.enrichment.official_job_resolver import ats_type_for_url
+    from src.enrichment.other_copies import NEVER_READ
+    from src.job_domains import is_domain_in
+    from src.parsers.ladders import LADDERS_DOMAINS
+    from src.parsers.levels import LEVELS_HOSTS
+    from src.parsers.remotehunter import CARD_HOSTS
+    from src.ui.job_links import LOGIN_REQUIRED_THIRD_PARTY_DOMAINS
+    known = {*NEVER_READ, *NON_EMPLOYER_LEAD_DOMAINS, *LADDERS_DOMAINS, *LEVELS_HOSTS, *CARD_HOSTS,
+             *LOGIN_REQUIRED_THIRD_PARTY_DOMAINS}
+    addresses = [f"https://{name}/" for name in (host, re.sub(r"\.(?:co|com)\.[a-z]{2}$", ".com", host))]
+    return any(is_domain_in(url, known) or ats_type_for_url(url) for url in addresses)
 
 
 def unrecognized(job, url) -> None:

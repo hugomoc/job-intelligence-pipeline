@@ -208,7 +208,8 @@ def test_each_posting_on_a_job_site_says_which_rule_decided(tmp_path, monkeypatc
             in greenhouse)
     (workday_line,) = [line for line in text.splitlines() if "Job site Workday:" in line]
     assert "accepted by the Workday legal-name rule (J-03) 1" in workday_line
-    assert any("Not recognized: careers.unknownboard.example 1" in line for line in text.splitlines())
+    assert any("Sites not recognized: 1 site(s), 1 posting address(es). The most frequent: careers.unknownboard.example 1."
+               in line for line in text.splitlines())
 
 
 # ---------------------------------------------------------------- 4. which code ran

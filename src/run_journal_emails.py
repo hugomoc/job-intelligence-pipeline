@@ -93,10 +93,16 @@ def stored(job, record_key, classification) -> None:
         text = str(job.get("description") or "")
         description = ("complete" if text and assess_description_quality(text).full_jd else
                        "partial" if text.strip() else "missing")
-        journal.set_results(row, description=description, description_from="the email" if text.strip() else None)
+        journal.set_results(row, description=description, description_from="the email" if text.strip() else None,
+                            worked=False)            # reading an email is not work on the job
     rj.guarded(write)
 
 
 def store_failed(job, record_key, error) -> None:
-    rj.guarded(lambda: rj.error(error, step=STEP, job=dict(job, record_key=record_key),
-                                what="saving this job (the email is not marked as read)"))
+    def write():
+        rj.error(error, step=STEP, job=dict(job, record_key=record_key),
+                 what="saving this job (the email is not marked as read)")
+        journal = rj.current()
+        if journal is not None:
+            journal.left_out[str(record_key)] = ("it could not be saved", "")
+    rj.guarded(write)
