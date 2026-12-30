@@ -543,7 +543,8 @@ def watch(job) -> None:
 # --- 02-duplicates, 03-selection and the end of enrichment -----------------------------------------
 
 MATCH_WORDS = {"url": "the same posting address", "title": "the same company, title and place",
-               "card": "the same job card"}
+               "card": "the same job card", "jd": "the same description",
+               "page": "the same page on the company's site"}
 
 
 def duplicates() -> None:

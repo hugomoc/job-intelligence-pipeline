@@ -750,3 +750,9 @@ def test_the_page_opens_a_step_with_its_totals_and_finds_a_job(day):
     assert any("05-ats" in text for text in codes) and any("Bravo Systems" in text for text in codes)
     labels = [args[0] for name, args, _ in shown if name == "download_button"]
     assert any(label.startswith("Download all logs (zip, ") for label in labels)
+
+
+def test_every_reason_for_a_duplicate_has_plain_words():
+    from src.run_journal_steps import MATCH_WORDS
+    from src.ui.job_copies import REASON_LABELS
+    assert set(REASON_LABELS) <= set(MATCH_WORDS)
