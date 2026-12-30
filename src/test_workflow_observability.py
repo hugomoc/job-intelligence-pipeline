@@ -18,6 +18,7 @@ from src.scoring_run_repository import initialize_scoring_run_table
 
 SOURCE = dict(source_id="linkedin", source_name="LinkedIn", mailbox_folder="jobs/Linkedin")
 SECRET = "sensitive-content-for-redaction"
+PASSWORD = "mailbox-password-never-written"
 
 
 @pytest.fixture
@@ -90,7 +91,7 @@ def parser(message):
 def test_mailbox_calls_persistence_projection_and_redaction(root,isolated_db,monkeypatch):
     initialize_scoring_run_table()
     monkeypatch.setattr(yahoo_imap.imaplib,"IMAP4_SSL",Mailbox)
-    monkeypatch.setattr(yahoo_imap,"load_credentials",lambda **kw: ("somebody@fixture.invalid",SECRET))
+    monkeypatch.setattr(yahoo_imap,"load_credentials",lambda **kw: ("somebody@fixture.invalid",PASSWORD))
     monkeypatch.setitem(ingest_all.PARSERS,"linkedin",parser)
     source = dict(SOURCE,email_limit=4)
     from shutil import copyfile
@@ -124,10 +125,21 @@ def test_mailbox_calls_persistence_projection_and_redaction(root,isolated_db,mon
     assert (rate["numerator"],rate["denominator"])==(2,2)
     assert route["rates"]["confirmed_job_to_broad"]["denominator"] is None
     assert list(run.directory.glob("*.csv"))
+    import zipfile
     for f in run.directory.iterdir():
-        value = f.read_text()
-        assert SECRET not in value and "fixture.invalid" not in value and "linkedin.com/" not in value
         assert f.stat().st_mode & 0o777 == 0o600
+        if f.suffix == ".zip":            # J-07: the zip of all logs holds the same files
+            with zipfile.ZipFile(f) as archive:
+                values = {name: archive.read(name).decode() for name in archive.namelist()}
+        else:
+            values = {f.name: f.read_text()}
+        for name, value in values.items():
+            # Never anywhere: the password, an email address, a job's link with its tracking part.
+            assert PASSWORD not in value and "fixture.invalid" not in value and "linkedin.com/" not in value
+            # J-07: the step files name the email's subject, the job's company and an error's message;
+            # the event stream and the reports still never do.
+            if not name.endswith(".log"):
+                assert SECRET not in value, name
     events,status = obs.read_prefix(run.directory/"events.jsonl")
     assert status=="complete" and all(e["workflow_id"]==run.id for e in events)
 
@@ -218,7 +230,12 @@ def test_fail_open_preserves_business_writes(root,isolated_db,monkeypatch,kind):
             patch.setattr(obs.os,"fsync" if kind=="fsync" else "replace",fail)
         assert ingest_all.ingest_source(SOURCE)==(1,0,0)
         status = run.finish()
-    assert run.health=="degraded" and "degraded" in status
+    if kind=="stream_limit":
+        # J-07: a full events.jsonl goes on in events.part2.jsonl; nothing is lost and readers read every part.
+        assert run.health=="available" and (run.directory/"events.part2.jsonl").exists()
+        assert obs.read_prefix(run.directory/"events.jsonl")[1]=="complete"
+    else:
+        assert run.health=="degraded" and "degraded" in status
     assert len(database.get_raw_jobs())==database.get_processed_email_count()==1
     assert SECRET not in (run.directory/"events.jsonl").read_text()
 

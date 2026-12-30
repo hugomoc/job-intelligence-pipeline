@@ -516,8 +516,9 @@ def test_every_paused_host_is_logged_with_its_count_and_deferred_jobs(world, mon
     (line,) = [line for line in result.log_lines if line.startswith("Rate-limited host")]
     for part in (GREENHOUSE, "greenhouse job board", "HTTP 429 responses: 1", "jobs deferred: 3", "jobs that went on without it: 2", "Retry-After"):
         assert part in line
-    (saved,) = [line for line in (recording.directory / "workflow.log").read_text().splitlines()
-                if line.startswith("Rate-limited host")]
+    from src import run_journal              # J-07: the recorder's final report is in 14-finish
+    (saved,) = [line.text for line in map(run_journal.parse, run_journal.read_lines(recording.directory, "14-finish"))
+                if line.text.startswith("Rate-limited host") and "platform=" in line.text]
     for part in (f"url=https://{GREENHOUSE}", "platform=greenhouse", "rate_limit_responses=1", "jobs_deferred=3",
                  "guesses_skipped=2"):
         assert part in saved
