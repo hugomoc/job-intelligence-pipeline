@@ -246,7 +246,10 @@ def _waiting_jobs(resume_hash) -> tuple[list[dict], list[dict], int]:
         asked = _asked(connection)
     candidate = candidate_for_resume(resume_hash)
     waiting = qualifying(rows, candidate=candidate, asked=asked)
-    far = len(qualifying(rows, candidate=candidate, asked=asked, far_from_home=True))
+    far_jobs = qualifying(rows, candidate=candidate, asked=asked, far_from_home=True)
+    from src import run_journal_steps
+    run_journal_steps.far_listed(far_jobs)              # the same count, listed for the run log (J-07 addition)
+    far = len(far_jobs)
     if not asked:
         return waiting, [], far
     fresh = {job["record_key"] for job in waiting}

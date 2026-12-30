@@ -1111,6 +1111,28 @@ def validate_candidate_result(
     *,
     diagnostic: dict | None = None,
 ) -> VerifiedOfficialJob | None:
+    """``_validate_candidate_result``; while a run is recorded, one line says which rules decided (J-07)."""
+    from src import run_journal_steps
+    if not run_journal_steps.active():
+        return _validate_candidate_result(job, candidate, result, diagnostic=diagnostic)
+    seen = diagnostic if diagnostic is not None else {}       # only ever updated, never read for a decision
+    token = run_journal_steps.CHECK.set({})
+    try:
+        verified = _validate_candidate_result(job, candidate, result, diagnostic=seen)
+        check = run_journal_steps.CHECK.get()
+    finally:
+        run_journal_steps.CHECK.reset(token)
+    run_journal_steps.posting_checked(job, candidate, result, seen, check, verified)
+    return verified
+
+
+def _validate_candidate_result(
+    job: dict,
+    candidate: OfficialJobCandidate,
+    result: JobDescriptionResult,
+    *,
+    diagnostic: dict | None = None,
+) -> VerifiedOfficialJob | None:
     if result.status != "enriched":
         if diagnostic is not None:
             diagnostic.update(stage="fetch_candidate_description", reason="retrieval did not return usable posting evidence")
@@ -1178,6 +1200,8 @@ def validate_candidate_result(
     # J-03: a Workday posting that states a legal or internal name of the alert's company.
     from src.enrichment import workday_names
     validation = workday_names.accept(job, result, validation)
+    from src import run_journal_steps
+    run_journal_steps.note_validation(validation)          # reporting only (J-07)
     if diagnostic is not None:
         observe_recording(_record_match_details, diagnostic, validation)
 

@@ -90,8 +90,24 @@ def _step_label(code) -> str:
     return f"{code} · {step.title}"
 
 
+def show_run_info(st, directory) -> None:
+    """Which code ran and the settings that limited the run; a warning when the code may have been old."""
+    info = run_journal.run_info(directory)
+    if not info:
+        return
+    from src.code_version import lines as code_lines
+    code = info.get("code") or {}
+    for warning in code.get("warnings") or ():
+        st.warning(warning)
+    shown = [line for line in (code_lines(code) if code else ["Code: unknown."]) if line not in (code.get("warnings") or ())]
+    settings = info.get("settings") or {}
+    shown.append("Settings: " + ("; ".join(f"{name} {value}" for name, value in settings.items()) or "none recorded") + ".")
+    st.caption("  \n".join(shown))
+
+
 def show_step_logs(st, directory, run_id) -> None:
     directory = Path(directory)
+    show_run_info(st, directory)
     show_zip(st, directory, place="operations")
     codes = run_journal.step_files(directory)
     if not codes:
@@ -155,4 +171,5 @@ def show_run_results(st, workflow) -> None:
             column.metric(label, value)
     if journal.problems:
         st.warning("The log of this run is incomplete: " + "; ".join(journal.problems) + ". The run itself went on.")
+    show_run_info(st, journal.directory)
     show_zip(st, journal.directory, place="results")

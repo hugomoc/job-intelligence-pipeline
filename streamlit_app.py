@@ -937,8 +937,9 @@ def show_run_error(error, text):
 
 
 from src.workflow_observability import Workflow, bind, stage
-from src import run_journal
+from src import code_version, run_journal
 try:
+    code_version.startup()                # once per app start: the commit and code files it started with
     run_journal.finish_crashed_runs()     # once per app start: a zip for each run that crashed (J-07)
 except Exception:
     pass

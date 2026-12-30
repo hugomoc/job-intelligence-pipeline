@@ -100,16 +100,30 @@ COMMAND_NAMES = {"daily": "Daily run", "ingestion": "Email ingestion", "enrichme
                  "scoring_drain": "Scoring drain", "enrichment_drain": "Description drain",
                  "job_boards": "Job board search", "posting_check": "Posting check"}
 
+# The settings that limit a run (J-07 addition). Only these names are ever written, so a key or a token
+# can never be; each value is a number, on/off or a short text that is still cleaned of private values.
+SETTINGS = ("maximum jobs", "search limit", "search provider order", "JSearch per run", "JSearch per month",
+            "scoring limit", "scoring cap for all unscored", "screening limit", "time limit of the run (seconds)",
+            "time limit of one job's lookup (seconds)", "retry wait (days)", "first pause of a site (seconds)",
+            "retries of failed lookups", "job board search", "AI scoring model", "AI fallback model",
+            "screening model", "missing-requirements model", "scoring prompt version", "screening prompt version",
+            "Tavily credits per month")
+RUN_INFO = "run-info.json"
+FAR_STEPS = (("description recovery", "03-selection"), ("paid search", "03-selection"),
+             ("Google job listings (JSearch)", "09-google-listings"), ("AI scoring", "11-ai-scoring"))
+
 # Per-step results of a job.
 SUCCEEDED, FAILED, SKIPPED = "succeeded", "failed", "skipped"
 
 # The four results of a job. One never implies another; "not checked" when the run did not look.
 NOT_CHECKED = "not checked"
 DESCRIPTION_RESULTS = ("complete", "partial", "missing", "deferred", NOT_CHECKED)
+SCORED, HAD_SCORE, TITLE_SKIP, NOT_SCORED = ("scored by AI", "already had a score", "SKIP by title, no AI call",
+                                             "not scored")
 LINK_RESULTS = ("verified", "matched but not verified", "permitted original alert", "protected", "unavailable",
                 NOT_CHECKED)
 POSTING_RESULTS = ("open", "closed", NOT_CHECKED)
-ASSESSMENT_RESULTS = ("scored", "already scored", "deferred", "excluded", NOT_CHECKED)
+ASSESSMENT_RESULTS = (SCORED, HAD_SCORE, TITLE_SKIP, NOT_SCORED, NOT_CHECKED)
 
 # Why a job is not resolved, in plain words. GUESSED_SKIPPED is never a main reason.
 SEARCH_NO_MATCH = "search completed, no matching posting"
@@ -354,6 +368,7 @@ class JobOutcome:
     link: str = NOT_CHECKED
     posting: str = NOT_CHECKED
     assessment: str = NOT_CHECKED
+    assessment_detail: str = ""           # "81% REVIEW" for an AI score; the title gap for a SKIP without AI
     reasons: list = field(default_factory=list)
     main: Reason | None = None
     worked: bool = False                  # selected, ingested, scored or checked in this run
@@ -427,12 +442,63 @@ class Journal:
         self.last_step: dict[str, str] = {}          # record key -> the last step that wrote about it
         self.observed: set[str] = set()              # record keys read from emails in this run
         self.joined: set[str] = set()                # records whose join is already in 02-duplicates
+        self.group_of: dict[str, str] = {}           # record key -> its stored job group, where a queue gave it
+        self.far: dict[str, dict] = {name: {} for name, _ in FAR_STEPS}   # far from home: what each step left out
+        self.sites: dict[str, Counter] = defaultdict(Counter)            # postings checked, by job site
+        self.unrecognized = Counter()                                    # postings on sites not recognized
+        self.settings: dict[str, object] = {}
+        self.code: dict = {}
+        try:
+            from src.code_version import at_run_start
+            self.code = at_run_start()
+        except Exception as error:
+            self._problem(f"the code version could not be read ({type(error).__name__})")
+        self.write_run_info()
         try:
             (self.directory / RUNNING).write_text(json.dumps(dict(
                 pid=os.getpid(), run_id=run_id, kind=kind, started=self.started.isoformat())), encoding="utf-8")
             os.chmod(self.directory / RUNNING, 0o600)
         except OSError as error:
             self._problem(f"the running marker could not be written ({error.strerror or error})")
+
+    # Which code and which settings (J-07 addition).
+    def setting(self, name: str, value) -> None:
+        """One setting that limits the run; a name outside ``SETTINGS`` is never written."""
+        if name not in SETTINGS:
+            return
+        if isinstance(value, bool):
+            shown = "on" if value else "off"
+        elif isinstance(value, (int, float)) and value is not None:
+            shown = value
+        elif value is None:
+            shown = "none"
+        else:
+            shown, removed = scrub(str(value)[:120], self.secrets)
+            self.removed += removed
+        with self.lock:
+            if self.settings.get(name) != shown:
+                self.settings[name] = shown
+                self.write_run_info()
+
+    def write_run_info(self) -> None:
+        """run-info.json: the code facts and the settings, for the page and the zip."""
+        try:
+            data = json.dumps(dict(run_id=self.run_id, kind=self.kind, started=self.started.isoformat(),
+                                   code=self.code, settings=self.settings), indent=1)
+            target = self.directory / RUN_INFO
+            temporary = self.directory / (RUN_INFO + ".partial")
+            temporary.write_text(data, encoding="utf-8")
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, target)
+        except Exception as error:
+            self._problem(f"{RUN_INFO} could not be written ({type(error).__name__}: {error})")
+
+    def info_lines(self) -> list[str]:
+        from src.code_version import lines as code_lines
+        found = code_lines(self.code) if self.code else ["Code: unknown."]
+        found.append("Settings: " + ("; ".join(f"{name} {value}" for name, value in self.settings.items())
+                                     or "none recorded") + ".")
+        return found
 
     # Lines.
     def _problem(self, text: str) -> None:
@@ -724,6 +790,22 @@ def in_step(code: str):
         _STEP.reset(token)
 
 
+def setting(name: str, value) -> None:
+    journal = current()
+    if journal is not None:
+        try:
+            journal.setting(name, value)
+        except Exception:
+            pass
+
+
+def run_info(directory: Path) -> dict:
+    try:
+        return json.loads((Path(directory) / RUN_INFO).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
 def set_job(job: dict | None):
     """Lines written from now on are about ``job``; give the token back to ``clear_job``."""
     return _JOB.set(job)
@@ -852,9 +934,9 @@ def zip_members(directory: Path) -> list[Path]:
     for code in (*STEP_CODES, ERRORS):
         members += parts(directory, code)
     members += parts(directory, "events", ".jsonl")
-    summary = directory / "summary.json"
-    if summary.exists():
-        members.append(summary)
+    for name in ("summary.json", RUN_INFO):
+        if (directory / name).exists():
+            members.append(directory / name)
     return members
 
 

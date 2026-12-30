@@ -32,7 +32,7 @@ def unresolved_objective(outcome: rj.JobOutcome) -> str | None:
         return "description"
     if outcome.link in ("protected", "unavailable"):
         return "link"
-    if outcome.assessment in ("deferred", "excluded"):
+    if outcome.assessment == rj.NOT_SCORED:
         return "assessment"
     return None
 
@@ -168,12 +168,48 @@ def _step_time_lines(journal: rj.Journal) -> list[str]:
     return lines
 
 
+def _assessment_text(outcome: rj.JobOutcome) -> str:
+    return outcome.assessment + (f" ({outcome.assessment_detail})" if outcome.assessment_detail else "")
+
+
+def _assessment_lines(journal: rj.Journal) -> list[str]:
+    worked = [outcome for outcome in journal.jobs.values() if outcome.worked]
+    counts = Counter(outcome.assessment for outcome in worked)
+    ai_skip = sum(outcome.assessment == rj.SCORED and outcome.assessment_detail.endswith(" SKIP") for outcome in worked)
+    return [f"Assessments: scored by AI in this run {counts[rj.SCORED]} (of them AI SKIP {ai_skip}); already had a "
+            f"score {counts[rj.HAD_SCORE]}; SKIP by title without an AI call {counts[rj.TITLE_SKIP]}; not scored for "
+            f"another reason {counts[rj.NOT_SCORED]}."]
+
+
+def _far_lines(journal: rj.Journal) -> list[str]:
+    if not any(journal.far.values()):
+        return ["Left out because they are far from home: none in this run."]
+    parts = "; ".join(f"{name} {len(journal.far[name])}" for name, _ in rj.FAR_STEPS)
+    different = len({journal.group_of.get(key, key) for jobs in journal.far.values() for key in jobs})
+    return [f"Left out because they are far from home (you will not relocate): {parts}. These are separate counts: "
+            f"one job can be in several, so they are never added up; different jobs: {different}."]
+
+
+def _site_lines(journal: rj.Journal) -> list[str]:
+    found = []
+    for site, counts in sorted(journal.sites.items()):
+        rejected = {name[len("rejected:"):]: count for name, count in counts.items() if name.startswith("rejected:")}
+        found.append(f"Job site {site}: postings checked {counts['checked']}; matched {counts['matched']}; verified "
+                     f"{counts['verified']}; rejected {sum(rejected.values())}"
+                     + (" (" + "; ".join(f"{name} {count}" for name, count in sorted(rejected.items())) + ")"
+                        if rejected else "")
+                     + f"; accepted by the Workday legal-name rule (J-03) {counts['j03']}.")
+    for domain, count in sorted(journal.unrecognized.items()):
+        found.append(f"Not recognized: {domain} {count} (a posting address on a job site the app does not know).")
+    return found or ["No posting was checked on a job site in this run."]
+
+
 def _job_line(outcome: rj.JobOutcome) -> str:
     contributing = [reason.text() for reason in outcome.reasons
                     if outcome.main is None or reason.words != outcome.main.words or reason.detail != outcome.main.detail]
     return (f"{outcome.source or 'unknown source'}{rj.SEPARATOR}Description: {outcome.description}"
             + (f" (from {outcome.description_from})" if outcome.description_from else "")
-            + f"; Application link: {outcome.link}; Posting: {outcome.posting}; Assessment: {outcome.assessment}"
+            + f"; Application link: {outcome.link}; Posting: {outcome.posting}; Assessment: {_assessment_text(outcome)}"
             + f"{rj.SEPARATOR}{main_text(outcome)}"
             + (f"; contributing: {'; '.join(contributing)}" if contributing else ""))
 
@@ -190,10 +226,17 @@ def write_summary(journal: rj.Journal) -> None:
 
     say(f"{rj.COMMAND_NAMES.get(journal.kind, 'Run')} {journal.run_id[:8]}: started {rj.stamp(journal.started)}, "
         f"ended {rj.stamp()}, outcome: {journal.outcome or 'unknown'}.")
+    for line in journal.info_lines():
+        say(line)
     if journal.problems:
         say("THE LOG IS INCOMPLETE: " + "; ".join(journal.problems) + ". The run itself went on.")
     say("Counters")
     for line in _counter_lines(journal):
+        say(line)
+    for line in (*_far_lines(journal), *_assessment_lines(journal)):
+        say(line)
+    say("Postings checked on job sites")
+    for line in _site_lines(journal):
         say(line)
     say("Requests and costs, per provider")
     for line in provider_lines(journal, load_prices()):
@@ -272,6 +315,13 @@ def write_crash_summary(directory: Path, marker: dict, started: datetime) -> Non
         say(f"{rj.COMMAND_NAMES.get(marker.get('kind'), 'Run')} {str(marker.get('run_id', directory.name))[:8]}: started "
             f"{rj.stamp(started)}. THE RUN DID NOT FINISH: the app, its process or the computer stopped"
             + (f" after {rj.stamp(last)}" if last else "") + ".")
+        info = rj.run_info(directory)
+        if info.get("code"):
+            from src.code_version import lines as code_lines
+            for line in code_lines(info["code"]):
+                say(line)
+        if info.get("settings"):
+            say("Settings: " + "; ".join(f"{name} {value}" for name, value in info["settings"].items()) + ".")
         say("This summary was written at the next start of the app, from the step files only. Every complete "
             "line written before the stop is kept; the totals of each step, the four results per job and the "
             "costs were not built.")

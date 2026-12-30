@@ -115,6 +115,8 @@ def search(job, *, provider, query, decisions, result_count, cache_hit, error_ca
                     rj.note(f"Result {link(url)}: used, it is checked next.")
                 else:
                     rj.note(f"Result {link(url)}: not used ({str(decision.get('reason') or '').replace('_', ' ')}).")
+                    if decision.get("reason") == "unrecognized_ats_or_employer_domain":
+                        unrecognized(job, url)
     rj.guarded(write)
 
 
@@ -407,6 +409,8 @@ def enrichment_done(job, processed, saved, stored_status, *, persistence_error=N
                                              "any"))
         if persistence_error is not None:
             reasons.append(rj.Reason(rj.SAVE_REFUSED, f"{type(persistence_error).__name__}: {persistence_error}", "any"))
+        if job.get("has_current_complete_ai_assessment") and journal.outcome_of(job).assessment == rj.NOT_CHECKED:
+            journal.set_results(job, assessment=rj.HAD_SCORE)
         journal.set_results(job, description=description, link=link_result, posting=posting,
                             description_from=rj.BY_CODE[source_step].title if updated and source_step in rj.BY_CODE
                             else None, reasons=reasons)
@@ -581,12 +585,23 @@ def selection(decisions, stats, *, limit, search_limit) -> None:
         journal = rj.current()
         if journal is None:
             return
-        chosen = sum(1 for _, picked, _ in decisions if picked)
+        far = [job for job, picked, _ in decisions if picked is None]      # the planner's own far count (J-11)
+        kept = [entry for entry in decisions if entry[1] is not None]
+        chosen = sum(1 for _, picked, _ in kept if picked)
         rj.step_note(f"Jobs in the queue: {stats.get('inventory', 0)}; chosen for this run: {chosen}; left out: "
-                     f"{len(decisions) - chosen}. Batch limit: {limit if limit is not None else 'none'}; "
+                     f"{len(kept) - chosen}. Batch limit: {limit if limit is not None else 'none'}; "
                      f"search limit: {search_limit}.", step="03-selection")
+        for job in far:
+            far_planned(job)
+        far_keys = {str(job.get("record_key")) for job in far}
         reasons = {}
-        for job, picked, reason in decisions:
+        for job, picked, reason in kept:
+            if reason.startswith("far from home"):
+                if str(job.get("record_key")) in far_keys:
+                    head = "far from home"
+                    reasons[head] = reasons.get(head, 0) + 1
+                    continue
+                reason = f"far from home (place: {place_of(job)}); it would have nothing to do otherwise"
             journal.result("03-selection", job, rj.SUCCEEDED if picked else rj.SKIPPED,
                            ("Chosen: " if picked else "Left out: ") + reason + ".")
             if not picked:
@@ -674,7 +689,8 @@ def job_board_finished(report) -> None:
     rj.guarded(write)
 
 
-def scoring_finished(summary, limit_lines, *, remaining, far, eligible, cap, remaining_keys) -> None:
+def scoring_finished(summary, limit_lines, *, remaining, far, eligible, cap, remaining_keys, far_jobs=(),
+                     title_gap_jobs=()) -> None:
     def write():
         journal = rj.current()
         if journal is None:
@@ -692,8 +708,18 @@ def scoring_finished(summary, limit_lines, *, remaining, far, eligible, cap, rem
                       if cap else rj.Reason("the scoring limit of this run was reached", "", "assessment"))
             for outcome in journal.jobs.values():
                 if outcome.assessment in (rj.NOT_CHECKED,) and (outcome.posting_key in waiting):
-                    outcome.assessment = "deferred"
+                    outcome.assessment = rj.NOT_SCORED
                     outcome.add_reason(reason)
+        for job in far_jobs:
+            far_left_out("AI scoring", "11-ai-scoring", job, "Not scored")
+        from src.score_labels import TITLE_GAP
+        for job, gaps in title_gap_jobs:
+            words = f"{TITLE_GAP}: {', '.join(gaps)}"
+            journal.result("11-ai-scoring", job, rj.SKIPPED, f"SKIP by title, no AI call: {words}.")
+            outcome = journal.outcome_of(job)
+            if outcome.assessment in (rj.NOT_CHECKED, rj.NOT_SCORED):
+                journal.set_results(job, assessment=rj.TITLE_SKIP)
+                outcome.assessment_detail = words
         if summary.dbt_was_run:
             rj.step_note("dbt refresh: run, because new scores were saved.", step="14-finish")
         else:
@@ -810,11 +836,12 @@ def scored(job, match, provider) -> None:
         journal.result("11-ai-scoring", job, rj.SUCCEEDED,
                        f"Score saved ({provider}): {match.overall_score}% {str(match.recommendation).upper()} "
                        f"({match.analysis.confidence} confidence).")
-        journal.set_results(job, assessment="scored")
+        journal.set_results(job, assessment=rj.SCORED)
+        journal.outcome_of(job).assessment_detail = f"{match.overall_score}% {str(match.recommendation).upper()}"
     rj.guarded(write)
 
 
-def not_scored(job, reason: str, *, result=rj.SKIPPED, assessment="deferred") -> None:
+def not_scored(job, reason: str, *, result=rj.SKIPPED, assessment=rj.NOT_SCORED) -> None:
     def write():
         journal = rj.current()
         if journal is None:
@@ -851,7 +878,7 @@ SKIP_WORDS_SCORING = {
 def scoring_skip(job, reason) -> None:
     words = SKIP_WORDS_SCORING.get(str(reason), str(reason).replace("_", " "))
     already = str(reason) in ("candidate_already_completed",)
-    not_scored(job, words, assessment="already scored" if already else "deferred")
+    not_scored(job, words, assessment=rj.HAD_SCORE if already else rj.NOT_SCORED)
 
 
 
@@ -872,4 +899,219 @@ def posting_check(job, state, text, url=None) -> None:
         journal.set_results(job, posting=posting, worked=True,
                             reasons=[rj.Reason(rj.CLOSED, "found by the posting check", "any")] if posting == "closed"
                             else ())
+    rj.guarded(write)
+
+
+
+# --- Far from home (J-11): what each step would otherwise have taken ---------------------------------
+
+def place_of(job) -> str:
+    places = [str(job.get("location") or "").strip(), *(str(copy.get("location") or "").strip()
+                                                     for copy in job.get("job_copies") or ())]
+    return " / ".join(dict.fromkeys(place for place in places if place)) or "unknown place"
+
+
+def far_left_out(name, code, job, verb="Left out", otherwise="") -> None:
+    """One far-away job that the step ``name`` would otherwise have taken, listed once in ``code``."""
+    def write():
+        journal = rj.current()
+        if journal is None or not job.get("record_key"):
+            return
+        key = str(job["record_key"])
+        listed = any(key in jobs for step_name, jobs in journal.far.items()
+                     if dict(rj.FAR_STEPS)[step_name] == code)
+        if job.get("job_group"):
+            journal.group_of[key] = str(job["job_group"])
+        journal.far[name][key] = key
+        if not listed:
+            journal.result(code, job, rj.SKIPPED, f"{verb}: far from home (place: {place_of(job)})"
+                           + (f"; otherwise: {otherwise}" if otherwise else "") + ".")
+    rj.guarded(write)
+
+
+def far_planned(job) -> None:
+    """A far-away job that the description queue would otherwise have worked on (the planner's own count)."""
+    def write():
+        from src.enrichment.staffing_agencies import is_staffing_agency
+        wanted = []
+        if job.get("needs_description_enrichment"):
+            wanted.append("description recovery")
+        if job.get("needs_official_resolution") and not is_staffing_agency(job.get("company_name")):
+            wanted.append("paid search")
+        if not wanted:
+            wanted.append("description recovery")           # runnable: the queue would have taken it
+        for name in wanted:
+            far_left_out(name, "03-selection", job, otherwise=", ".join(wanted))
+    rj.guarded(write)
+
+
+def far_listed(jobs) -> None:
+    for job in jobs:
+        far_left_out("Google job listings (JSearch)", "09-google-listings", job)
+
+
+# --- Postings checked on job sites (J-03, J-08) ------------------------------------------------------
+
+from contextvars import ContextVar  # noqa: E402
+
+CHECK = ContextVar("run_journal_posting_check", default=None)
+EXACT_STAGES = ("untrusted_lead_region", "fetched_posting_identifier", "candidate_specific_posting_key",
+                "posting_urls_equivalent")
+
+
+def active() -> bool:
+    return rj.current() is not None
+
+
+def note_validation(validation) -> None:
+    check = CHECK.get()
+    if check is not None:
+        check["validation"] = validation
+
+
+def _site(url) -> tuple[str | None, str]:
+    from src.enrichment.official_job_resolver import ats_type_for_url
+    from src.run_summary import BOARD_NAMES
+    platform = ats_type_for_url(str(url or ""))
+    if not platform:
+        return None, _host(url)
+    return BOARD_NAMES.get(platform, str(platform).capitalize()), _host(url)
+
+
+def _company_rule(job, result, validation) -> str:
+    from src.enrichment import workday_names
+    from src.enrichment.job_identity import COMPANY_MATCH_THRESHOLD, normalize_company_name
+    from src.enrichment.official_job_resolver import snapshot_aliases
+    if validation is None:
+        return "not checked"
+    stated = getattr(result, "resolved_company", None)
+    similarity = validation.company_similarity
+    if validation.reason == workday_names.ACCEPTED:
+        return "Workday legal-name rule (J-03)"
+    if not stated:
+        return "rejected (the page states no company)"
+    if normalize_company_name(stated) == normalize_company_name(job.get("company_name")):
+        return "exact name"
+    if normalize_company_name(stated) in snapshot_aliases(job):
+        return "known alias"
+    if similarity is not None and similarity >= COMPANY_MATCH_THRESHOLD:
+        return f"similar name ({similarity:.2f})"
+    return "rejected" + (f" ({similarity:.2f})" if similarity is not None else "")
+
+
+def _check_words(validation, name) -> str:
+    if validation is None:
+        return "not checked"
+    reason = str(validation.reason or "")
+    if name == "title":
+        if validation.title_similarity is None:
+            return "not checked"
+        return "failed" if "title mismatch" in reason else f"passed ({validation.title_similarity:.2f})"
+    state = validation.location_compatibility
+    detail = f" ({validation.location_reason})" if getattr(validation, "location_reason", None) else ""
+    return {"compatible": "passed", "mismatch": "failed", "disputed": "failed"}.get(state, "not settled") + detail
+
+
+def posting_checked(job, candidate, result, seen, check, verified) -> None:
+    """One posting checked: its site, the company rule, title, place, one exact posting, and the result."""
+    def write():
+        journal = rj.current()
+        if journal is None:
+            return
+        url = getattr(result, "final_url", None) or candidate.url
+        site, host = _site(url)
+        validation = (check or {}).get("validation")
+        stage = str((seen or {}).get("stage") or "")
+        exact = ("passed" if (seen or {}).get("posting_integrity") == "passed" else
+                 "failed" if stage in EXACT_STAGES else "not checked")
+        rule = _company_rule(job, result, validation)
+        title, place = _check_words(validation, "title"), _check_words(validation, "place")
+        if verified is not None:
+            outcome = "verified" if verified.official_eligible else "matched but not verified"
+            first = None
+        else:
+            outcome = "rejected"
+            if stage == "fetch_candidate_description" or getattr(result, "status", None) != "enriched":
+                first = "the page (it could not be read)"
+            elif stage in EXACT_STAGES:
+                first = "one exact posting"
+            elif stage == "compare_posting_evidence":
+                first = "the requisition number"
+            elif validation is not None and not validation.accepted:
+                first = ("the title" if title == "failed" else "the company" if rule.startswith("rejected")
+                         else "the place" if place.startswith("failed") else str(validation.reason))
+            elif stage == "guessed_board_rejection":
+                first = "the guessed job board rule"
+            elif stage == "ownership_unverified_company_reason":
+                first = "the company the job site reports (ownership not established)"
+            else:
+                first = str((seen or {}).get("reason") or "unclear")
+        detail = (seen or {}).get("reason") if verified is None else None
+        text = (f"Posting {link(url)} on {site or f'a site not recognized ({host})'}: alert company "
+                f"\"{job.get('company_name') or ''}\", page states \"{getattr(result, 'resolved_company', None) or 'nothing'}\"; "
+                f"company rule: {rule}; title: {title}; place: {place}; one exact posting: {exact}. Result: {outcome}"
+                + (f", first by {first}" if first else "") + (f" ({detail})" if detail and first and first != detail
+                                                               else "") + ".")
+        code = ATS if site else rj.current_step(COMPANY)
+        journal.line(code, text, job=job)
+        if site:
+            counts = journal.sites[site]
+            counts["checked"] += 1
+            if verified is not None:
+                counts["verified" if verified.official_eligible else "matched"] += 1
+            else:
+                counts["rejected:" + first.removeprefix("the ").split(" (")[0]] += 1
+            counts["j03"] += int(rule.startswith("Workday legal-name rule"))
+    rj.guarded(write)
+
+
+def unrecognized(job, url) -> None:
+    def write():
+        journal = rj.current()
+        if journal is None:
+            return
+        host = _host(url)
+        journal.unrecognized[host] += 1
+        journal.line(ATS, f"Posting {link(url)} on a job site not recognized ({host}): not checked, the address "
+                          "is not on a job site the app knows.", job=job)
+    rj.guarded(write)
+
+
+# --- The settings that limit a run (J-07 addition): named in rj.SETTINGS only ------------------------
+
+def enrichment_settings(*, limit, search_limit, max_seconds, retry_failed) -> None:
+    def write():
+        from src.enrich_jobs import OFFICIAL_RETRY_COOLDOWN_DAYS
+        from src.enrichment import jsearch_copies, search_credits
+        from src.enrichment.host_pauses import FIRST_PAUSE_SECONDS
+        from src.enrichment.official_job_resolver import OFFICIAL_RESOLUTION_BUDGET_SECONDS
+        from src.enrichment.public_search import available_providers
+        per_run, per_month = jsearch_copies.limits()
+        for name, value in (("maximum jobs", limit if limit is not None else "none (every eligible job)"),
+                            ("search limit", search_limit),
+                            ("search provider order", ", ".join(available_providers()) or "none configured"),
+                            ("time limit of the run (seconds)", max_seconds if max_seconds is not None else "none"),
+                            ("time limit of one job's lookup (seconds)", OFFICIAL_RESOLUTION_BUDGET_SECONDS),
+                            ("retry wait (days)", OFFICIAL_RETRY_COOLDOWN_DAYS),
+                            ("first pause of a site (seconds)", FIRST_PAUSE_SECONDS),
+                            ("retries of failed lookups", bool(retry_failed)),
+                            ("JSearch per run", per_run), ("JSearch per month", per_month),
+                            ("Tavily credits per month", search_credits.monthly_limit())):
+            rj.setting(name, value)
+    rj.guarded(write)
+
+
+def scoring_settings(*, limit, cap, screening_limit) -> None:
+    def write():
+        from src.ai.job_eligibility import ELIGIBILITY_PROMPT_VERSION, get_openai_screening_model_name
+        from src.ai.resume_matcher import MATCHER_PROMPT_VERSION, get_openai_model_name
+        from src.ai.resume_profiler import get_model_name
+        from src.missing_requirements import MODEL
+        for name, value in (("scoring limit", limit), ("scoring cap for all unscored", cap),
+                            ("screening limit", screening_limit), ("AI scoring model", get_model_name()),
+                            ("AI fallback model", get_openai_model_name()),
+                            ("screening model", f"{get_model_name()}, fallback {get_openai_screening_model_name()}"),
+                            ("missing-requirements model", MODEL), ("scoring prompt version", MATCHER_PROMPT_VERSION),
+                            ("screening prompt version", ELIGIBILITY_PROMPT_VERSION)):
+            rj.setting(name, value)
     rj.guarded(write)

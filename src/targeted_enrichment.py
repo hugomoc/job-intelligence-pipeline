@@ -177,9 +177,13 @@ def plan_daily_enrichment(jobs, limit=None, *, retry_failed=True, minimum_words=
     # have searched if these jobs were not far from home.
     far = [dict(job, far_from_home=False) for members in groups.values()
            if any(job.get('far_from_home') for job in members) for job in members]
-    stats['far_from_home'] = plan_daily_enrichment(
+    far_plan = plan_daily_enrichment(
         far, retry_failed=retry_failed, minimum_words=minimum_words, now=now, actionability_only=actionability_only,
-        candidate=candidate, prioritize=False)[1]['runnable'] if far else 0
+        candidate=candidate, prioritize=False) if far else ([], {'runnable': 0})
+    stats['far_from_home'] = far_plan[1]['runnable']
+    if decisions is not None:
+        for job in far_plan[0]:                 # the same count, listed for the run log (J-07 addition)
+            _left_out(decisions, [job], None, chosen=None)
     pending_sources = Counter({str(j.get('source') or 'unknown'): 0 for j in jobs})
     all_new_pending_sources = pending_sources.copy()
     candidates, once_more = [], []
@@ -510,11 +514,11 @@ def plan_recent_hidden_recovery(jobs, visible_jobs, limit, *, days=5, now=None,
 
 # --- Reasons for the run log (J-07). Reporting only: they never change what is selected. ---------------
 
-def _left_out(decisions, members, reason) -> None:
+def _left_out(decisions, members, reason, chosen=False) -> None:
     if decisions is None:
         return
     try:
-        decisions(members[0], False, reason() if callable(reason) else reason)
+        decisions(members[0], chosen, reason() if callable(reason) else (reason or ""))
     except Exception:
         pass
 
@@ -529,7 +533,8 @@ def _irrelevant_reason(job, members) -> str:
     if classification.category not in {'STRONG_MATCH', 'POSSIBLE_MATCH'} or classification.matched_pattern is None:
         return f"title gap: {classification.reason or 'the title is not a target role'}"
     if job.get('critical_skill_gaps'):
-        return "title gap: a critical skill is missing"
+        from src.score_labels import TITLE_GAP
+        return f"{TITLE_GAP}: {', '.join(job['critical_skill_gaps'])}"
     return "already scored and not recommended"
 
 

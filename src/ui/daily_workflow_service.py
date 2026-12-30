@@ -181,6 +181,8 @@ class ScoringBacklogStatus:
     unscored_candidates: int
     candidate_posting_keys: tuple[str, ...] | None = None
     far_from_home: int = 0              # would be scored if the user would relocate
+    far_jobs: tuple = ()                # those jobs, for the run log (J-07 addition)
+    title_gap_jobs: tuple = ()          # (job, gaps): SKIP by title without an AI call (J-12)
 
 
 class DailyWorkflowError(Exception):
@@ -405,6 +407,8 @@ def run_description_enrichment(
         resume_hash = resume_hash or load_latest_resume_hash(get_model_name())
         if (limit is not None and limit < 1) or search_request_limit < 0:
             raise ValueError("Positive batch size and nonnegative search budget required")
+        run_journal_steps.enrichment_settings(limit=limit, search_limit=search_request_limit, max_seconds=max_seconds,
+                                              retry_failed=retry_failed)
         ledger = Coverage()
         decisions = []                           # (job, chosen, reason), for 03-selection (J-07)
         with run_journal.in_step("03-selection"):
@@ -652,6 +656,9 @@ def run_job_board_search(resume_hash=None, *, again=False, enabled=None, enrichm
     Pauses and the run summary of this run's enrichment are continued.
     """
     from src.ats_search import run as board_search
+    from src.ats_search import settings as board_settings
+    run_journal.setting("job board search", bool(again or (board_settings.load().enabled if enabled is None
+                                                            else enabled)))
     try:
         with run_journal.in_step("10-job-board-search"):
             report = board_search.run(resume_hash=resume_hash or load_latest_resume_hash(get_model_name()), again=again,
@@ -751,6 +758,7 @@ def run_unscored_job_backlog(
         else:
             effective_limit = limit
         limit_lines = _scoring_limit_lines(limit_mode, limit, effective_limit, eligible_before, cap)
+        run_journal_steps.scoring_settings(limit=effective_limit, cap=cap, screening_limit=screening_budget.limit)
         if effective_limit <= 0:
             summary = BacklogSummary(
                 resume_hash=(status.resume_hash if limit is None else selected_resume_hash) or "",
@@ -774,8 +782,10 @@ def run_unscored_job_backlog(
             backlog = load_scoring_backlog_status(resume_hash, minimum_rule_score, record_keys=scope)
             remaining, far = backlog.unscored_candidates, backlog.far_from_home
             remaining_keys = backlog.candidate_posting_keys
+            far_jobs, title_gap_jobs = backlog.far_jobs, backlog.title_gap_jobs
         except Exception as error:  # Reporting only; never fails a completed run.
             remaining, far, remaining_keys = None, None, None
+            far_jobs = title_gap_jobs = ()
             print(f"Remaining backlog count unavailable: {type(error).__name__}")
         screening_attempts = getattr(summary, "screening_attempts", 0)
         screening_saved = getattr(summary, "screening_decisions_saved", 0)
@@ -788,7 +798,8 @@ def run_unscored_job_backlog(
         )
         run_journal_steps.scoring_finished(summary, limit_lines, remaining=remaining, far=far, eligible=eligible_before,
                                            cap=cap if limit_mode == "all_unscored" else None,
-                                           remaining_keys=remaining_keys)
+                                           remaining_keys=remaining_keys, far_jobs=far_jobs,
+                                           title_gap_jobs=title_gap_jobs)
         if far is not None:
             outcome_lines += (f"Not scored because they are far from home: {far}",)
             if (summary_file := getattr(enrichment_summary, "run_summary", None)) is not None:
@@ -971,4 +982,6 @@ def load_scoring_backlog_status(
         unscored_candidates=len(candidates),
         candidate_posting_keys=tuple(job['exact_posting_key'] for job in candidates),
         far_from_home=skipped.get("far_from_home", 0),
+        far_jobs=tuple(skipped.get("far_from_home_jobs", ())),
+        title_gap_jobs=tuple(skipped.get("title_gap_jobs", ())),
     )

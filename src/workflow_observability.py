@@ -799,6 +799,8 @@ def cli(kind):
     def decorate(function):
         @wraps(function)
         def wrapped(*args,**kwargs):
+            from src import code_version
+            code_version.startup()          # the command starts: its commit and code files (J-07 addition)
             run = Workflow(kind)
             binding = CURRENT.set(run)
             try:
