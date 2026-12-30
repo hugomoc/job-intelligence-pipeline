@@ -35,7 +35,8 @@ ARCHIVE_AFTER = timedelta(days=45)
 _HANDLED_SQL = "('applied', 'removed')"
 _ACTION_ORDER = "coalesce(status = 'applied', false) DESC, updated_at DESC NULLS LAST, record_key"   # Applied wins
 _REFRESH = threading.Lock()
-RULES = "2026-12-23 remote states"      # change it with the matching rules: stored groups are then rebuilt once
+RULES = "2026-12-29 same company page"      # change it with the matching rules: stored groups are then rebuilt once
+PAGES = "company_page_links"            # src/enrichment/company_pages.py; made with its first page
 _CARD = "card:"       # a record taken out of its P11 group, as its own unit
 
 _TABLES = (
@@ -107,11 +108,17 @@ def _evidence_relation(connection) -> str:
         fields += [f"e.{name}" for name in (
             "status", "resolved_candidate_title", "resolved_candidate_company", "official_url_status", "official_job_url", "verified_posting_key", "verified_posting_key_source",
             "verified_posting_key_trust", "final_url", "official_resolved_company", "official_resolved_location",
+            "description_source", "description_hash",
         ) if name in present]
         joins += " LEFT JOIN job_enrichment_attempts e ON e.record_key = r.record_key"
     if _exists(connection, ATTACHMENT_TABLE):
         fields.append("a.status")
         joins += f" LEFT JOIN {ATTACHMENT_TABLE} a ON a.record_key = r.record_key"
+    # A missing table counts as no page, so creating it changes only the records that get one.
+    pages = _exists(connection, PAGES)
+    fields.append("c.url" if pages else "NULL::VARCHAR")
+    if pages:
+        joins += f" LEFT JOIN {PAGES} c ON c.record_key = r.record_key"
     values = ", ".join(f"f{index} := {name}" for index, name in enumerate([*fields, f"'{RULES}'"]))
     return f"(SELECT r.record_key, hash(struct_pack({values})) AS evidence_hash FROM raw_jobs r{joins})"
 
@@ -150,23 +157,27 @@ def _records(connection):
     stated = ("CASE WHEN e.official_url_status = 'FOUND_VERIFIED' THEN e.official_job_url END"
               if {"official_url_status", "official_job_url"} <= present else "NULL")
     page = ", ".join(f"e.{name}" if name in present else "NULL"
-                     for name in ("final_url", "resolved_candidate_title", "resolved_candidate_company"))
+                     for name in ("final_url", "resolved_candidate_title", "resolved_candidate_company",
+                                  "description_source", "description_hash"))
+    pages = _exists(connection, PAGES)
     attempts = "LEFT JOIN job_enrichment_attempts e ON e.record_key = r.record_key" if has_attempts else ""
     cursor = connection.execute(f"""
         SELECT r.record_key, g.posting_group, r.source, p.source_key, p.conflicting_posting_identity AS contested,
                p.sharing_scope AS sharing_scope, r.company_name, r.title, r.location, r.description, r.discovered_at,
                r.email_date, s.status AS action, s.updated_at AS action_at, {official}, {status} AS enrichment_status,
-               r.apply_url, {stated} AS stated_official_url, v.evidence_hash, r.source_job_id, {page}
+               r.apply_url, {stated} AS stated_official_url, v.evidence_hash, r.source_job_id, {page},
+               {"c.url" if pages else "NULL"}
         FROM raw_jobs r
         JOIN posting_associations p ON p.record_key = r.record_key
         JOIN posting_groups g ON g.record_key = r.record_key
         JOIN {_evidence_relation(connection)} v ON v.record_key = r.record_key
         LEFT JOIN application_status s ON s.record_key = r.record_key
         {attempts}
+        {f"LEFT JOIN {PAGES} c ON c.record_key = r.record_key" if pages else ""}
     """)
     columns = [column[0] for column in cursor.description]
     columns[14:16] = ["official_company", "official_location"]
-    columns[-3:] = ["page_url", "page_title", "page_company"]
+    columns[-6:] = ["page_url", "page_title", "page_company", "description_source", "description_hash", "company_page"]
     rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
     annotate_description_attachments(connection, rows)
     return rows
@@ -179,6 +190,15 @@ def _stated_scopes(*urls) -> tuple[str, ...]:
 
     scopes = {scoped_posting_key(verified_posting_key_from_url(url), url) for url in urls if url}
     return tuple(sorted(scope for scope in scopes if "|tenant:" in scope))
+
+
+def _company_page(row) -> str:
+    """The company's own page that the saved description was read from, or "" when that is not certain."""
+    from src.enrichment.company_pages import same_page_key
+    from src.verified_posting_identity import description_hash
+    page = not row["manual_description_active"] and same_page_key(
+        row["company_name"], row["description_source"], row["company_page"])
+    return page if page and row["description_hash"] == description_hash(row["description"]) else ""
 
 
 def _page_id(url) -> str:
@@ -290,7 +310,8 @@ def _build(rows, stored, pairs, separations, now):
             copies[unit].append(Copy(
                 observation, company, words, where, seen,
                 row["description"] if item["has_description"] and not unproven else "",
-                () if unproven or row["sharing_scope"] else _stated_scopes(row["apply_url"], row["stated_official_url"])))
+                () if unproven or row["sharing_scope"] else _stated_scopes(row["apply_url"], row["stated_official_url"]),
+                _company_page(row) if item["has_description"] and not unproven else ""))
     postings = [make_posting(group, members, any(copy.observation.contested for copy in members))
                 for group, members in copies.items()]
     matcher = Matcher(

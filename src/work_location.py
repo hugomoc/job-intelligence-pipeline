@@ -437,7 +437,7 @@ class WorkLocation:
     text_says_remote: bool = False
     official: Place | None = None
     official_location: str = ""
-    far_from_home: bool = False                     # not remote and elsewhere, and no copy offers remote
+    far_from_home: bool = False                     # not remote and elsewhere, and no copy offers remote or is near
 
     @property
     def order(self) -> int:
@@ -449,6 +449,12 @@ def _offers_remote(copy: Evidence) -> bool:
     return (copy.text.remote_choice or REMOTE in copy.text.modes | copy.title | copy.official_title
             or any(place is not None and REMOTE in place.modes for place in (copy.alert, copy.official, copy.page))
             or any(_REMOTE_WEAK.search(text) for text in (copy.alert_location, copy.official_location)))
+
+
+def _alert_near_home(copy: Evidence, home) -> bool:
+    """A copy without an official place of its own, for a city near home. One page can serve several
+    cities (J-04), so another copy's official place elsewhere never hides it."""
+    return copy.official is None and _any_near(copy.alert.cities, home)
 
 
 def classify(copies, candidate: Candidate) -> WorkLocation:
@@ -492,7 +498,8 @@ def classify(copies, candidate: Candidate) -> WorkLocation:
     text_says_remote = REMOTE in official.text_modes | other.text_modes
     return WorkLocation(work_type, group, label, who, from_text, text_says_remote, named.official if named else None,
                         named.official_location if named else "",
-                        group == "elsewhere" and candidate.home is not None and not any(map(_offers_remote, copies)))
+                        group == "elsewhere" and candidate.home is not None and not any(
+                            _offers_remote(copy) or _alert_near_home(copy, candidate.home) for copy in copies))
 
 
 def _who(official, other, country, work_type) -> str:

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import replace
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 
 from src.enrichment.job_identity import (
     _alert_is_us, _anchor, _on_site_only, _remote_in_us_by_text, compare_posting_evidence,
@@ -176,6 +176,46 @@ def save_link(connection, record_key, url) -> None:
     """The page the text came from: shown on the card as not verified, never used as a job link."""
     connection.execute(f"CREATE TABLE IF NOT EXISTS {_LINKS} (record_key VARCHAR PRIMARY KEY, url VARCHAR NOT NULL)")
     connection.execute(f"INSERT OR REPLACE INTO {_LINKS} VALUES (?, ?)", [record_key, url])
+
+
+# Words in an address that name a search or a list of jobs, never one posting.
+_LIST_PATHS = frozenset({
+    "search", "searchjobs", "search-jobs", "job-search", "jobsearch", "search-results", "results", "page", "category",
+    "categories"})
+_LIST_WORDS = re.compile(r"(?:^|[-_.])(?:jobs|openings|careers|vacancies|positions|opportunities)(?:[-_.]|$)", re.I)
+_LIST_PARAMETERS = frozenset({"q", "query", "keyword", "keywords", "search", "searchtext", "page"})
+
+
+def same_page_key(company, source, url) -> str:
+    """The saved page as proof that two alerts are one posting (J-04), or '' when it proves nothing.
+
+    It must be one posting's page on the company's own site. ``copy_other`` only says which step
+    read the page, so there the address must carry the company's full name (user decision,
+    December 29, 2026). Only tracking parameters and the fragment are left out: any other
+    difference is another page.
+    """
+    from src.enrichment.other_copies import OTHER_SITE
+    from src.verified_posting_identity import TRACKING_QUERY_PARAMETERS, is_specific_job_posting_url, route_fragment
+    url = str(url or "").strip()
+    if source != COMPANY_SITE and not (source == OTHER_SITE and site_match(company, url) == "full"):
+        return ""
+    try:
+        parts = urlsplit(url)
+        if parts.scheme != "https" or not is_specific_job_posting_url(url) or route_fragment(url):
+            return ""
+    except ValueError:
+        return ""
+    folders = [part.casefold() for part in parts.path.split("/") if part]
+    names = {name.casefold() for name, _ in parse_qsl(parts.query, keep_blank_values=True)}
+    if not _LIST_PATHS.isdisjoint(folders) or not _LIST_PARAMETERS.isdisjoint(names) or (
+            folders and _LIST_WORDS.search(folders[-1])):
+        return ""
+
+    def tracking(item):
+        name = unquote(item.partition("=")[0]).casefold()
+        return not name or name in TRACKING_QUERY_PARAMETERS or name.startswith("utm_")
+    query = "&".join(item for item in parts.query.split("&") if not tracking(item))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
 
 
 def attach_links(connection, jobs) -> None:

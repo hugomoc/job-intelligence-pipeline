@@ -259,7 +259,8 @@ def _same_jobs(connection, rows, now) -> dict[str, list[str]]:
     chosen = [row for row in saved if row["posting_group"] in postings
               or stored.get(row["record_key"], {}).get("job_group") in jobs]
     empty = dict.fromkeys(("official_company", "official_location", "enrichment_status", "stated_official_url", "email_date",
-                           "action", "action_at", "page_url", "page_title", "page_company"))
+                           "action", "action_at", "page_url", "page_title", "page_company", "description_source",
+                           "description_hash", "company_page"))
     for row in rows:
         chosen.append(dict(
             empty, record_key=row["posting_key"], posting_group=row["posting_key"], source=row["site"], source_key=row["posting_key"],
