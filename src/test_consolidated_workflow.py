@@ -532,7 +532,8 @@ def test_p2_last_published_daily_log_survives_streamlit_reruns():
     def rerun(workflow):
         scope = {"st": ui, "observed_workflow": workflow,
                  "run_logs": SimpleNamespace(show_log=renderer, run_file_name=run_logs.run_file_name,
-                                             NAMES=run_logs.NAMES, show_run_results=Mock())}
+                                             NAMES=run_logs.NAMES, show_run_results=Mock(),
+                                             has_zip=run_logs.has_zip), "latest_run_shown": True}
         exec(record_code, scope)
         scope["show_workflow_recording"]()
         exec(render_code, scope)

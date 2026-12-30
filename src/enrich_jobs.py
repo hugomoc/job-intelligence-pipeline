@@ -2288,7 +2288,9 @@ def load_jobs_to_enrich(
     handled_skips: dict | None = None,
     automatic: bool = True,
     lensa_cap: int | None = None,
+    loaded: dict | None = None,
 ) -> list[dict[str, Any]]:
+    # ``loaded``: filled for the run log only (every row read, and the rows kept); it changes nothing.
     # Use the exact existing Python selection/identity checks. This optional
     # SQL prefilter only removes records the targeted transient queue could
     # never select, before materializing their JDs/admission evaluations.
@@ -2317,8 +2319,12 @@ def load_jobs_to_enrich(
     metadata_started = time.monotonic()
     candidate_phases = {} if load_timing is not None else None
     guarded = automatic and not (force or inventory_only)
+    if loaded is not None:
+        loaded["rows"] = jobs
     if automatic and not force:
         jobs = job_groups.one_search_per_job(jobs, confirmed_expired)
+    if loaded is not None:
+        loaded["kept"] = jobs
     excluded = _handled_enrichment_exclusions(jobs, guarded)
     if not inventory_only:
         metadata = prepare_verified_candidate_metadata_before_queue(
