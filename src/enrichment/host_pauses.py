@@ -18,6 +18,9 @@ Two requests to one host are at least ``SPACING_SECONDS`` apart; other hosts do 
 
 LinkedIn keeps its own cooldown (``rate_limit_cooldown``) and public search its own
 circuit: neither is paused or spaced here.
+
+A paused site that does not belong to the job's company never puts the job off (J-14, user
+approval, December 30, 2026): it is noted and the work goes on (``possibly_the_companys``).
 """
 from __future__ import annotations
 
@@ -110,6 +113,7 @@ class RateLimitGuard:
         self._unstated: dict[str, int] = {}             # the last pause that no Retry-After set
         self._latest: dict[str, float] = {}
         self._needed: set[str] = set()
+        self._asked: dict[str, list[str]] = {}          # host -> what the current job asked of it while paused
 
     # HTTPX event hooks.
     def install(self, client):
@@ -133,6 +137,7 @@ class RateLimitGuard:
             return
         self.not_sent[host] = self.not_sent.get(host, 0) + 1
         self._needed.add(host)
+        self._asked.setdefault(host, []).append(str(request.url))
         raise HostPausedSkip(host, until, self._basis[host])
 
     def space(self, host: str) -> None:
@@ -168,6 +173,7 @@ class RateLimitGuard:
             if now + seconds > self._until.get(host, 0):
                 self._until[host], self._basis[host] = now + seconds, basis
             self._needed.add(host)
+            self._asked.setdefault(host, []).append(str(request.url))
             from src import run_journal_steps
             run_journal_steps.pause(host, guard=self, basis=basis)        # reporting only (J-07)
         else:
@@ -183,6 +189,11 @@ class RateLimitGuard:
     # One job at a time.
     def begin_job(self) -> None:
         self._needed = set()
+        self._asked = {}
+
+    def asked(self, host) -> tuple[str, ...]:
+        """The addresses the current job asked of this host that were refused or answered 429."""
+        return tuple(self._asked.get(host, ()))
 
     def optional(self, hosts) -> None:
         """What this job has asked these hosts so far was only a guess, so it does not wait for
@@ -233,6 +244,64 @@ class RateLimitGuard:
                 + f": HTTP 429 responses: {row['responses']}; requests not sent while paused: {row['requests_not_sent']}; "
                 f"jobs deferred: {row['jobs_deferred']}; jobs that went on without it: {row['guesses_skipped']}; {row['pause']}"
                 for row in self.report() if row["pause"] != "LinkedIn cooldown"]
+
+
+def possibly_the_companys(job, host, asked) -> bool:
+    """False only when the paused ``host`` is shown not to be the job's company's (J-14).
+
+    It is possibly the company's when it is the alert's own site; when an address asked of it
+    carries the company's name, in the site or in the company's account on a job site; when the
+    ownership registry or the company's own careers site led to it; or when this job's search
+    returned a posting there with the job's title (user decision, December 30, 2026: Rapid7's
+    Workday account mymoose carries no "Rapid7"). With no address to judge, it is possibly the
+    company's. A job without a company name has nothing that shows the site to be another
+    company's, so it is possibly the company's too. Only what this run already holds is read;
+    nothing is requested.
+    """
+    import re
+    from src.duplicate_jobs import company_key
+    from src.enrichment.company_pages import name_match, site_match
+    from src.enrichment.readable_copies import _words
+    from src.verified_posting_identity import recruitment_scope
+    if not asked or host == host_of(job.get("apply_url")) or not company_key(job.get("company_name")):
+        return True
+    from src.enrichment.ats.base import company_slug_candidates
+    from src.enrichment.company_pages import _GENERAL_WORDS
+    from src.enrichment.employer_careers import parent_probe_token
+    company = job.get("company_name")
+    # The existing test for a site that carries the company's name (``_mark_unrelated_leads``).
+    names = [name for name in (*company_slug_candidates(company), parent_probe_token(company))
+             if name and len(name) >= 4 and name not in _GENERAL_WORDS]
+    for url in asked:
+        provider, scope = recruitment_scope(url)
+        if site_match(company, url):
+            return True
+        if provider in ("", "host", "shared_platform"):
+            continue
+        # The company's account on a job site, and Workday's career-site name: osv-rubicon/MagniteCareers.
+        labels = [re.sub(r"[^a-z0-9]", "", str(scope or "").split(".")[0].casefold())]
+        if provider == "workday":
+            path = [part for part in urlsplit(str(url)).path.split("/") if part]
+            path = path[1:] if path and re.fullmatch(r"[a-z]{2}-[a-z]{2}", path[0], re.I) else path
+            if path and path[0].casefold() not in ("job", "wday"):
+                labels.append(re.sub(r"[^a-z0-9]", "", path[0].casefold()))
+        if any(label and (name_match(company, label) or any(name in label for name in names)) for label in labels):
+            return True
+    scopes = {(str(provider).casefold(), str(scope).casefold()) for provider, scope in map(recruitment_scope, asked)}
+    for event in job.get("employer_discovery_trace") or ():
+        if event.get("reason") == "registry_ownership_reused" and any(
+                (str(provider).casefold(), str(scope_id).casefold()) in scopes
+                for provider, scope_id in event.get("scopes") or ()):
+            return True
+    if any(entry.get("official_url_source") == "employer" and host in {host_of(entry.get("url")),
+                                                                       host_of(entry.get("final_url"))}
+           for entry in job.get("candidate_validation_trace") or ()):
+        return True
+    wanted = _words(job.get("title"), job.get("location"))
+    return bool(wanted) and any(
+        host_of(hit.get("url")) == host and (wanted <= _words(urlsplit(str(hit.get("url"))).path, None)
+                                             or wanted <= _words(hit.get("title"), None))
+        for hit in (job.get("public_search_trace") or {}).get("organic_results") or ())
 
 
 def guard_of(client) -> RateLimitGuard | None:

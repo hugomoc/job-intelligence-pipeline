@@ -6,6 +6,14 @@ proof stays required for a link. The text alone is used when the page itself sho
 job: the site carries the company's name, the full title is the same, the place is confirmed,
 the description is full and the job is not closed. Pages already read for the job are checked
 again here; nothing is requested.
+
+Right pages that were refused (user approval, December 30, 2026), all for the description only:
+the company's short name stated on its own site (J-15: "CoStar" for CoStar Realty Information,
+with a confirmed city), or a longer one that begins with the alert's name on a site that is that
+name ("Ford Motor Company" for Ford on ford.com, with a confirmed city); a three-letter name or a
+leading internal number, and a code in place of the company (J-16: ICF, "1 DexCom Inc",
+"IIIIIIUS"); "Remote only, Austin" and the city in a Workday address when the stated place has
+none (J-17); and an alert without a place (J-19).
 """
 from __future__ import annotations
 
@@ -21,6 +29,7 @@ from src.enrichment.job_identity import (
 
 COMPANY_SITE = "copy_company"
 _KEPT = "rejected_postings"
+_READ = "pages_read"
 _LINKS = "company_page_links"
 
 # Words that a company adds to its own name in an address: amentumcareers.com, axos (Axos Bank).
@@ -53,16 +62,51 @@ def _site_name(url) -> str:
     return re.sub(r"[^a-z0-9]", "", labels[-2])
 
 
-def site_match(company, url) -> str:
+def without_code(company, page=None) -> str:
+    """The company's name without a leading internal number: "1 DexCom Inc" is DexCom (J-16).
+
+    The number goes only when the page itself states the rest of the name ("Dexcom"): "84 Lumber"
+    is not Lumber. Without a page, or for "7-Eleven" and "3M", the name stays as it is.
+    """
+    from src.enrichment.job_identity import normalize_company_name
+    from src.enrichment.readable_copies import same_company
+    name = str(company or "").strip()
+    rest = re.sub(r"^\d+\s+(?=[A-Za-z])", "", name)
+    stated = stated_company(page) if page is not None and rest != name else None
+    if stated and (normalize_company_name(stated) == normalize_company_name(rest) or same_company(rest, stated)):
+        return rest
+    return name
+
+
+def site_match(company, url, page=None) -> str:
     """'full' when the site carries the company's name, 'part' for its first word only, else ''.
 
     General Dynamics Information Technology is gdit.com (full). CoStar Realty Information is
     costargroup.com (part): another company can share one word, so a part needs more proof.
+    A three-letter name counts only when it is the whole site name and ``page``, the page's own
+    title or text, also names the company: ICF on careers.icf.com (J-16). Without a page it never does.
     """
+    site = _site_name(url)
+    company = without_code(company, page)
+    found = name_match(company, site)
+    if found or page is None:
+        return found
+    from src.duplicate_jobs import company_key
+    name = company_key(company).replace(" ", "")
+    return "full" if len(name) == 3 and site == name and _page_names(page, name) else ""
+
+
+def _page_names(result, name) -> bool:
+    """The page's own title, headings or text name the company as a word."""
+    text = " ".join([str(result.resolved_title or ""), *map(str, result.page_headings or ()), str(result.description or "")])
+    return bool(re.search(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", text, re.I))
+
+
+def name_match(company, site) -> str:
+    """``site_match`` for a site name already taken from an address ("costargroup", "acme")."""
     from src.duplicate_jobs import company_key
     from src.enrichment.official_job_resolver import company_initials
-    site = _site_name(url)
-    words = company_key(re.sub(r"\.(?:com|org|net|io|ai|co)\s*$", "", str(company or "").strip(), flags=re.I)).split()
+    words = company_key(re.sub(r"\.(?:com|org|net|io|ai|co)\s*$", "", company, flags=re.I)).split()
     if not site or not words:
         return ""
     name = "".join(words)
@@ -80,6 +124,44 @@ def site_match(company, url) -> str:
     return ""
 
 
+def stated_company(result) -> str | None:
+    """The company the page states, or None when it states none.
+
+    A code in that place is not a name: "IIIIIIUS" on ICF's pages (one word, with a letter three
+    times in a row, or only digits). It is never read as another company (J-16).
+    """
+    stated = str(getattr(result, "resolved_company", None) or "").strip()
+    if not stated or re.fullmatch(r"\S+", stated) and (stated.isdigit() or re.search(r"(\w)\1\1", stated)):
+        return None
+    return stated
+
+
+def leading_name(alert, stated) -> bool:
+    """The stated name is the leading distinctive words of the alert's company: "CoStar" for
+    CoStar Realty Information, Inc. (J-15). A similar name of another company never is."""
+    from src.duplicate_jobs import company_key
+    alert_words, stated_words = company_key(alert).split(), company_key(stated).split()
+    return (0 < len(stated_words) < len(alert_words) and alert_words[:len(stated_words)] == stated_words
+            and len("".join(stated_words)) >= 4 and not _GENERAL_WORDS.issuperset(stated_words))
+
+
+def longer_name(alert, stated) -> bool:
+    """The alert's company is the leading words of the longer stated name: "Ford" for Ford Motor
+    Company. "Columbia University" never is for Columbia Southern University."""
+    from src.duplicate_jobs import company_key
+    alert_words, stated_words = company_key(alert).split(), company_key(stated).split()
+    return (0 < len(alert_words) < len(stated_words) and stated_words[:len(alert_words)] == alert_words
+            and not _GENERAL_WORDS.issuperset(alert_words))
+
+
+def exact_company(job, result) -> bool:
+    """The page states the alert's company by the exact rule (the run logs' "exact name")."""
+    from src.enrichment.job_identity import normalize_company_name
+    stated = stated_company(result)
+    return bool(stated) and normalize_company_name(stated) == normalize_company_name(
+        without_code(job.get("company_name"), result))
+
+
 def _titles(job, result) -> list[str]:
     """The page's stated title; its headings only when it states none."""
     from src.enrichment.readable_copies import same_company
@@ -95,13 +177,114 @@ def _titles(job, result) -> list[str]:
     return titles
 
 
+_REMOTE_ONLY = re.compile(r"remote\s+only\s*,\s*(?P<city>[^,;/|()]+)", re.I)
+
+
+def alert_place(job) -> str:
+    """The alert's place as the place rules read it. Wellfound's "Remote only, Austin" is the city
+    and a remote job (J-17): the city alone, which accepts the same city or a job remote in the US."""
+    from src.enrichment.job_identity import _us_place_alone
+    alert = str(job.get("location") or "").strip()
+    found = _REMOTE_ONLY.fullmatch(alert)
+    return found["city"].strip() if found and _us_place_alone(found["city"].strip()) else alert
+
+
+def _names_city_or_state(text) -> bool:
+    from src.enrichment.job_identity import US_REGIONS
+    parts = [part.strip() for part in re.split(r"[,;|/()]", str(text or "")) if part.strip()]
+    states = {name.casefold() for name in US_REGIONS.values()}
+    return any(_anchor(part) or part.casefold() in states or part in US_REGIONS for part in parts)
+
+
+def _workday_city(url) -> str | None:
+    """"Atlanta, GA" from a Workday address such as .../job/200-Galleria-Parkway-SE-Suite-900-Atlanta-GA-30339/
+    Retail-Data-Engineer_R10022327: the longest known place of that state before the state's code."""
+    from src.enrichment.job_identity import US_REGIONS
+    from src.geography import us_metro
+    parts = urlsplit(str(url or ""))
+    if not (parts.hostname or "").casefold().endswith(".myworkdayjobs.com"):
+        return None
+    path = [unquote(part) for part in parts.path.split("/") if part]
+    at = next((index for index, part in enumerate(path) if part.casefold() == "job"), None)
+    if at is None or len(path) < at + 3:
+        return None
+    words = path[at + 1].split("-")
+    if words and re.fullmatch(r"\d{5}", words[-1]):
+        words = words[:-1]
+    if len(words) < 2 or words[-1] not in US_REGIONS:
+        return None
+    state, before = words[-1], words[:-1]
+    for count in (3, 2, 1):
+        city = " ".join(before[-count:])
+        if len(before) >= count and not re.search(r"\d", city) and state in us_metro.place_states(city):
+            return f"{city}, {state}"
+    return None
+
+
+def place_of(result) -> str | None:
+    """The page's place. A stated place with no city or state (RaceTrac's "1168 RaceTrac Store Support
+    Center, United States of America") gives way to the city in the posting's Workday address (J-17)."""
+    stated = result.resolved_location
+    if stated and not _names_city_or_state(stated):
+        return _workday_city(result.final_url) or stated
+    return stated
+
+
+def _in_the_us(result) -> bool:
+    """The page puts the job in the US, or remote in the US, and names no other country."""
+    from src.enrichment.job_identity import _city_state, _countries
+    stated = str(result.resolved_location or "")
+    countries = _countries(stated) | posting_location_statement(result.description)
+    return not countries - {"US"} and ("US" in countries or _city_state(stated) is not None)
+
+
+def _posting_key(url) -> str:
+    from src.verified_posting_identity import verified_posting_key_from_url
+    parts = urlsplit(str(url or ""))
+    return verified_posting_key_from_url(url) or urlunsplit((parts.scheme, (parts.netloc or "").casefold(),
+                                                            parts.path.rstrip("/"), "", ""))
+
+
+def postings_of_this_title(job, results) -> set[str]:
+    """The open postings of the alert's company with its full title among pages read for this job: on
+    the company's own site or a job site, one per address. A copy on another site is not a posting."""
+    from src.enrichment.official_job_resolver import ats_type_for_url
+    from src.enrichment.readable_copies import same_company
+    found = set()
+    for result in results:
+        if result.status != "enriched" or result.page_state in ("CLOSED", "POSSIBLY_CLOSED") or not result.final_url:
+            continue
+        if not (ats_type_for_url(result.final_url) or site_match(job.get("company_name"), result.final_url, result)):
+            continue
+        stated = stated_company(result)
+        if stated and not same_company(without_code(job.get("company_name"), result), stated):
+            continue
+        if any(same_title_main_words(job.get("title"), title, (job.get("location"), result.resolved_location))
+               for title in _titles(job, result)):
+            found.add(_posting_key(result.final_url))
+    return found
+
+
+def no_place_problem(job, result) -> str:
+    """An alert without a place (J-19): '' when the page states the company by the exact rule, is in
+    the US or remote in the US, and is the only open posting of that title found for the job. The
+    callers have already required the full title, an open page and a full description."""
+    if not exact_company(job, result):
+        return "the alert has no location, and the page does not state the alert's company exactly"
+    if not _in_the_us(result):
+        return "the alert has no location, and the page is not in the US or remote in the US"
+    if len(set(job.get(_READ, ())) | postings_of_this_title(job, [result])) > 1:
+        return "the alert has no location, and the search found more than one open posting with this title"
+    return ""
+
+
 def _location_problem(job, result, title) -> str:
     """'' when the page confirms the alert's place. A page that names none must say it in words."""
-    alert = str(job.get("location") or "").strip()
+    alert = alert_place(job)
     if not alert:
-        return "the alert has no location"
+        return no_place_problem(job, result)
     if result.resolved_location and result.resolved_location_source:
-        return guessed_board_location(alert, result.resolved_location, result.resolved_location_source,
+        return guessed_board_location(alert, place_of(result), result.resolved_location_source,
                                       result.description)[0]
     status, reason = geographic_compatibility(alert, None, None, result.description)
     if status in ("mismatch", "disputed"):
@@ -125,15 +308,21 @@ def rejection(job, result) -> str:
     from src.enrichment.official_job_resolver import incomplete_description
     if result.status != "enriched":
         return f"not readable ({result.status})"
-    match = site_match(job.get("company_name"), result.final_url)
+    match = site_match(job.get("company_name"), result.final_url, result)
     if not match:
         return "not the company's site"
     if result.page_state in ("CLOSED", "POSSIBLY_CLOSED"):
         return "the page says that the job is closed"
     from src.enrichment.readable_copies import same_company
-    if result.company_evidence_conflict or result.resolved_company and not (
-            same_company(job.get("company_name"), result.resolved_company)
-            or site_match(result.resolved_company, result.final_url)):
+    alert, stated = without_code(job.get("company_name"), result), stated_company(result)
+    # The stated name is the company's when it is the same, the site's full name, its leading words
+    # (J-15), or a longer name that begins with it on a site that is the alert's full name; a code is
+    # no stated name (J-16). A site that carries only the first word of the stated name is not enough
+    # by itself: two companies with similar names never match.
+    accepted = not stated or same_company(alert, stated) or site_match(stated, result.final_url) == "full"
+    short = not accepted and leading_name(alert, stated)
+    longer = not accepted and match == "full" and longer_name(alert, stated)
+    if result.company_evidence_conflict or not (accepted or short or longer):
         return "the page names another company"
     if compare_posting_evidence(job, result)["requisition_conflict"]:
         return "another requisition"
@@ -143,16 +332,29 @@ def rejection(job, result) -> str:
         return "another title, or none shown"
     if problem := _location_problem(job, result, title):
         return f"location not confirmed: {problem}"
-    if match == "part" and not (_anchor(str(job.get("location") or "")) and location_confirmed(
-            job["location"], result.resolved_location, result.resolved_location_source, result.description)[0]):
-        return "the site carries only a part of the company's name, and no city confirms it"
+    place = alert_place(job)
+    if (match == "part" or short or longer) and not (_anchor(place) and location_confirmed(
+            place, place_of(result), result.resolved_location_source, result.description)[0]):
+        return ("the site carries only a part of the company's name, and no city confirms it" if match == "part" else
+                "the page states only a part of the company's name, and no city confirms it" if short else
+                "the page states a longer company name than the alert, and no city confirms it")
     return "no full description" if incomplete_description(result) else ""
 
 
 def keep(job, result) -> None:
     """Remember a page that was read and rejected as a link. In memory only."""
+    if result.status == "enriched":
+        read(job, result)
     if result.status == "enriched" and _site_name(result.final_url):
         job.setdefault(_KEPT, []).append(result)
+
+
+def read(job, result) -> None:
+    """The open postings of the job's company and title read in this run, by address, for the alerts
+    without a place (J-19). Only the addresses' keys are kept, so the job stays plain data."""
+    found = postings_of_this_title(job, [result])
+    if found:
+        job.setdefault(_READ, []).extend(sorted(found))
 
 
 def read_page(job):

@@ -70,17 +70,20 @@ def _names_company(job, result) -> bool:
 
     Step's page says "a Beast Industries company". One word alone counts only in the heading.
     """
-    from src.enrichment.company_pages import _GENERAL_WORDS
+    from src.enrichment.company_pages import _GENERAL_WORDS, stated_company, without_code
     from src.enrichment.readable_copies import same_company
-    if result.resolved_company and same_company(job.get("company_name"), result.resolved_company):
+    # A code in the company's place ("IIIIIIUS") states no company; a leading internal number of the
+    # alert's company ("1 DexCom Inc") is not part of its name (J-16).
+    stated, alert = stated_company(result), without_code(job.get("company_name"), result)
+    if stated and same_company(alert, stated):
         return True
-    words = _company_words(job.get("company_name"))
+    words = _company_words(alert)
     if not words or _GENERAL_WORDS.issuperset(words):
         return False
     name, headings = f" {' '.join(words)} ", f" {_text(' '.join(result.page_headings))} "
     if len(words) > 1:
         return name in headings or name in f" {_text(result.description)} "
-    return not result.resolved_company and name in headings
+    return not stated and name in headings
 
 
 def _titles(job, result) -> list[str]:
