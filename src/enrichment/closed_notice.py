@@ -272,8 +272,8 @@ def redirected_away(requested_url: str | None, final_url: str | None) -> str:
 
 # --- The posting's own end date --------------------------------------------------------
 
-def _expired_on(soup: BeautifulSoup, page_url: str, now: datetime) -> str:
-    """A past validThrough of this page's own JobPosting, or ''."""
+def _own_postings(soup: BeautifulSoup, page_url: str) -> list[dict]:
+    """This page's own JobPosting data."""
     from src.enrichment.job_description import is_job_posting_type, walk_json
     nodes = []
     for script in soup.find_all("script", type="application/ld+json"):
@@ -284,19 +284,30 @@ def _expired_on(soup: BeautifulSoup, page_url: str, now: datetime) -> str:
     if len(nodes) != 1:                                 # other JobPosting nodes are other jobs
         nodes = [node for node in nodes
                  if node.get("url") and _parts(urljoin(page_url, str(node["url"])))[:2] == _parts(page_url)[:2]]
-    values = {str(node["validThrough"]).strip() for node in nodes if node.get("validThrough")}
-    if len(values) != 1:
-        return ""
-    value = values.pop()
+    return nodes
+
+
+def _end(value: str) -> datetime | None:
+    """When a posting with this validThrough ends, or None when it is not a date."""
     try:
         end = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
-        return ""
+        return None
     if re.fullmatch(r"\d{4}-?\d{2}-?\d{2}", value):     # a date alone lasts until that day ends everywhere in the US
         end = datetime.combine(end.date() + timedelta(days=1), time(12), timezone.utc)
     elif end.tzinfo is None:
         end = end.replace(tzinfo=timezone.utc)
-    return value if end < now else ""
+    return end
+
+
+def _expired_on(soup: BeautifulSoup, page_url: str, now: datetime) -> str:
+    """A past validThrough of this page's own JobPosting, or ''."""
+    values = {str(node["validThrough"]).strip() for node in _own_postings(soup, page_url) if node.get("validThrough")}
+    if len(values) != 1:
+        return ""
+    value = values.pop()
+    end = _end(value)
+    return value if end is not None and end < now else ""
 
 
 # --- The one check ---------------------------------------------------------------------
@@ -305,6 +316,34 @@ def _offers_application(soup: BeautifulSoup) -> bool:
     return any(re.search(r"\bapply\b|\bapplication\b", " ".join([tag.get_text(" ", strip=True), str(tag.get("value") or "")]),
                          re.IGNORECASE) and not tag.has_attr("disabled") and tag.get("aria-disabled") != "true"
                for tag in soup.find_all(["a", "button", "input"]))
+
+
+def _script_draws_apply(original: BeautifulSoup, heading: str, page_url: str, now: datetime) -> bool:
+    """The page's own data shows this job open, and its script draws an Apply link for it (Built In, J-24).
+
+    Such a link sits in a ``<template>``, which a visitor's browser fills in, so it counts only with the
+    page's own JobPosting data: the heading's title, a company and no past or unreadable end date. The
+    link must lead to this page's own address, or name it as the ``destination`` after a sign-in ("Log in
+    to easy apply"). A plain sign-in link, or an Apply link for another page, is no proof.
+    """
+    from src.enrichment.job_description import organization_name
+    nodes = _own_postings(original, page_url)
+    if len(nodes) != 1 or not _same_text(str(nodes[0].get("title") or ""), heading) or not organization_name(
+            nodes[0].get("hiringOrganization")):
+        return False
+    if until := str(nodes[0].get("validThrough") or "").strip():
+        end = _end(until)
+        if end is None or end < now:
+            return False
+
+    def leads_here(address):
+        host, path, query = _parts(urljoin(page_url, address))
+        return (host, path) == here or host == here[0] and any(
+            name == "destination" and _parts(urljoin(page_url, value))[:2] == here for name, value in parse_qsl(query))
+    here = _parts(page_url)[:2]
+    return any(re.search(r"\bapply\b", f"{link.get_text(' ', strip=True)} {link.get('aria-label') or ''}", re.IGNORECASE)
+               and leads_here(str(link["href"]))
+               for template in original.find_all("template") for link in template.find_all("a", href=True))
 
 
 def page_state(html: str | None, *, requested_url: str | None, final_url: str | None = None, http_status: int | None = 200,
@@ -340,8 +379,11 @@ def page_state(html: str | None, *, requested_url: str | None, final_url: str | 
                          f"{' page' if away != 'another job' else ''}", "redirect")
     if status >= 400:
         return _UNKNOWN
-    if expired := _expired_on(original, page_url, now or datetime.now(timezone.utc)):
+    now = now or datetime.now(timezone.utc)
+    if expired := _expired_on(original, page_url, now):
         return PageState(CLOSED, f"The posting's own end date has passed: {expired}", "end date")
-    if soup.find("h1") is not None and _offers_application(soup):
+    title = soup.find("h1")
+    if title is not None and (_offers_application(soup) or _script_draws_apply(
+            original, title.get_text(" ", strip=True), page_url, now)):
         return PageState(OPEN)
     return _UNKNOWN

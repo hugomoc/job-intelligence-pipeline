@@ -237,7 +237,9 @@ def _greenhouse_json(reader, tenant, path=""):
 
 def _greenhouse_list(reader, board, roles):
     payload = _dict(_greenhouse_json(reader, board.tenant, "/jobs?content=true"))
-    return [_greenhouse_job(board.tenant, item) for item in _dicts(payload.get("jobs")) if item.get("id")], True
+    items, total = _dicts(payload.get("jobs")), _dict(payload.get("meta")).get("total")
+    return ([_greenhouse_job(board.tenant, item) for item in items if item.get("id")],
+            not isinstance(total, int) or len(items) >= total)
 
 
 def _greenhouse_read(reader, listing):
@@ -313,7 +315,10 @@ def _ashby_list(reader, board, roles):
     payload = _dict(reader.json("ashby", f"https://api.ashbyhq.com/posting-api/job-board/{quote(board.tenant)}"))
     jobs = []
     for item in _dicts(payload.get("jobs")):
-        if not item.get("id") or item.get("isListed") is False:
+        if not item.get("id"):
+            continue
+        if item.get("isListed") is False:
+            reader.unlisted.add(Listing("ashby", board.tenant, str(item["id"]), "").key)
             continue
         other = item.get("secondaryLocations") if isinstance(item.get("secondaryLocations"), list) else []
         where = "; ".join(filter(None, [_line(item.get("location")), *(_line(_dict(place).get("location")) for place in other)]))

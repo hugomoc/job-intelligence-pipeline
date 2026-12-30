@@ -1,0 +1,25 @@
+{
+ "apiVersion": "1",
+ "jobs": [
+  {
+   "id": "11111111-2222-4333-8444-555555555555",
+   "title": "Office Manager",
+   "isListed": true,
+   "location": "San Diego, CA",
+   "isRemote": false,
+   "workplaceType": "Hybrid",
+   "descriptionHtml": "<p>Build pipelines.</p>",
+   "publishedAt": "2026-12-02T00:00:00Z"
+  },
+  {
+   "id": "cc804573-0000-4ed1-b162-34364bb5308b",
+   "title": "Data Engineer",
+   "isListed": true,
+   "location": "San Diego, CA",
+   "isRemote": false,
+   "workplaceType": "Hybrid",
+   "descriptionHtml": "<p>Build pipelines.</p>",
+   "publishedAt": "2026-12-02T00:00:00Z"
+  }
+ ]
+}
