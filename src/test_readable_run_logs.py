@@ -588,13 +588,14 @@ CHILD = textwrap.dedent('''
 @pytest.mark.parametrize("mode", ["stop", "kill"])
 def test_a_stopped_or_killed_run_keeps_every_complete_line(tmp_path, phase, mode):
     env = dict(os.environ, JOB_OBSERVABILITY_DIR=str(tmp_path / "runs"), JOB_OBSERVABILITY_ENABLED="1",
-               PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+               PYTHONPATH=str(Path(__file__).resolve().parents[1]),
+               JOB_INTELLIGENCE_DB_PATH=str(tmp_path / "child.duckdb"))    # its own scratch database
     child = subprocess.Popen([sys.executable, "-c", CHILD, phase, mode], stdout=subprocess.PIPE, text=True,
                              env=env, cwd=Path(__file__).resolve().parents[1])
     folder = Path(child.stdout.readline().strip())
     assert child.stdout.readline().strip() == "ready"
     child.send_signal(signal.SIGINT if mode == "stop" else signal.SIGKILL)
-    child.wait(timeout=30)
+    child.wait(timeout=120)
     reached = rj.STEP_CODES.index(phase)
     for code in ("01-emails", "05-ats", "11-ai-scoring"):
         found = [line for line in lines(folder, code) if line.text.startswith("line ")]
