@@ -213,6 +213,7 @@ def test_the_run_texts_name_california():
     from src.run_journal_summary import _far_lines
     from src.targeted_enrichment import _irrelevant_reason
     far = dict(record_key="far", title="Data Engineer", far_from_home=True)
-    assert _irrelevant_reason(far, [far]) == "far from home, outside California"
+    # In brackets: the run log takes what stands before "(", ":" or ";" as the reason.
+    assert _irrelevant_reason(far, [far]) == "far from home (outside California)"
     line, = _far_lines(SimpleNamespace(far={name: {"far": "far"} for name, _ in run_journal.FAR_STEPS}, group_of={}))
     assert line.startswith("Left out because they are far from home, outside California: ") and "relocate" not in line
