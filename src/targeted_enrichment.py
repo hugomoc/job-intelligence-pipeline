@@ -525,9 +525,10 @@ def _left_out(decisions, members, reason, chosen=False) -> None:
 
 def _irrelevant_reason(job, members) -> str:
     from src.posting_association import association_scope
+    from src.work_location import outside_accepted
     classification = classify_job_title(job.get('title'))
     if job.get('far_from_home'):
-        return "far from home (you will not relocate)"
+        return "far from home" + outside_accepted()
     if not job.get('application_status_group') and len({association_scope(j) for j in members} - {''}) > 1:
         return "its copies point to different postings"
     if classification.category not in {'STRONG_MATCH', 'POSSIBLE_MATCH'} or classification.matched_pattern is None:

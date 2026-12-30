@@ -80,7 +80,7 @@ from src.enrichment import company_pages, jsearch_copies
 from src.enrichment.readable_copies import DESCRIPTION_NOTES
 from src.ui.pending_verification import description_evidence_label
 from src.ui.job_visibility import is_employer_verified
-from src.work_location import GROUP_NAMES, GROUPS, WORK_TYPES
+from src.work_location import GROUP_NAMES, ORDERED_GROUPS, WORK_TYPES, outside_accepted
 from src.description_attachment import (
     attachment_form_mode,
     save_attached_description,
@@ -1794,8 +1794,8 @@ with jobs_tab:
 
     show_far = st.toggle(
         "Show jobs far from home", key="jobs-show-far",
-        help="Hybrid and on-site jobs outside the home area of your resume. Remote jobs, jobs near home and jobs "
-             "whose place or type is not clear are always shown. Hidden jobs are still searched and scored.")
+        help=f"Hybrid and on-site jobs outside the home area of your resume{outside_accepted()}. All other jobs are "
+             "always shown. New jobs that are far from home are not searched or scored.")
     far_count = st.empty()
 
     if isinstance(selected_dates, tuple):
@@ -2256,7 +2256,7 @@ with operations_tab:
             if "selected_by_geography" in queue_stats:
                 st.write("Selected by location", {
                     GROUP_NAMES[group]: queue_stats["selected_by_geography"][group]
-                    for group in GROUPS if group in queue_stats["selected_by_geography"]})
+                    for group in ORDERED_GROUPS if group in queue_stats["selected_by_geography"]})
                 st.write("Selected by source", queue_stats["selected_by_source"])
                 st.caption(f"Resuming {queue_stats['resumed']} unvisited turns. "
                            f"Deferred by manual limits {queue_stats['manual_deferrals']}.")

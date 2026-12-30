@@ -1,5 +1,6 @@
 """Conservative residency evidence for scoring and application recommendations."""
 from dataclasses import astuple, dataclass
+from functools import lru_cache
 import json
 import re
 
@@ -122,6 +123,18 @@ def configured_residency():
     defaults, _ = load_searches()
     config = defaults.get("actionability", {})
     return parse_residency(config.get("candidate_residency") or config.get("candidate_country"))
+
+
+@lru_cache(maxsize=1)
+def accepted_states() -> frozenset:
+    """``candidate_accepted_states`` in config/searches.yml: where the candidate may move within the
+    state of the resume. The only place that names them; a running app reads a change after a restart."""
+    defaults, _ = load_searches()
+    value = defaults.get("actionability", {}).get("candidate_accepted_states") or ()
+    states = frozenset([value] if isinstance(value, str) else value)
+    if not states <= US_REGIONS.keys():
+        raise ValueError(f"candidate_accepted_states: use two-letter state codes, not {sorted(states - US_REGIONS.keys())}")
+    return states
 
 
 def _places(scope):

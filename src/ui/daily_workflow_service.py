@@ -180,7 +180,7 @@ class ScoringBacklogStatus:
     cached_scores: int
     unscored_candidates: int
     candidate_posting_keys: tuple[str, ...] | None = None
-    far_from_home: int = 0              # would be scored if the user would relocate
+    far_from_home: int = 0              # would be scored if the user would move there
     far_jobs: tuple = ()                # those jobs, for the run log (J-07 addition)
     title_gap_jobs: tuple = ()          # (job, gaps): SKIP by title without an AI call (J-12)
 

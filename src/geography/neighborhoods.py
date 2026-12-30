@@ -65,6 +65,11 @@ def _metro_states(cbsa) -> frozenset:
     return frozenset(state for _, state, code in us_metro.tables().county_by_id.values() if code == cbsa)
 
 
+def listed_in(name, state) -> bool:
+    """USGS lists a populated place of this name in the state, besides the Census places."""
+    return (us_metro.normalize_place(name), state) in _places()
+
+
 def available() -> bool:
     return bool(_places())
 

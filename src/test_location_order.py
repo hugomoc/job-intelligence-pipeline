@@ -75,7 +75,7 @@ def result(*rows, me=ME):
                  (REMOTE, 8, "Remote · Not open to US applicants", "Remote - MX (alert said Remote)"), id="oportun"),
     pytest.param(row("San Francisco, CA", "Hybrid Faire employees currently go into the office 3 days per week. They have "
                      "the flexibility to work remotely up to 4 weeks per year, and help with work from home needs."),
-                 (HYBRID, 7, "Hybrid, not near you", "San Francisco, CA"), id="faire"),
+                 (HYBRID, 5.5, "Hybrid, in California (not near you)", "San Francisco, CA"), id="faire"),
     pytest.param(row("United States", "Telecommuting Options: Hybrid Work Location: USA CA San Diego"),
                  (HYBRID, 6, "Hybrid, place not clear", "United States"), id="gdit"),
     pytest.param(row("Reston, VA", "Telecommuting Options: Some Remote\nRemote work may be available as needed."),
@@ -177,9 +177,9 @@ def test_a_place_that_could_be_near_home_is_not_called_elsewhere():
     assert result(row("Portland, ME (On-site)"), me=portland)[1] == 7
     assert result(row("Portland, OR (On-site)"), me=portland)[1:3] == (4, "On-site, near you")      # OR is not "or"
     assert result(row("La Jolla, CA (On-site)"))[1:3] == (4, "On-site, near you")    # USGS populated places
-    assert result(row("Sorrento Valley, CA (On-site)"))[1:3] == (6, "On-site, place not clear")    # in neither table
-    assert result(row("Los Angeles, CA (On-site)"))[1] == 7
-    assert result(row("San Francisco Bay Area (Hybrid)"))[1] == 7
+    assert result(row("Sorrento Valley, CA (On-site)"))[1:3] == (5.5, "On-site, in California (place not clear)")    # in neither table
+    assert result(row("Los Angeles, CA (On-site)"))[1] == 5.5
+    assert result(row("San Francisco Bay Area (Hybrid)"))[1] == 5.5
 
 
 def test_without_an_address_the_near_home_groups_are_not_used():
