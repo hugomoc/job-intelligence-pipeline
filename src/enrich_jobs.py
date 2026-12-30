@@ -229,6 +229,12 @@ def validate_description_update(job, update, official_resolution, identity_valid
         if reason := readable_copies.rejection(job, update):
             raise ValueError(f"The copy is not this job: {reason}")
         return False
+    from src.enrichment import named_website
+    if named_website.covers(official_resolution, update):
+        # The matched posting's own text, by the same checks as its link (J-22). Never trusted.
+        if reason := named_website.rejection(job, update, official_resolution.named_website):
+            raise ValueError("The description is not this job on the website that JobRight names: " + reason)
+        return False
     if description_update_covered(update, official_resolution):
         return bool(requested_trusted
                     and verified_official_description(official_resolution, identity_validation))
@@ -3264,6 +3270,15 @@ def _validate_matched_posting_for_save(
     url = fetched.final_url or ""
     if resolution.official_job_url:
         raise ValueError("A matched-but-unverified posting cannot carry an official URL")
+    from src.enrichment import named_website
+    if resolution.official_url_source == named_website.SOURCE or resolution.named_website:
+        # J-22: on the company website that JobRight names. Every check runs again on the page itself.
+        accepted = resolution.identity_validation
+        if resolution.employer_provenance or resolution.ownership_attestation or accepted is None or not accepted.accepted:
+            raise ValueError("A posting on the website that JobRight names is matched only, on its own accepted identity")
+        if reason := named_website.rejection(job, fetched, resolution.named_website):
+            raise ValueError("The posting is not this job on the website that JobRight names: " + reason)
+        return identity_validation or accepted
     if (not is_ats_hosted_posting(url) or not supported_specific_posting_key(url)
             or not fetched_posting_scope_valid(url, fetched, None)):
         raise ValueError("A matched posting requires a specific ATS-hosted posting URL")
@@ -4584,7 +4599,8 @@ def process_enrichment_job(
     if paused_hosts:
         search_ready = False
         if not updated and (known_posting is not None or not has_link()):
-            job.pop("ambiguous_direct_candidates", None)
+            for kept in ("ambiguous_direct_candidates", "rejected_postings", "pages_read"):
+                job.pop(kept, None)
             job["employer_stages_ran"] = direct_ran
             return _deferred_for_hosts(job, pauses, trace_stage)
         # What this run did establish is saved below; the rest stays owed.
@@ -4647,6 +4663,21 @@ def process_enrichment_job(
 
     if known_candidate_verification is not None and known_candidate_verification.official_resolution is not None:
         absorb(known_candidate_verification.official_resolution)
+
+    # J-22: JobRight's page names the company's website, so the postings already read for this job
+    # are checked once more with it. Nothing is requested, and the posting is at most matched.
+    website = ""
+    if (source_fetched and lookup_wanted and not agency and not has_link()
+            and getattr(official_resolution, "status", None) != OFFICIAL_AMBIGUOUS
+            and source_result.status == "enriched" and identity_validation is not None and identity_validation.accepted
+            and reading(job, source_result).state != "CLOSED"):
+        from src.enrichment import named_website
+        website = named_website.company_website(source_result)
+        if website:
+            with run_journal_steps.step(run_journal_steps.COMPANY):
+                on_website = named_website.matched_posting(job, website, source_result, client)
+                trace_stage("named_website", getattr(on_website, "status", None) or "none")
+            absorb(on_website)
 
     # Last, a readable copy on Built In, Dice or another public page, for the description only. It
     # shows the same company, title and place, which can still be another job of that company, so

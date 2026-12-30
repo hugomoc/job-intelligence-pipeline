@@ -361,7 +361,7 @@ def read_page(job):
     """The one kept page that is this job, else None. Different texts for one title are never guessed."""
     from src.enrichment import retrieval_diagnostics
     accepted = []
-    for result in job.pop(_KEPT, ()):
+    for result in job.get(_KEPT, ()):      # kept: checked once more after the alert's page (named_website)
         reason = rejection(job, result)
         if site_match(job.get("company_name"), result.final_url):
             retrieval_diagnostics.record(job, stage="company_page", url=result.final_url, result=result,

@@ -330,6 +330,9 @@ class OfficialJobResolutionResult:
     # replaces this resolution's link, identity or ownership evidence.
     ats_continuation: OfficialJobResolutionResult | None = None
     stated_location: str | None = None      # as in JobDescriptionResult: saved instead of resolved_location
+    # J-22: the posting is on the company website that JobRight's page names. At most matched; the
+    # save guard checks the fetched page against this website again.
+    named_website: str | None = None
 
 
 def now_utc() -> datetime:
