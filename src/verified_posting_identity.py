@@ -886,6 +886,11 @@ def is_specific_job_posting_url(value: str | None) -> bool:
     if "workday" in hostname or "myworkdayjobs.com" in hostname:
         return bool(re.search(r"/(?:job|jobs)/[^/]+/[^/]+(?:/|$)", path))
 
+    if hostname == "recruiting.paylocity.com" and re.match(r"/recruiting/jobs/details(?:/|$)", path, re.I):
+        # /Recruiting/Jobs/Details/<posting ID>, optionally followed by the company's and the
+        # title's names: one numeric posting ID only (J-18, user approval, December 30, 2026).
+        return bool(re.fullmatch(r"/recruiting/jobs/details/\d+(?:/(?!\d+(?:/|$))[^/]+){0,2}/?", path, re.I))
+
     # Phenom-style localized employer pages put the numeric ID before the slug.
     if _PHENOM_EMPLOYER_POSTING.fullmatch(path):
         return True

@@ -4131,6 +4131,25 @@ def _official_resolution_stage(job, client, search_circuit, stages, deadline):
     return reconcile_resolution_with_registry(job, resolution)
 
 
+def _company_pauses(job, pauses, noted: set) -> tuple[str, ...]:
+    """The paused hosts this job waits for. A paused site that is shown not to be the job's company's
+    never puts the job off: it is noted once and the work goes on without it (J-14, user approval,
+    December 30, 2026). ``host_pauses.possibly_the_companys`` decides from what the run already holds."""
+    from src.enrichment.host_pauses import possibly_the_companys
+    others = [host for host in pauses.needed() if not possibly_the_companys(job, host, pauses.asked(host))]
+    if others:
+        pauses.optional(others)
+        from src import run_journal
+        for host in others:
+            if host not in noted:
+                noted.add(host)
+                run_journal.guarded(run_journal.note, (
+                    f"Paused site {host} is not shown to be {job.get('company_name')}'s: its address does not carry "
+                    "the company's name and it held no posting with this job's title. Noted; the work goes on "
+                    "without it."), step=run_journal_steps.step_for_url(f"https://{host}/"), job=job)
+    return pauses.needed()
+
+
 def _deferred_for_hosts(job, pauses, trace_stage) -> EnrichmentProcessingResult:
     """Nothing was established and a paused host is still needed: nothing is saved, so
     the job keeps its stored state, attempt count and eligibility for a later run."""
@@ -4471,10 +4490,13 @@ def process_enrichment_job(
             if getattr(outcome, "status", None) in links | {OFFICIAL_AMBIGUOUS, OFFICIAL_SEARCH_DEFERRED}:
                 absorb(outcome)   # anything else is inconclusive: public search follows
 
+    other_company_pauses: set[str] = set()
+
     def waiting_for_hosts() -> tuple[str, ...]:
-        """Paused hosts that leave this job's open work unfinished, not unsuccessful."""
+        """Paused hosts that leave this job's open work unfinished, not unsuccessful. A paused site
+        shown not to be the company's is noted and never waited for (J-14)."""
         unfinished = (needs_description and not description_complete) or (lookup_wanted and not has_link())
-        return pauses.needed() if pauses is not None and unfinished else ()
+        return _company_pauses(job, pauses, other_company_pauses) if pauses is not None and unfinished else ()
 
     # A stage that could not ask a paused host is not finished: no later stage
     # (a paid search, the alert) stands in for it.
@@ -4525,6 +4547,31 @@ def process_enrichment_job(
     elif skipped_guesses and not has_link() and search_outcome is not None and official_resolution is not None and (
             public_search_concluded(job, search_outcome)):
         official_resolution = with_guessed_board_owed(official_resolution, skipped_guesses)
+
+    def use_text_only(page) -> bool:
+        """The page is never a link of this job: only its text, and where it came from, are kept."""
+        nonlocal result, identity_validation, stored_status, stored_error, updated
+        if page is None or not apply_or_stage(page):
+            return False
+        updated, stored_status, stored_error = True, "enriched", None
+        if not has_link():
+            result, identity_validation = replace(page, final_url=None), None
+        return True
+
+    def read_company_page() -> None:
+        from src.enrichment.company_pages import read_page
+        with run_journal_steps.step(run_journal_steps.COMPANY):
+            company_page = read_page(job)
+            if use_text_only(company_page):
+                trace_stage("company_page", "accepted")
+            else:
+                run_journal_steps.company_page_unused(job, company_page)
+
+    if paused_hosts and needs_description and not description_complete and not agency:
+        # A paused site that may be the company's leaves the link lookup owed, but a page of the
+        # company's own site that this job already read may still give the description, by the
+        # same rules as after a finished search (J-14). Nothing new is opened.
+        read_company_page()
     if paused_hosts:
         search_ready = False
         if not updated and (known_posting is not None or not has_link()):
@@ -4542,27 +4589,11 @@ def process_enrichment_job(
                 official_url_validation_reason="rate-limited host paused: " + ", ".join(paused_hosts),
                 resolved_title=None, resolved_company=None, resolved_location=None)
 
-    def use_text_only(page) -> bool:
-        """The page is never a link of this job: only its text, and where it came from, are kept."""
-        nonlocal result, identity_validation, stored_status, stored_error, updated
-        if page is None or not apply_or_stage(page):
-            return False
-        updated, stored_status, stored_error = True, "enriched", None
-        if not has_link():
-            result, identity_validation = replace(page, final_url=None), None
-        return True
-
     # The company's own page that could not be proven official, for the description only.
     other_pages_allowed = bool(not agency and not paused_hosts and search_outcome is not None
                                and public_search_concluded(job, search_outcome))
     if needs_description and not description_complete and other_pages_allowed:
-        from src.enrichment.company_pages import read_page
-        with run_journal_steps.step(run_journal_steps.COMPANY):
-            company_page = read_page(job)
-            if use_text_only(company_page):
-                trace_stage("company_page", "accepted")
-            else:
-                run_journal_steps.company_page_unused(job, company_page)
+        read_company_page()
 
     # The original alert URL: the last page that is this job's own.
     if needs_description and not description_complete and not source_reused and not source_is_company_ats:
@@ -4654,6 +4685,7 @@ def process_enrichment_job(
         job["paid_search_redeferred"] = bool(reused_stages) and not (source_fetched or direct_ran)
     job.pop("ambiguous_direct_candidates", None)
     job.pop("rejected_postings", None)
+    job.pop("pages_read", None)
 
     return EnrichmentProcessingResult(
         result=result,

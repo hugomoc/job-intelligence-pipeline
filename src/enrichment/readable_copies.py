@@ -126,8 +126,10 @@ def content_rejection(job, result) -> str:
     if not same_title_main_words(job.get("title"), result.resolved_title,
                                  (job.get("location"), result.resolved_location)):
         return "another title, or none shown"
-    reason, _ = guessed_board_location(job.get("location"), result.resolved_location,
-                                       result.resolved_location_source, result.description)
+    from src.enrichment.company_pages import alert_place, no_place_problem
+    place = alert_place(job)       # "Remote only, Austin" is Austin and remote (J-17)
+    reason = no_place_problem(job, result) if not place else guessed_board_location(
+        place, result.resolved_location, result.resolved_location_source, result.description)[0]
     if reason:
         return f"location not confirmed: {reason}"
     return ""
@@ -147,6 +149,8 @@ def read_copy(job, client):
             continue
         result = fetch_candidate_description(OfficialJobCandidate(url=url, label="", source="search"), client,
                                              require_full_jd=True)
+        from src.enrichment.company_pages import read
+        read(job, result)            # for the alerts without a place (J-19); in memory only
         if guard := guard_of(client):
             guard.optional([host])      # the job never waits for a copy
         reason = (other_copies.rejection if other else rejection)(job, result)
