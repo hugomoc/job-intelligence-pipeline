@@ -4678,6 +4678,12 @@ def process_enrichment_job(
                 on_website = named_website.matched_posting(job, website, source_result, client)
                 trace_stage("named_website", getattr(on_website, "status", None) or "none")
             absorb(on_website)
+            if not has_link():
+                # Its careers page, in place of guessed company addresses: a job site it uses is only a lead.
+                from src.enrichment import named_careers_page
+                on_job_site = named_careers_page.matched_posting(job, client, website, deadline=official_deadline)
+                trace_stage("named_careers_page", getattr(on_job_site, "status", None) or "none")
+                absorb(on_job_site)
 
     # Last, a readable copy on Built In, Dice or another public page, for the description only. It
     # shows the same company, title and place, which can still be another job of that company, so

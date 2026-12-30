@@ -180,11 +180,13 @@ def pause(host, *, guard, basis) -> None:
 # --- Stage results ---------------------------------------------------------------------------------
 
 STAGE_STEPS = {"second_search": SEARCH, "known_ats_posting": ATS, "original_alert": ALERT, "public_search": SEARCH,
-               "company_page": COMPANY, "named_website": COMPANY, "readable_copy": COPIES, "guessed_boards_skipped": ATS}
+               "company_page": COMPANY, "named_website": COMPANY, "named_careers_page": COMPANY,
+               "readable_copy": COPIES, "guessed_boards_skipped": ATS}
 STAGE_WORDS = {"second_search": "One more search", "known_ats_posting": "The alert's own posting on the job site",
                "original_alert": "The alert's own page", "public_search": "Web search",
                "company_page": "The company's own page (text only)",
-               "named_website": "The posting on the website that JobRight names", "readable_copy": "A readable copy"}
+               "named_website": "The posting on the website that JobRight names",
+               "named_careers_page": "The careers page of the website that JobRight names", "readable_copy": "A readable copy"}
 
 
 def trace(job, stage: str, outcome) -> None:
