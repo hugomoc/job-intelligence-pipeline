@@ -29,6 +29,7 @@ from src.enrichment.job_identity import (
 ACCEPTED = "identity accepted: the Workday account and the posting name the alert's company"
 
 _SHORT_ACCOUNT = 4
+_WORKDAY_DATA = "workday_posting_api"       # Workday's own data for the exact posting
 # Words that describe a part of the company, not another employer ("US Offices & Unit").
 _UNIT_WORDS = frozenset({
     "us", "usa", "na", "office", "offices", "unit", "units", "division", "divisions", "department",
@@ -79,8 +80,10 @@ def _company_named(text, words) -> bool:
     return _contains(_words(text), words)
 
 
-def agrees(job, result) -> bool:
-    """Conditions 1, 2, 4, 5 and 6 for this fetched Workday posting (condition 3 is the title check)."""
+def agrees(job, result, company_sources=None) -> bool:
+    """Conditions 1, 2, 4, 5 and 6 for this fetched Workday posting (condition 3 is the title check).
+
+    ``company_sources``: where the stated company may come from; the usual company evidence by default."""
     from src.enrichment.closed_notice import CLOSED, POSSIBLY_CLOSED
     from src.enrichment.guessed_boards import alert_own_description
     from src.enrichment.staffing_agencies import is_staffing_agency
@@ -95,7 +98,7 @@ def agrees(job, result) -> bool:
             or getattr(result, "company_evidence_conflict", False)):
         return False
     stated = getattr(result, "resolved_company", None)
-    if not stated or getattr(result, "resolved_company_source", None) not in ATS_COMPANY_EVIDENCE_SOURCES:
+    if not stated or getattr(result, "resolved_company_source", None) not in (company_sources or ATS_COMPANY_EVIDENCE_SOURCES):
         return False                                 # no company stated by Workday: unclear
     description = str(getattr(result, "description", "") or "")
     if _FOR_A_CLIENT.search(description):
@@ -116,12 +119,38 @@ def agrees(job, result) -> bool:
     return location == "compatible"
 
 
-def accept(job, result, validation: JobIdentityValidation) -> JobIdentityValidation:
+def accept(job, result, validation: JobIdentityValidation, company_sources=None) -> JobIdentityValidation:
     """``validation`` accepted when the company name was its only failure and ``agrees`` holds."""
-    from dataclasses import replace
-    if (validation.accepted or validation.reason != "company mismatch"
-            or (validation.company_similarity or 0.0) >= COMPANY_MATCH_THRESHOLD or not agrees(job, result)):
+    if not only_the_company_failed(validation) or not agrees(job, result, company_sources):
         return validation
+    return with_company_accepted(validation, ACCEPTED)
+
+
+def accept_board_data(job, posting, validation: JobIdentityValidation) -> JobIdentityValidation:
+    """The same rule for a posting read from Workday's own data (the posting check, J-30).
+
+    ``posting`` is the ``boards.Listing`` that Workday returned. Whether it is closed is a separate answer there,
+    so it is not a reason to call the posting another company's.
+    """
+    from src.ats_search.boards import plain
+    from src.enrichment.job_description import JobDescriptionResult
+    if posting.site != "workday" or not posting.company:
+        return validation
+    text = plain(posting.description)
+    return accept(job, JobDescriptionResult(
+        requested_url=posting.url, final_url=posting.url, status="enriched", http_status=200, extraction_method=None,
+        description=text, word_count=len(text.split()), error_message=None, resolved_title=posting.title,
+        resolved_company=posting.company, resolved_company_source=_WORKDAY_DATA,
+        resolved_location=posting.location, resolved_location_source=_WORKDAY_DATA), validation, {_WORKDAY_DATA})
+
+
+def only_the_company_failed(validation: JobIdentityValidation) -> bool:
+    return (not validation.accepted and validation.reason == "company mismatch"
+            and (validation.company_similarity or 0.0) < COMPANY_MATCH_THRESHOLD)
+
+
+def with_company_accepted(validation: JobIdentityValidation, reason: str) -> JobIdentityValidation:
+    from dataclasses import replace
     occupation = 0.10 if validation.occupation_match is not False else 0.0
     confidence = (validation.title_similarity or 0.0) * 0.45 + 0.45 + occupation     # the company counts as named
-    return replace(validation, accepted=True, confidence=round(confidence, 4), reason=ACCEPTED)
+    return replace(validation, accepted=True, confidence=round(confidence, 4), reason=reason)

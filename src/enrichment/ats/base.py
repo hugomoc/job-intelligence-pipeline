@@ -40,6 +40,8 @@ class OfficialJobCandidate:
     employer_provenance: dict | None = None
     # The board address was guessed from the company name, not published or known.
     guessed_board: bool = False
+    # J-29: this board is linked from the company's named website (short_company_names.LinkedBoard).
+    linked_board: Any = None
 
 
 class ATSAdapter(Protocol):

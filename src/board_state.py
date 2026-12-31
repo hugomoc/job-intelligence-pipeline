@@ -117,12 +117,14 @@ class BoardCheck:
 
     def _found(self, name, url, job, found, page_company=None) -> BoardAnswer:
         from src.enrich_jobs import scoped_original_identity_key
+        from src.enrichment import workday_names
         from src.enrichment.job_identity import validate_job_identity
         from src.verified_posting_identity import verified_posting_key_from_url
         identity = validate_job_identity(
             original_title=job.get("title"), original_company=job.get("company_name"), resolved_title=found.title,
             resolved_company=found.company or page_company, resolved_posting_key=verified_posting_key_from_url(url),
             trusted_original_posting_key=scoped_original_identity_key(job, url))
+        identity = workday_names.accept_board_data(job, found, identity)     # its legal or internal name (J-03)
         if not identity.accepted:
             return BoardAnswer(UNKNOWN, f"{name} has this posting ID, but for another job or company ({identity.reason})", name)
         if found.closed:

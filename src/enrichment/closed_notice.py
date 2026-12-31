@@ -29,6 +29,7 @@ class PageState:
 
 
 _UNKNOWN = PageState(UNKNOWN)
+GONE = "HTTP 410"                       # ``where`` of a posting that its own site calls gone (J-31)
 
 _JOB = r"(?:job|position|role|posting|listing|vacancy|opening|requisition|opportunity|advert|advertisement)"
 _ENDED = r"(?:closed|expired|filled|removed|deleted|deactivated|unpublished|withdrawn|taken down|taken offline|archived)"
@@ -270,6 +271,26 @@ def redirected_away(requested_url: str | None, final_url: str | None) -> str:
     return "another job" if own and ids and requested[0] == final[0] and not own & ids else ""
 
 
+def one_posting_address(url: str | None) -> bool:
+    """The address names one exact posting by its own number: never a list, a home page or a title alone."""
+    from src.enrichment.company_pages import _LIST_PARAMETERS, _LIST_PATHS, _LIST_WORDS
+    from src.enrichment.employer_careers import is_other_kind_of_page
+    from src.enrichment.named_website import _POSTING_NUMBER
+    from src.verified_posting_identity import is_specific_job_posting_url
+    url = str(url or "")
+    try:
+        if _posting_ids(url):
+            return True
+        folders = [part.casefold() for part in urlsplit(url).path.split("/") if part]
+        names = {name.casefold() for name, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True)}
+        if (not folders or not _LIST_PATHS.isdisjoint(folders) or not _LIST_PARAMETERS.isdisjoint(names)
+                or _LIST_WORDS.search(folders[-1]) or re.fullmatch(r"(?:19|20)\d\d", folders[-1]) or is_other_kind_of_page(url)):
+            return False
+        return is_specific_job_posting_url(url) or any(map(_POSTING_NUMBER.fullmatch, folders))
+    except ValueError:
+        return False
+
+
 # --- The posting's own end date --------------------------------------------------------
 
 def _own_postings(soup: BeautifulSoup, page_url: str) -> list[dict]:
@@ -352,14 +373,20 @@ def page_state(html: str | None, *, requested_url: str | None, final_url: str | 
 
     A refusal, a sign-in page, an error page without a notice and a page that proves nothing
     are all UNKNOWN. A redirect away from the job is only POSSIBLY_CLOSED without a notice.
+    HTTP 410 at one exact posting address is CLOSED for that link, also with an empty page; HTTP 404 is not.
     """
     from src.enrichment.job_description import appears_to_be_block_page
     from src.enrichment.retrieval_policy import classify_blocked_destination, gate_page_kind
 
     status = http_status or 200
     page_url = str(final_url or requested_url or "")
-    if not html or status in (401, 403, 429) or status >= 500 or classify_blocked_destination(page_url):
+    if status in (401, 403, 429) or status >= 500 or classify_blocked_destination(page_url):
         return _UNKNOWN
+    # The site says that this address is gone for good. A 404 can also be an error, so it alone says nothing.
+    gone = PageState(CLOSED, "HTTP 410: the site says that this posting is gone", GONE) if (
+        status == 410 and one_posting_address(page_url) and not redirected_away(requested_url, page_url)) else _UNKNOWN
+    if not html:
+        return gone
     original = BeautifulSoup(html, "html.parser")
     if appears_to_be_block_page(original):
         return _UNKNOWN
@@ -378,7 +405,7 @@ def page_state(html: str | None, *, requested_url: str | None, final_url: str | 
         return PageState(POSSIBLY_CLOSED, f"The link now opens {'a ' if away != 'another job' else ''}{away}"
                          f"{' page' if away != 'another job' else ''}", "redirect")
     if status >= 400:
-        return _UNKNOWN
+        return gone
     now = now or datetime.now(timezone.utc)
     if expired := _expired_on(original, page_url, now):
         return PageState(CLOSED, f"The posting's own end date has passed: {expired}", "end date")
