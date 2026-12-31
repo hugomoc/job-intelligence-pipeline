@@ -32,7 +32,8 @@ _ON_SITE = re.compile(r"\b(?:hybrid|on[ -]?site|in[ -]office)\b", re.IGNORECASE)
 _ON_SITE_ROLE = re.compile(r"\b(?:hybrid|on[ -]?site|in[ -]office) (?:role|position|job|schedule)\b",
                            re.IGNORECASE)
 _STATE_LIST_PREFIX = re.compile(
-    r"^(?:(?:the )?following (?:u\.?s\.? )?(?:states?|locations?(?:\(s\))?|countries)\s*:\s*"
+    r"^(?:(?:one of )?(?:the )?following (?:u\.?s\.? )?(?:states?|locations?(?:\(s\))?|countries)"
+    r"(?: (?:or|and) (?:jurisdictions|territories))?\s*:\s*"
     r"|(?:the )?(?:u\.?s\.? )?state of\s+)", re.IGNORECASE,
 )
 _RESIDENTS = r"(?:residents? of|(?:applicants?|candidates?) (?:residing|based|located) in)"
@@ -41,6 +42,7 @@ _EXCLUDED = re.compile(
     + _RESIDENTS
     + r"|(?:cannot|can't|do not|don't) hire " + _RESIDENTS
     + r"|(?:role|position|job) is open to (?:candidates|applicants) outside(?: of)?"
+    + r"|not eligible (?:for hire|to be hired) in:?"
     + r"|remote\b[^.;\n]{0,90}?\b(?:excluding|except(?: for)?))\s+(?P<scope>.+)$",
     re.IGNORECASE,
 )
@@ -51,7 +53,8 @@ _EXCLUDED_SUBJECT = re.compile(
     re.IGNORECASE,
 )
 _REQUIRED = re.compile(
-    r"(?:(?:^|\b(?:applicants?|candidates?|you|employees?)\s+)"
+    r"(?:^(?:be )?(?:a )?legal residents? of"
+    r"|(?:^|\b(?:applicants?|candidates?|you|employees?)\s+)"
     r"(?:must|are required to) (?:currently )?(?:reside|live) in"
     r"|\b(?:may|can) only be (?:hired|employed) in"
     r"|\bonly (?:hire|hiring) (?:(?:applicants?|candidates?) (?:currently )?(?:based|located|residing) )?in"
@@ -72,7 +75,29 @@ _OPEN_TO = re.compile(
     r"\b(?:open|available) to (?:residents? of|(?:candidates|applicants) (?:based|located|residing) (?:in|within))"
     r"\s+(?P<scope>.+)$", re.IGNORECASE,
 )
-_LOCATION_ONLY = re.compile(r"^(?:remote\s*[-:,]?\s*)?(?P<scope>.+?)\s+only$", re.IGNORECASE)
+_LOCATION_ONLY = re.compile(r"^(?:remote\s*[-:,]?\s*(?:in\s+)?)?(?P<scope>.+?)\s+only$", re.IGNORECASE)
+# J-21: a remote job open in a closed list of states: "Remote opportunities in the following states ONLY:",
+# "Remote only in the following states:". Without "only" a list of states limits nobody.
+_ONLY_STATES = re.compile(
+    r"^(?:[^:]*?\b(?:remote|hir(?:e|es|ing)|candidates?|applicants?|opportunit(?:y|ies)|positions?|roles?)\b"
+    r"[^:]{0,40}?)?\b(?:only in (?:the following|these) (?:u\.?s\.? )?states|in (?:the following|these) "
+    r"(?:u\.?s\.? )?states only)\s*:?\s+(?P<scope>.+)$",
+    re.IGNORECASE,
+)
+# Ochsner: "Individuals who reside in and will work from the following areas are not eligible for remote
+# work position: Colorado, California, ...". It speaks of remote work only.
+_EXCLUDED_REMOTE = re.compile(
+    r"\b(?:individuals|candidates|applicants|those|people) who (?:reside|live) in(?: and (?:will )?work from)?"
+    r" the following (?:areas|states|locations) (?:are|is) not eligible for (?:a |the |this )?remote\b[^:]{0,40}:"
+    r"\s*(?P<scope>.+)$",
+    re.IGNORECASE,
+)
+# "... whether the position you are interested in is remote or on-site": the notice itself does not make
+# the job remote.
+_EITHER = re.compile(r"\bremote or on[ -]?site\b|\bon[ -]?site or remote\b", re.IGNORECASE)
+# A list of states about pay, benefits or offices says nothing about who may be hired.
+_NOT_ABOUT_HIRING = re.compile(
+    r"\b(?:salar(?:y|ies)|pay|compensation|benefits?|offices?|team|tax(?:es)?)\b", re.IGNORECASE)
 _US_WORKPLACE = re.compile(
     r"\b(?i:united states|usa)\b|,\s*(?:" + "|".join(US_REGIONS) + r")\b"
     r"|,\s*(?i:" + "|".join(_STATES) + r")\b",
@@ -87,7 +112,7 @@ _NATIONWIDE = re.compile(
 
 # Every pattern above needs one of these words; most clauses of a description have none.
 _CLAUSE_KEYS = ("resid", "applicant", "candidate", "exclud", "except", "must", "required", "only", "restricted",
-                "limited", "remote", "work from")
+                "limited", "remote", "work from", "eligible")
 
 
 @dataclass(frozen=True)
@@ -143,7 +168,11 @@ def _places(scope):
     declared = _STATE_LIST_PREFIX.match(scope)
     if declared:
         scope = scope[declared.end():]
+    if scope.startswith("(") and scope.endswith(")"):
+        scope = scope[1:-1].strip()     # "(AK, AL, AR, ..., or WY)"
     parts = re.split(r"\s*[,/]\s*(?:(?:and|or)\s+)?|\s+(?:and|or|&)\s+", scope, flags=re.IGNORECASE)
+    if declared and len(parts) < 2 and re.search(r"\b(?:states|locations|countries)\b", declared[0], re.I):
+        return set()                    # "the following states:" and one line: the list goes on below
     states = {part for part in parts if part in US_REGIONS or part.casefold() in _STATES}
     state_context = bool(declared and "state" in declared[0].lower()) or len(states) > 1
     places = set()
@@ -188,8 +217,20 @@ def evaluate_residency(description, location, candidate, *, applicant_locations=
     text = re.sub(r":[ \t]*\n[ \t]*(?=\S)", ": ", text)
     on_site = _ON_SITE.search(location) or _ON_SITE_ROLE.search(text)
     remote = not on_site and (_REMOTE.search(location) or _REMOTE.search(text))
-    confirmed = {}
+    confirmed, by_state = {}, {}
+
+    def decide(status, clause, places=()):
+        confirmed.setdefault(status, clause)
+        if any(place.state for place in places):
+            by_state.setdefault(status, clause)
+
+    def about_hiring(pattern, clause):
+        return None if _NOT_ABOUT_HIRING.search(clause) else pattern.search(clause)
+
     clauses = re.split(r"(?<=[.!?])\s+|[\n;•]+", text)
+    # A limit that speaks of remote work only needs the job itself to be remote, not a notice about it.
+    remote_job = remote and (_REMOTE.search(location) or any(
+        _REMOTE.search(part) and not _EITHER.search(part) and not _EXCLUDED_REMOTE.search(part) for part in clauses))
     for index, clause in enumerate([*clauses, location]):
         is_location = index == len(clauses)
         clause = clause.strip(" \t*•.!?")
@@ -198,15 +239,16 @@ def evaluate_residency(description, location, candidate, *, applicant_locations=
         lowered = clause.casefold()
         if not any(word in lowered for word in _CLAUSE_KEYS):
             continue
-        denied = _EXCLUDED.search(clause) or _EXCLUDED_SUBJECT.search(clause)
+        denied = (_EXCLUDED.search(clause) or _EXCLUDED_SUBJECT.search(clause)
+                  or (remote_job and not is_location and about_hiring(_EXCLUDED_REMOTE, clause)) or None)
         required = _REQUIRED.search(clause)
         if not required and (is_location or (remote and not _ON_SITE.search(clause))):
-            required = _REMOTE_REQUIRED.search(clause) or _LOCATION_ONLY.fullmatch(clause)
+            required = (_REMOTE_REQUIRED.search(clause) or about_hiring(_ONLY_STATES, clause)
+                        or _LOCATION_ONLY.fullmatch(clause))
         if match := denied or required:
             places = _places(match["scope"] or match["place"])
             if places:
-                decision = _outcome(places, candidate, denied is not None)
-                confirmed.setdefault(decision, clause)
+                decide(_outcome(places, candidate, denied is not None), clause, places)
             elif match.re is not _LOCATION_ONLY:
                 confirmed.setdefault(UNKNOWN, clause)
         elif remote and (open_to := _OPEN_TO.search(clause)):
@@ -214,7 +256,7 @@ def evaluate_residency(description, location, candidate, *, applicant_locations=
             # Without restrictive wording it does not exclude other residents.
             places = _places(open_to["scope"])
             decision = _outcome(places, candidate, False)
-            confirmed.setdefault(ELIGIBLE if decision == ELIGIBLE else UNKNOWN, clause)
+            decide(ELIGIBLE if decision == ELIGIBLE else UNKNOWN, clause, places)
         elif (not is_location and remote and _NATIONWIDE.search(clause)
               and not re.search(r"\b(?:not|cannot|can't)\b", clause, re.IGNORECASE)):
             if candidate.country == "US":
@@ -224,9 +266,14 @@ def evaluate_residency(description, location, candidate, *, applicant_locations=
         scopes = [_places(_clean(area)) if area else set() for area in applicant_locations]
         if all(scopes):
             decision = _outcome(set().union(*scopes), candidate, False)
-            confirmed.setdefault(decision, ", ".join(applicant_locations))
+            decide(decision, ", ".join(applicant_locations), set().union(*scopes))
 
     if INELIGIBLE in confirmed and ELIGIBLE in confirmed:
+        # A list of states that shuts out the candidate's state is more precise than "remote in the US"
+        # (J-21: Twilio, "Remote - US" and "not eligible to be hired in CA, ..."). Two lists of states,
+        # or two countries, still conflict.
+        if INELIGIBLE in by_state and ELIGIBLE not in by_state:
+            return ResidencyResult(INELIGIBLE, by_state[INELIGIBLE])
         return ResidencyResult(UNKNOWN, "Conflicting geographic requirements")
     for status in (INELIGIBLE, ELIGIBLE):
         if status in confirmed:
