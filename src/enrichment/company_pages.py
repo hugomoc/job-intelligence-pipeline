@@ -2,8 +2,8 @@
 
 The search often opens the right job on the company's site, reads its full description, and
 rejects the page because its address or structured data does not prove one exact posting. That
-proof stays required for a link. The text alone is used when the page itself shows the same
-job: the site carries the company's name, the full title is the same, the place is confirmed,
+proof stays required for a verified or matched link. The text alone is used when the page itself
+shows the same job: the site carries the company's name, the full title is the same, the place is confirmed,
 the description is full and the job is not closed. Pages already read for the job are checked
 again here; nothing is requested.
 
@@ -375,7 +375,7 @@ def read_page(job):
 
 
 def save_link(connection, record_key, url) -> None:
-    """The page the text came from: shown on the card as not verified, never used as a job link."""
+    """The page the text came from: shown on the card as not verified, never stored as a job link."""
     connection.execute(f"CREATE TABLE IF NOT EXISTS {_LINKS} (record_key VARCHAR PRIMARY KEY, url VARCHAR NOT NULL)")
     connection.execute(f"INSERT OR REPLACE INTO {_LINKS} VALUES (?, ?)", [record_key, url])
 
@@ -431,6 +431,104 @@ def attach_links(connection, jobs) -> None:
             keys[key]["company_page_url"] = url
 
 
+# --- The saved page on the job card (J-35) ------------------------------------------------
+
+_POSTING_FOLDER = re.compile(
+    r"(?:(?:open|current)-?)?(?:job|career|position|posting|opening|opportunit(?:y|ie)|vacanc(?:y|ie)|requisition|role)s?"
+    r"(?:-?(?:details?|descriptions?|postings?|openings?))?")
+_YEAR = r"(?!(?:19|20)\d\d(?!\d))"
+# 133829, R1002442, JR5192: four digits or more, never a year. 74d64c94f: letters and digits mixed.
+_POSTING_CODE = re.compile(
+    rf"(?:[a-z]{{1,4}})?{_YEAR}\d{{4,}}|(?=(?:[a-z]*\d){{3}})(?=[a-z0-9]*\d[a-z])(?=[a-z0-9]*[a-z]\d)[a-z0-9]{{8,}}")
+# A form, a sign-in or a registration when it follows the posting. Before it, such a word is a site's name.
+_FORM_FOLDERS = frozenset({
+    "apply", "applynow", "applymanually", "application", "applicationform", "jobapplication", "form", "login", "logon",
+    "signin", "signon", "sso", "register", "registration", "signup", "createaccount"})
+
+
+def _posting_at(job, url) -> int | None:
+    """Which folder of the address names one posting, -1 for its job number parameter, or None.
+
+    A posting number or code, or this job's title inside a posting folder: Rapid7 has no number in
+    /jobs/senior-analytics-engineer-boston-ma-united-states. /jobs/top-10 and /jobs/benefits-2026 have neither.
+    """
+    from src.verified_posting_identity import JOB_ID_QUERY_PARAMETERS
+    parts, folders = urlsplit(url), _folders(url)
+    if any(name.casefold() in JOB_ID_QUERY_PARAMETERS and re.search(r"\d", value) for name, value in parse_qsl(parts.query)):
+        return -1
+    about_jobs = any(map(_POSTING_FOLDER.fullmatch, [*(parts.hostname or "").split("."), *folders]))
+    for index, folder in enumerate(folders):
+        in_posting_folder = index > 0 and _POSTING_FOLDER.fullmatch(folders[index - 1])
+        if (about_jobs and any(map(_POSTING_CODE.fullmatch, re.split(r"[^a-z0-9]+", folder)))
+                or in_posting_folder and (re.fullmatch(r"\d{1,3}", folder) or _is_title(job, folder))):
+            return index
+    return None
+
+
+def _folders(url) -> list[str]:
+    return [unquote(part).partition(";")[0].casefold() for part in urlsplit(url).path.split("/") if part]
+
+
+def _is_title(job, folder) -> bool:
+    """The folder is this job's title, with or without its own place ("boston-ma")."""
+    from src.enrichment.job_identity import US_REGIONS
+    place = _anchor(alert_place(job))
+    states = place[1] if place else ()
+    return same_title_main_words(job.get("title"), re.sub(r"[-_+]+", " ", folder),
+                                 (job.get("location"), *states, *(US_REGIONS.get(state) for state in states)))
+
+
+def _route_or_form(job, url) -> bool:
+    """A client-side route (#/ or #!/), or a form, sign-in or registration folder after the posting."""
+    from src.verified_posting_identity import route_fragment
+    at = _posting_at(job, url)
+    return bool(route_fragment(url)) or at is not None and any(
+        re.sub(r"[^a-z0-9]", "", folder) in _FORM_FOLDERS for folder in _folders(url)[at + 1:])
+
+
+def _refused(job, url) -> bool:
+    """R-01 for the saved page, in the button and the note: also when its address is a sign-in, membership
+    or form page, or any record saw it open one."""
+    from src.enrichment.retrieval_policy import unsafe_recovered_link
+    return bool(unsafe_recovered_link(job, "company_page_url")) or _route_or_form(job, url)
+
+
+def _one_posting(job, url) -> bool:
+    """The address names one posting, and no search or list of jobs."""
+    at, folders = _posting_at(job, url), _folders(url)
+    names = {name.casefold() for name, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True)}
+    return (at is not None and _LIST_PATHS.isdisjoint(folders) and _LIST_PARAMETERS.isdisjoint(names)
+            and not (at >= 0 and _LIST_WORDS.search(folders[-1])))
+
+
+def posting_for_button(job) -> str | None:
+    """The saved page when the card's button may open it, as it was saved, else None (J-35).
+
+    The page passed the title, place, requisition, closed and company checks when it was saved; they are
+    not repeated. Here it must be on the company's own site: ``copy_other`` only says which step read the
+    page, so there the address must carry the company's full name, as for J-04. The caller decides with
+    the job's own alert link still in place, because that link may be this very page.
+    """
+    from src.enrichment.other_copies import OTHER_SITE
+    source, url = job.get("description_source"), str(job.get("company_page_url") or "")
+    if source not in (COMPANY_SITE, OTHER_SITE) or not _site_name(url):
+        return None
+    if source == OTHER_SITE and site_match(job.get("company_name"), url) != "full":
+        return None
+    return url if _one_posting(job, url) and not _refused(job, url) else None
+
+
+def alert_opens_posting(job, page) -> bool:
+    """The alert link already is one posting on the employer's own site: it stays the button."""
+    url = str(job.get("apply_url") or "").strip()
+    try:
+        host = urlsplit(url).hostname
+        own = bool(host) and (host == urlsplit(page).hostname or site_match(job.get("company_name"), url) == "full")
+        return own and _one_posting(job, url) and not _route_or_form(job, url)
+    except ValueError:
+        return False
+
+
 def card_note(job) -> str | None:
     from src.enrichment.other_copies import OTHER_SITE, is_other_site
     source = job.get("description_source")
@@ -438,6 +536,7 @@ def card_note(job) -> str | None:
         return None
     url = str(job.get("company_page_url") or "")
     note = "Description from " + ("the company site" if source == COMPANY_SITE else "another site")
-    if not (_site_name(url) if source == COMPANY_SITE else is_other_site(url)) or re.search(r"[\s<>()\[\]]", url):
+    if (not (_site_name(url) if source == COMPANY_SITE else is_other_site(url)) or re.search(r"[\s<>()\[\]]", url)
+            or _refused(job, url)):
         return note
     return f"{note}: [open page]({url}) (not verified)"
