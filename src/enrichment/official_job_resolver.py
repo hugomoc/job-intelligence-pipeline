@@ -333,6 +333,9 @@ class OfficialJobResolutionResult:
     # J-22: the posting is on the company website that JobRight's page names. At most matched; the
     # save guard checks the fetched page against this website again.
     named_website: str | None = None
+    # J-29: the job board of the posting, linked from that website (short_company_names.LinkedBoard).
+    # The save guard needs it to accept a shorter company name, and checks it against the fetched page.
+    linked_board: object | None = None
 
 
 def now_utc() -> datetime:
@@ -1202,8 +1205,10 @@ def _validate_candidate_result(
         **identity_proof,
     )
     # J-03: a Workday posting that states a legal or internal name of the alert's company.
-    from src.enrichment import workday_names
+    # J-29: a shorter company name, on the board that the company's named website links to.
+    from src.enrichment import short_company_names, workday_names
     validation = workday_names.accept(job, result, validation)
+    validation = short_company_names.accept(job, result, validation, candidate.linked_board)
     from src import run_journal_steps
     run_journal_steps.note_validation(validation)          # reporting only (J-07)
     if diagnostic is not None:
@@ -1248,9 +1253,9 @@ def _validate_candidate_result(
         return None
 
     company = job.get("company_name")
-    # J-03 gives a match only: verification needs the company check that this posting did not pass,
-    # even when the employer's own site links to the Workday account (chain or registry).
-    matched_only = validation.reason == workday_names.ACCEPTED
+    # J-03 and J-29 give a match only: verification needs the company check that this posting did not
+    # pass, even when the employer's own site links to the account (chain or registry).
+    matched_only = validation.reason in (workday_names.ACCEPTED, short_company_names.ACCEPTED)
     verified = VerifiedOfficialJob(
         candidate=candidate,
         result=result,
@@ -1290,11 +1295,12 @@ def official_verification_eligible(candidate: OfficialJobCandidate, result: JobD
 def ownership_unverified_company_reason(job: dict, candidate: OfficialJobCandidate,
                                         result: JobDescriptionResult) -> str:
     """Why an ownership-unverified ATS posting fails the company rule ('' if it passes/applies not)."""
-    from src.enrichment import workday_names
+    from src.enrichment import short_company_names, workday_names
     from src.verified_posting_identity import ATS_COMPANY_EVIDENCE_SOURCES, ats_company_agrees
     if (official_verification_eligible(candidate, result, job.get("company_name"))
             or ats_company_agrees(job.get("company_name"), result, snapshot_aliases(job))
-            or workday_names.agrees(job, result)):
+            or workday_names.agrees(job, result)
+            or short_company_names.agrees(job, result, candidate.linked_board)):
         return ""
     if not result.resolved_company or result.resolved_company_source not in ATS_COMPANY_EVIDENCE_SOURCES:
         return "ownership unverified: ATS-reported company evidence missing"

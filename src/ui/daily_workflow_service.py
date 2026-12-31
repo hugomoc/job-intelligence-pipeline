@@ -804,6 +804,12 @@ def run_unscored_job_backlog(
                                            cap=cap if limit_mode == "all_unscored" else None,
                                            remaining_keys=remaining_keys, far_jobs=far_jobs,
                                            title_gap_jobs=title_gap_jobs)
+        try:
+            if run_journal.current() is not None:
+                from src.repositories import recommendation_repository
+                run_journal_steps.residency_closed(recommendation_repository.load_residency_closed_jobs())
+        except Exception as error:  # Reporting only (J-32).
+            print(f"Residency list unavailable: {type(error).__name__}")
         if far is not None:
             outcome_lines += (f"Not scored because they are far from home: {far}",)
             if (summary_file := getattr(enrichment_summary, "run_summary", None)) is not None:

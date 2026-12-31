@@ -161,6 +161,19 @@ def _leads(job, client, website, deadline) -> dict:
     return {}
 
 
+def _linked_board(website, lead):
+    from src.enrichment.short_company_names import LinkedBoard
+    return LinkedBoard(website, lead["published_on"], lead["provider"], lead["tenant"], lead["region"])
+
+
+def _refused_for_a_shorter_name(job, key) -> bool:
+    """A posting of this board was read earlier in the run and refused, and it states a shorter company name."""
+    from src.enrichment.company_pages import leading_name
+    return any(not entry.get("accepted") and _board(entry.get("url")) == key
+               and leading_name(job.get("company_name"), entry.get("resolved_company"))
+               for entry in job.get("candidate_validation_trace") or ())
+
+
 def matched_posting(job, client, website, *, deadline):
     """The job's posting on a job site that the website's careers page uses, matched at most, else None."""
     from src import run_journal_steps
@@ -178,8 +191,11 @@ def matched_posting(job, client, website, *, deadline):
             leads = _leads(job, client, website, deadline)
         known = job.setdefault("untrusted_ats_leads", [])
         read = {(lead["provider"], lead["tenant"], lead["region"]) for lead in known if lead.get("pursued")}
+        # A board that the usual careers search had found and refused only for its shorter company name is
+        # asked again: the website that JobRight names is what can accept that name (J-29).
+        again = {key for key in read & set(leads) if _refused_for_a_shorter_name(job, key)}
         new = [lead for key, lead in leads.items() if key not in read]
-        if not new:
+        if not new and not again:
             return None
         trace, named = job["employer_discovery_trace"], {*read, *leads}
         with run_journal_steps.step(run_journal_steps.ATS):
@@ -189,7 +205,8 @@ def matched_posting(job, client, website, *, deadline):
                     ":".join(filter(None, key)) for key in named), detail="several ATS tenants published; none pursued"))
                 return None
             known.extend(new)              # published by the company's page, so its board is not a guess
-            candidates = [posting for lead in new
+            candidates = [replace(posting, linked_board=_linked_board(website, lead))
+                          for key, lead in leads.items() if key not in read or key in again
                           for posting in _untrusted_tenant_candidates(job, client, lead, trace, deadline)]
             if not candidates:
                 return None
@@ -201,8 +218,10 @@ def matched_posting(job, client, website, *, deadline):
     if found.status not in (OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED) or found.description_result is None or (
             found.description_result.page_state in ("CLOSED", "POSSIBLY_CLOSED")):
         return None                        # a closed posting is never what the card opens for an open alert
+    linked = leads.get(_board(found.description_result.final_url or ""))
     # JobRight's data led here, so whatever else is known, this link is matched at most.
-    return replace(found, status=OFFICIAL_MATCHED_UNVERIFIED, official_job_url=None, employer_provenance=None,
+    return replace(found, linked_board=linked and _linked_board(website, linked),
+                   status=OFFICIAL_MATCHED_UNVERIFIED, official_job_url=None, employer_provenance=None,
                    ownership_attestation=None, ownership_record_key=None, official_url_validation_reason=(
                        f"{found.official_url_validation_reason}; found through the careers page of the website that "
                        "JobRight names"))

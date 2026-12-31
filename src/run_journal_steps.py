@@ -799,6 +799,25 @@ def scoring_finished(summary, limit_lines, *, remaining, far, eligible, cap, rem
     rj.guarded(write)
 
 
+def residency_closed(jobs) -> None:
+    """Each New job that the posting's own words close to where the user lives, with that sentence (J-32).
+
+    Only lines: the job's results in this run, and a score it already has, stay as they are."""
+    def write():
+        journal = rj.current()
+        if journal is None:
+            return
+        for job in jobs:
+            text = f"INELIGIBLE: the posting is closed to where you live. It says: \u201c{job['residency_evidence']}\u201d"
+            if str(job.get("record_key")) in journal.steps["11-ai-scoring"].results:
+                journal.line("11-ai-scoring", text, job=job)
+            else:
+                journal.result("11-ai-scoring", job, rj.SKIPPED, text)
+        rj.step_note(f"New jobs that are closed to where you live by the posting's own words: {len(jobs)}.",
+                     step="11-ai-scoring")
+    rj.guarded(write)
+
+
 def final_counts() -> None:
     """At the end of the run: copies joined late, and the unique postings among the jobs read from emails."""
     def write():
@@ -1061,7 +1080,7 @@ def _site(url) -> tuple[str | None, str]:
 
 
 def _company_rule(job, result, validation) -> str:
-    from src.enrichment import workday_names
+    from src.enrichment import short_company_names, workday_names
     from src.enrichment.job_identity import COMPANY_MATCH_THRESHOLD, normalize_company_name
     from src.enrichment.official_job_resolver import snapshot_aliases
     if validation is None:
@@ -1070,6 +1089,8 @@ def _company_rule(job, result, validation) -> str:
     similarity = validation.company_similarity
     if validation.reason == workday_names.ACCEPTED:
         return "Workday legal-name rule (J-03)"
+    if validation.reason == short_company_names.ACCEPTED:
+        return "shorter name, on the job board that the company's website links to (J-29)"
     if not stated:
         return "rejected (the page states no company)"
     if normalize_company_name(stated) == normalize_company_name(job.get("company_name")):

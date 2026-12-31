@@ -238,15 +238,17 @@ def validate_description_update(job, update, official_resolution, identity_valid
     if description_update_covered(update, official_resolution):
         return bool(requested_trusted
                     and verified_official_description(official_resolution, identity_validation))
-    if is_ats_hosted_posting(update.final_url) and not registry_company_agrees(job, update):
+    from src.enrichment import short_company_names, workday_names
+    linked = getattr(official_resolution, "linked_board", None)      # J-29, checked again on this page
+    if is_ats_hosted_posting(update.final_url) and not (
+            registry_company_agrees(job, update) or short_company_names.agrees(job, update, linked)):
         # Every unverified recovery path (direct ATS source, embedded
         # destination, aggregator/known-candidate redirect, search) must carry
         # the ATS-reported company in exact agreement before a description is kept.
         raise ValueError("An ownership-unverified ATS description requires exact agreement "
                          "with the ATS-reported company")
-    from src.enrichment import workday_names
-    if update.status == "enriched" and not workday_names.accept(
-            job, update, validate_enrichment_identity(job, update)).accepted:
+    if update.status == "enriched" and not short_company_names.accept(job, update, workday_names.accept(
+            job, update, validate_enrichment_identity(job, update)), linked).accepted:
         raise ValueError("A description that is not covered by a verification requires its own "
                          "accepted identity")
     return False
@@ -3282,7 +3284,8 @@ def _validate_matched_posting_for_save(
     if (not is_ats_hosted_posting(url) or not supported_specific_posting_key(url)
             or not fetched_posting_scope_valid(url, fetched, None)):
         raise ValueError("A matched posting requires a specific ATS-hosted posting URL")
-    if not registry_company_agrees(job, fetched):
+    from src.enrichment import short_company_names
+    if not registry_company_agrees(job, fetched) and not short_company_names.agrees(job, fetched, resolution.linked_board):
         raise ValueError("A matched posting requires exact agreement with the ATS-reported company")
     # Geography alone never establishes a match, but an explicit conflict with the
     # original, or contradictory evidence in the fetched posting itself, prevents one.

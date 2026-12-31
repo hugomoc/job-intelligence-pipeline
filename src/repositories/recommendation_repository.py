@@ -3534,6 +3534,44 @@ def load_candidate_jobs(
     return _in_location_order(_without_far_jobs(chosen, locations, skipped), locations)[:limit]
 
 
+def load_residency_closed_jobs() -> list[dict[str, Any]]:
+    """New jobs that the residency rules close, each with the sentence that decided it (J-32).
+
+    For the run log only: the queues and the Jobs page read the same rule themselves. A job with a saved score is
+    here too, because the queue never looks at it again, and so is one that the Jobs page closes by a description
+    that is not scored. Closed jobs, and jobs that a title or board-search filter leaves out, are not.
+    """
+    from src import closed_jobs
+    from src.ats_search import store as board_search
+    from src.description_attachment import register_attachment_function
+    candidate_residency = configured_residency()
+    with get_connection() as connection:
+        register_automatic_status_filter(connection)
+        register_attachment_function(connection)
+        attempts = _has_enrichment_attempts(connection)
+        rejected = ("e.status = 'resolution_rejected' AND NOT description_attachment_active(r.record_key)" if attempts
+                    else "false")
+        cursor = connection.execute(f"""
+            SELECT r.record_key, r.title, r.title_classification, r.company_name, r.location, r.source, r.apply_url,
+                   CASE WHEN {rejected} THEN NULL ELSE r.description END AS description
+            FROM raw_jobs r {"LEFT JOIN job_enrichment_attempts e USING(record_key)" if attempts else ""}
+            WHERE automatic_status_is_new(r.record_key) AND coalesce(r.title_classification, '') <> '{FILTERED_OUT}'
+              AND lower(coalesce(r.source, '')) NOT IN ({EXCLUDED_JOB_SOURCES_SQL})
+            ORDER BY r.company_name, r.title, r.record_key""")
+        columns = [description[0] for description in cursor.description]
+        jobs = [dict(zip(columns, row)) for row in cursor.fetchall()]
+        left_out = closed_jobs.closed_records(connection) | board_search.hidden_records(connection)
+    found = []
+    for job in jobs:
+        if job["record_key"] in left_out or _outside_target_title(job):
+            continue
+        residency = job_residency(job, candidate_residency)
+        if residency.status == INELIGIBLE:
+            job.pop("description")
+            found.append(dict(job, residency_evidence=residency.evidence))
+    return found
+
+
 def count_cached_canonical_scores(
     resume_hash: str,
     model_name: str | None,

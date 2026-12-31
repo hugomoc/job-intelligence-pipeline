@@ -178,7 +178,7 @@ def check_job(job, client, config=None, now=None):
     if code in (401,403,429) or code>=500:
         return result('UNKNOWN','Blocked or temporary HTTP failure',http_status=code,final_url=final,error_category='blocked' if code in (401,403,429) else 'network')
     from src.posting_association import association_scope
-    from src.enrichment.closed_notice import CLOSED, POSSIBLY_CLOSED, page_state, redirected_away
+    from src.enrichment.closed_notice import CLOSED, GONE, POSSIBLY_CLOSED, page_state, redirected_away
     page = page_state(response.text, requested_url=url, final_url=final, http_status=code, job_title=job.get('title'), now=now)
     origin_scope = association_scope(job)
     if not _same_activity_posting(url, origin_scope, final):
@@ -196,6 +196,9 @@ def check_job(job, client, config=None, now=None):
     for tag in visible(['script','style','nav','footer']): tag.decompose()
     text=visible.get_text(' ',strip=True).casefold()
     if any(p in text for p in BLOCK_PAGE_PHRASES): return result('UNKNOWN','Bot challenge',http_status=code,final_url=final,error_category='blocked')
+    if page.state == CLOSED and page.where == GONE:     # HTTP 410 speaks about the address, whatever the page shows
+        return result('INACTIVE', 'The exact posting address answers HTTP 410 (gone)', http_status=code, final_url=final,
+                      evidence_source='fetched_posting_closed_state', page_state=CLOSED, closed_notice=page.notice)
     parsed=extract_job_description_from_html(requested_url=url,final_url=final,http_status=code,html_text=response.text)
     from src.verified_posting_identity import fetched_posting_scope_valid
     from src.enrichment.employer_careers import remember_verified_careers
