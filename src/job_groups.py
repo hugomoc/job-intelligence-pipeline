@@ -35,7 +35,7 @@ ARCHIVE_AFTER = timedelta(days=45)
 _HANDLED_SQL = "('applied', 'removed')"
 _ACTION_ORDER = "coalesce(status = 'applied', false) DESC, updated_at DESC NULLS LAST, record_key"   # Applied wins
 _REFRESH = threading.Lock()
-RULES = "2026-12-29 same company page"      # change it with the matching rules: stored groups are then rebuilt once
+RULES = "2026-12-31 hybrid and remote"         # change it with the matching rules: stored groups are then rebuilt once
 PAGES = "company_page_links"            # src/enrichment/company_pages.py; made with its first page
 _CARD = "card:"       # a record taken out of its P11 group, as its own unit
 
