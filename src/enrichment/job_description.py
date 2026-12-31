@@ -133,6 +133,9 @@ class JobDescriptionResult:
     # Ashby only: the places with the work type its page states. Saved and shown instead of
     # ``resolved_location``, which still decides which alerts the posting matches (J-21).
     stated_location: str | None = None
+    # JobRight's own page only: the company's website in its JobPosting data (named_website). It says
+    # which site belongs to the company; never ownership evidence for a verified link (J-22).
+    named_company_websites: tuple[str, ...] = ()
 
 
 def location_to_save(found) -> str | None:
@@ -506,17 +509,8 @@ def _company_key(value: str | None) -> str:
     return normalize_company_name(value or "")
 
 
-def extract_json_ld_job_metadata(
-    soup: BeautifulSoup,
-    page_url: str | None = None,
-) -> dict[str, str | None]:
-    """Metadata of the exact posting's JobPosting node.
-
-    A node whose ``url`` is this page is the posting's own node. Without such a
-    node the first JobPosting is used as before, but when several JobPosting
-    nodes report different hiring organizations the company is ambiguous and
-    is flagged as conflicting rather than taken from an arbitrary node.
-    """
+def job_posting_nodes(soup: BeautifulSoup) -> list[dict]:
+    """Every JobPosting node of the page's structured data, in document order."""
     nodes = []
     scripts = soup.find_all(
         "script",
@@ -542,7 +536,21 @@ def extract_json_ld_job_metadata(
             continue
 
         nodes.extend(node for node in walk_json(payload) if is_job_posting_type(node.get("@type")))
+    return nodes
 
+
+def extract_json_ld_job_metadata(
+    soup: BeautifulSoup,
+    page_url: str | None = None,
+) -> dict[str, str | None]:
+    """Metadata of the exact posting's JobPosting node.
+
+    A node whose ``url`` is this page is the posting's own node. Without such a
+    node the first JobPosting is used as before, but when several JobPosting
+    nodes report different hiring organizations the company is ambiguous and
+    is flagged as conflicting rather than taken from an arbitrary node.
+    """
+    nodes = job_posting_nodes(soup)
     if not nodes:
         return {}
     bound = [node for node in nodes if _same_page(node.get("url"), page_url)]
@@ -895,6 +903,7 @@ def _extract_job_description(requested_url, final_url, http_status, html_text, e
                          for k in ('title', 'company', 'location', 'job_id')})
     canonical = soup.find('link', rel='canonical', href=True)
     canonical_url = urljoin(page_url, canonical['href']) if canonical else None
+    from src.enrichment.named_website import websites_named_by
 
     if appears_to_be_block_page(soup):
         return JobDescriptionResult(
@@ -1033,6 +1042,7 @@ def _extract_job_description(requested_url, final_url, http_status, html_text, e
         stated_location=metadata.get("stated_location"),
         resolved_employer_website=breezy.get('employer_public_url') or hosted_employer_website(
             soup, final_url or requested_url),
+        named_company_websites=websites_named_by(soup, page_url),
     )
 
 
