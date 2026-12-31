@@ -187,6 +187,10 @@ _MODE_NOTE = re.compile(r"\((?:[^()]*\b(?:remote|hybrid|on[- ]?site|in[- ]office
                         r"|\+\s*\d+(?:\s+more)?|\b(?:in office|on[- ]?site|hybrid|remote(?: only)?|within the us)\b")
 _TITLE_REMOTE = re.compile(r"\b(?:remote|work from home|wfh)\b(?!\s+(?:sens|monitor|access|support|desktop|site|operat|infra|system))", re.I)
 _OFFICE = re.compile(r"\b(?:hybrid|on[- ]?site|in[- ]office)\b", re.I)
+# Work types offered as choices ("Hybrid and Remote", "On-site/Remote"). Without and, or, a slash
+# or a comma between them, "hybrid remote" is one work type: hybrid.
+_WORK_TYPE = r"(?:hybrid[ -]+remote|remote[ -]+hybrid|hybrid|on[- ]?site|in[- ]office|(?:(?:fully|100\s*%)\s+)?remote)\b"
+_CHOICE = re.compile(rf"\b{_WORK_TYPE}(?:\s*(?:[,/&]|\band\b|\bor\b)(?:[\s/]*\b(?:and|or)\b)*\s*{_WORK_TYPE})+")
 _AREA = re.compile(r"^greater\s+|\s+(?:metropolitan|metro)?\s*area$|\s+metropolitan$")
 
 
@@ -206,15 +210,26 @@ class Place:
         return bool(self.countries) and not self.options
 
 
+def _offers_both(choice: re.Match) -> bool:
+    """Remote is one of the choices, and hybrid or on-site is another."""
+    kinds = {bool(_OFFICE.search(words)) for words in re.findall(_WORK_TYPE, choice[0])}
+    return len(kinds) == 2
+
+
 @lru_cache(maxsize=32768)
 def place(location: str | None, title: str | None = None) -> Place:
     """City, state, country and work arrangement; the title may also say remote or hybrid."""
     text, title = normalize_label(unescape(location or "")), unescape(title or "")
     known = text not in _UNKNOWN
-    office = bool(known and _OFFICE.search(text))
-    remote = known and "remote" in text and not office
+    both = any(map(_offers_both, _CHOICE.finditer(text)))
+    if both:
+        # One word instead of the choice, so "and" or "or" is never read as a city or as Oregon.
+        text = _CHOICE.sub(lambda choice: "hybrid" if _offers_both(choice) else choice[0], text)
+    office = bool(known and not both and _OFFICE.search(text))
+    remote = known and "remote" in text and not office and not both
     if not (office or remote):
-        # The title fills in what the location leaves out. One offering both says nothing.
+        # The title fills in what the location leaves out. One offering both says nothing,
+        # and neither does a location offering both (user decision, December 31, 2026).
         office, remote = bool(_OFFICE.search(title)), bool(_TITLE_REMOTE.search(title))
         if office and remote:
             office = remote = False
@@ -659,8 +674,9 @@ class Matcher:
         if posting.group not in self._office:
             self._office[posting.group] = any(
                 copy.place.office or _OFFICE.search(unescape(copy.observation.title or ""))
+                or _OFFICE.search(normalize_label(copy.observation.location))
                 or any(_OFFICE.search(match[1]) for match in _MODE_DECLARATION.finditer(copy.observation.description or ""))
-                for copy in posting.copies) or any(place(location).office for location in posting.facts.locations)
+                for copy in posting.copies) or any(_OFFICE.search(normalize_label(location)) for location in posting.facts.locations)
         return self._office[posting.group]
 
     @staticmethod
