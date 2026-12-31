@@ -282,6 +282,11 @@ def record_untrusted_ats_leads(job, pages):
                               detail='organization metadata missing; untrusted discovery lead, not ownership evidence'))
 
 
+def too_many_or_conflicting(tenants):
+    """The same name in two Greenhouse regions, or many tenants, says nothing about the employer."""
+    return len(tenants) > MAX_UNTRUSTED_TENANTS or len({key[:2] for key in tenants}) < len(tenants)
+
+
 def untrusted_ats_candidates(job, client, *, deadline=None):
     """Bounded pursuit of the recorded untrusted leads: one request for each tenant.
 
@@ -297,8 +302,7 @@ def untrusted_ats_candidates(job, client, *, deadline=None):
     for lead in leads:
         lead['pursued'] = True
     tenants = {(lead['provider'], lead['tenant'], lead['region']) for lead in job['untrusted_ats_leads']}
-    # The same name in two Greenhouse regions, or many tenants, says nothing about the employer.
-    if len(tenants) > MAX_UNTRUSTED_TENANTS or len({key[:2] for key in tenants}) < len(tenants):
+    if too_many_or_conflicting(tenants):
         trace.append(dict(reason=UNTRUSTED_ATS_LEADS_CONFLICTING,
                           tenants=sorted(':'.join(filter(None, key)) for key in tenants),
                           detail='several ATS tenants published; none pursued'))
@@ -926,6 +930,11 @@ def discover_employer_candidates(job, client, *, deadline=None, corporate_leads=
                         urlsplit(final_root).hostname or '').casefold()
                     record_untrusted_ats_leads(job, [(response.text, final_root)] + (
                         [(page.text, str(page.url))] if same_host_page else []))
+                    if root_source == 'search_lead':
+                        # J-09: a board inside the company's own careers page. Only search supplies
+                        # careers pages; the other roots are home pages, which are never used for this.
+                        from src.enrichment import embedded_boards
+                        embedded_boards.record(job, [(response.text, final_root)])
                 if failure:
                     # Capture revalidation at the probe, before a later request
                     # or batch save can reorder this observation.
