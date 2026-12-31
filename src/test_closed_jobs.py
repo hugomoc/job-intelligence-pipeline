@@ -521,15 +521,15 @@ def test_recommended_new_jobs_are_rechecked_once_in_24_hours(db):  # noqa: F811
     assert run_recheck(["a"], {}, NOW + timedelta(hours=60))[1] == []       # closed: no longer rechecked
 
 
-def test_at_most_25_jobs_are_checked_per_run_and_the_rest_come_next(db):  # noqa: F811
+def test_every_job_is_checked_in_one_run_and_none_again_the_same_day(db):  # noqa: F811
     urls = {copy_of(f"job{i:02}", title=f"Data Engineer {name}", text=f"text {i}"): "open.html"
             for i, name in enumerate("Alpha Bravo Coral Delta Ember Flint Grove Haven Ivory Jade Karma Lotus Maple Noble Ocean Pearl "
                                      "Quartz River Stone Tiger Umber Velvet Willow Xenon Yellow Zephyr Amber Birch Cedar Dune".split())}
     keys = [url.rsplit("/", 1)[1] for url in urls]
     first, one = run_recheck(keys, urls)
     second, two = run_recheck(keys, urls, NOW + timedelta(minutes=5))
-    assert first["job_site_checks"] == 25 and first["deferred"] == 5 and second["job_site_checks"] == 5
-    assert set(one) | set(two) == set(urls) and not set(one) & set(two)
+    assert first["job_site_checks"] == 30 and first["deferred"] == 0 and set(one) == set(urls)      # no limit (J-24)
+    assert second["job_site_checks"] == 0 and two == []
 
 
 def test_applied_and_removed_jobs_are_not_rechecked(db):  # noqa: F811
