@@ -126,7 +126,7 @@ class RunSummary:
         return self.data
 
     def add_far_from_home(self, step, count) -> None:
-        """How many jobs one step left out because the user will not relocate. ``step``: a key of FAR_STEPS."""
+        """How many jobs one step left out because the user will not move there. ``step``: a key of FAR_STEPS."""
         self.data.setdefault("far_from_home", {})[step] = count
         self.save()
 

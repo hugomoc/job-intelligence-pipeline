@@ -190,11 +190,12 @@ def _assessment_lines(journal: rj.Journal) -> list[str]:
 
 
 def _far_lines(journal: rj.Journal) -> list[str]:
+    from src.work_location import outside_accepted
     if not any(journal.far.values()):
         return ["Left out because they are far from home: none in this run."]
     parts = "; ".join(f"{name} {len(journal.far[name])}" for name, _ in rj.FAR_STEPS)
     different = len({journal.group_of.get(key, key) for jobs in journal.far.values() for key in jobs})
-    return [f"Left out because they are far from home (you will not relocate): {parts}. These are separate counts: "
+    return [f"Left out because they are far from home{outside_accepted()}: {parts}. These are separate counts: "
             f"one job can be in several, so they are never added up; different jobs: {different}."]
 
 

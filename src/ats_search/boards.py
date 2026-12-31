@@ -161,6 +161,7 @@ def _without_locale(path):
 def _from_page(reader: Reader, listing: Listing, url: str | None = None) -> Listing:
     """The posting's own JobPosting data and text."""
     from src.enrichment.closed_notice import CLOSED
+    from src.enrichment.job_description import location_to_save
     result, _ = reader.page(listing.site, url or listing.url)
     if result.page_state == CLOSED:
         return replace(listing, closed=True)
@@ -168,7 +169,7 @@ def _from_page(reader: Reader, listing: Listing, url: str | None = None) -> List
         "jobposting_json_ld", "breezy_embedded_position") and not result.company_evidence_conflict else ""
     return replace(listing, title=_line(result.resolved_title) or listing.title,
                    company=_company(company) or listing.company,
-                   location=_line(result.resolved_location) or listing.location,
+                   location=_line(location_to_save(result)) or listing.location,
                    description=result.description if result.status == "enriched" else listing.description)
 
 
@@ -236,7 +237,9 @@ def _greenhouse_json(reader, tenant, path=""):
 
 def _greenhouse_list(reader, board, roles):
     payload = _dict(_greenhouse_json(reader, board.tenant, "/jobs?content=true"))
-    return [_greenhouse_job(board.tenant, item) for item in _dicts(payload.get("jobs")) if item.get("id")], True
+    items, total = _dicts(payload.get("jobs")), _dict(payload.get("meta")).get("total")
+    return ([_greenhouse_job(board.tenant, item) for item in items if item.get("id")],
+            not isinstance(total, int) or len(items) >= total)
 
 
 def _greenhouse_read(reader, listing):
@@ -312,7 +315,10 @@ def _ashby_list(reader, board, roles):
     payload = _dict(reader.json("ashby", f"https://api.ashbyhq.com/posting-api/job-board/{quote(board.tenant)}"))
     jobs = []
     for item in _dicts(payload.get("jobs")):
-        if not item.get("id") or item.get("isListed") is False:
+        if not item.get("id"):
+            continue
+        if item.get("isListed") is False:
+            reader.unlisted.add(Listing("ashby", board.tenant, str(item["id"]), "").key)
             continue
         other = item.get("secondaryLocations") if isinstance(item.get("secondaryLocations"), list) else []
         where = "; ".join(filter(None, [_line(item.get("location")), *(_line(_dict(place).get("location")) for place in other)]))

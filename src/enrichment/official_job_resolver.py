@@ -329,6 +329,10 @@ class OfficialJobResolutionResult:
     # because the careers posting above it had none that is complete. It never
     # replaces this resolution's link, identity or ownership evidence.
     ats_continuation: OfficialJobResolutionResult | None = None
+    stated_location: str | None = None      # as in JobDescriptionResult: saved instead of resolved_location
+    # J-22: the posting is on the company website that JobRight's page names. At most matched; the
+    # save guard checks the fetched page against this website again.
+    named_website: str | None = None
 
 
 def now_utc() -> datetime:
@@ -1229,7 +1233,9 @@ def _validate_candidate_result(
         if saved_location and saved_location != result.resolved_location:
             # The posting is abroad for an alert of only "Remote": keep its real place and countries.
             from dataclasses import replace as _replace
-            result = _replace(result, resolved_location=saved_location)
+            _, separator, countries = saved_location.partition(" (countries: ")
+            result = _replace(result, resolved_location=saved_location, stated_location=(
+                result.stated_location and result.stated_location + separator + countries))
 
     # Posting identity is not employer ownership. An ATS-hosted posting whose
     # tenant ownership is not attested needs exact agreement with the company
@@ -1371,6 +1377,7 @@ def choose_verified_candidate(
                 resolved_title=best.result.resolved_title,
                 resolved_company=best.result.resolved_company,
                 resolved_location=best.result.resolved_location,
+                stated_location=best.result.stated_location,
             )
 
     if not best.official_eligible:
@@ -1388,6 +1395,7 @@ def choose_verified_candidate(
             resolved_title=best.result.resolved_title,
             resolved_company=best.result.resolved_company,
             resolved_location=best.result.resolved_location,
+            stated_location=best.result.stated_location,
             description_result=best.result,
             identity_validation=best.validation,
         )
@@ -1403,6 +1411,7 @@ def choose_verified_candidate(
         resolved_title=best.result.resolved_title,
         resolved_company=best.result.resolved_company,
         resolved_location=best.result.resolved_location,
+        stated_location=best.result.stated_location,
         description_result=best.result,
         identity_validation=best.validation,
         # 'registry': an authoritative registry entry's recorded chain (P1c-2);
@@ -2100,7 +2109,28 @@ def _resolve_search_stage_work(job, client, search_circuit, deadline, timing):
         source="search",
         deadline=deadline,
     )
-    return _search_board_lists(job, client, deadline, candidates, search_trace, found)
+    found = _search_board_lists(job, client, deadline, candidates, search_trace, found)
+    return _embedded_board_leads(job, client, deadline, seen_urls, found)
+
+
+def _embedded_board_leads(job, client, deadline, seen_urls, found):
+    """J-09: boards inside the company's own careers page, last and only for a job still not found.
+
+    Today's leads, their order and their result are untouched: a new lead can add a posting, never
+    take the place of one.
+    """
+    from src.enrichment import embedded_boards
+    settled = {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED, OFFICIAL_AMBIGUOUS, OFFICIAL_SEARCH_DEFERRED}
+    if found.status in settled:
+        embedded_boards.not_needed(job)
+        return found
+    tried = seen_urls | {entry.get("url") for entry in job.get("candidate_validation_trace") or ()}
+    listed = [candidate for candidate in embedded_boards.candidates(job, client, deadline=deadline)
+              if candidate.url not in tried]
+    if not listed or time.monotonic() >= deadline:
+        return found
+    from_board = resolve_from_candidates(job=job, client=client, candidates=listed, source="search", deadline=deadline)
+    return from_board if from_board.status in settled else found
 
 
 def mark_unpublished_board(job, candidate):

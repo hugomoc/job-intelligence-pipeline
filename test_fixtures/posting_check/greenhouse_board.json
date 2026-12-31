@@ -1,0 +1,29 @@
+{
+ "jobs": [
+  {
+   "id": 100,
+   "title": "Office Manager",
+   "company_name": "Acme",
+   "location": {
+    "name": "Remote - US"
+   },
+   "content": "&lt;p&gt;Build pipelines.&lt;/p&gt;",
+   "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/100",
+   "updated_at": "2026-12-02T00:00:00Z"
+  },
+  {
+   "id": 123,
+   "title": "Data Engineer",
+   "company_name": "Acme",
+   "location": {
+    "name": "Remote - US"
+   },
+   "content": "&lt;p&gt;Build pipelines.&lt;/p&gt;",
+   "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/123",
+   "updated_at": "2026-12-02T00:00:00Z"
+  }
+ ],
+ "meta": {
+  "total": 2
+ }
+}

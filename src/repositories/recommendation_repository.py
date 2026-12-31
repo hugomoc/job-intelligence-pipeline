@@ -2583,7 +2583,8 @@ def queue_resume_hash(connection, resume_hash=None) -> str:
 
 
 def _without_far_jobs(jobs, locations, skipped=None):
-    """The user will not relocate (decision, December 29, 2026). ``skipped``: a dict that gets the count."""
+    """Not a job far from home, in a state where the user will not move (decisions, December 29 and 30, 2026).
+    ``skipped``: a dict that gets the count."""
     near = [job for job in jobs if not locations[job["record_key"]].far_from_home]
     if skipped is not None:
         skipped["far_from_home"] = len(jobs) - len(near)

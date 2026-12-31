@@ -42,7 +42,7 @@ def test_san_diego_neighborhoods_are_near_a_san_diego_home(location, expected):
 
 def test_sorrento_valley_is_not_in_the_usgs_file_and_stays_not_known():
     assert nb().near_home("Sorrento Valley, CA", ME.home) is None
-    assert result(row("Sorrento Valley, CA (On-site)"))[1:3] == (6, "On-site, place not clear")
+    assert result(row("Sorrento Valley, CA (On-site)"))[1:3] == (5.5, "On-site, in California (place not clear)")
 
 
 # ---------------------------------------------------------------- a name shared by two counties
@@ -77,10 +77,10 @@ def test_a_name_alone_with_no_copy_near_home_keeps_todays_reading():
 # ---------------------------------------------------------------- what stays as it was
 def test_a_census_place_is_not_taken_for_a_usgs_neighborhood_of_the_same_name():
     # USGS also lists Mountain View and Roseville neighborhoods in San Diego County (seen on the backup copy).
-    assert result(row("Mountain View, CA (Hybrid)"))[1:3] == (7, "Hybrid, not near you")
-    assert result(row("Roseville, CA (Hybrid)"))[1] == 7
-    assert result(row("Fremont, CA (On-site)"), me=resume("Riverside", "CA"))[1] == 7
-    assert result(row("Los Angeles, CA (On-site)"))[1] == 7
+    assert result(row("Mountain View, CA (Hybrid)"))[1:3] == (5.5, "Hybrid, in California (not near you)")
+    assert result(row("Roseville, CA (Hybrid)"))[1] == 5.5
+    assert result(row("Fremont, CA (On-site)"), me=resume("Riverside", "CA"))[1] == 5.5
+    assert result(row("Los Angeles, CA (On-site)"))[1] == 5.5
 
 
 def test_a_census_place_shared_by_two_counties_is_near_when_one_copy_is():

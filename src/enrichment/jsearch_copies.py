@@ -194,7 +194,7 @@ def qualifying(rows, *, candidate, asked=frozenset(), now=None, far_from_home=Fa
     normal steps are finished when the job's search ended (an agency has none) and its site
     refused us or its link is protected. A search cooldown, or a guessed job board that is still
     to be checked, does not make the job wait (PROJECT_CONTROL.md, section 2). ``far_from_home``
-    gives the jobs that are left out only because the user will not relocate.
+    gives the jobs that are left out only because the user will not move there.
     """
     from src.enrich_jobs import as_utc_datetime, confirmed_expired, paid_search_pending, prior_public_search_concluded
     from src.enrichment.daily_queue import location_group

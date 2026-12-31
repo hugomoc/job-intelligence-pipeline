@@ -35,6 +35,7 @@ from src.enrichment.job_description import (
     count_words,
     create_http_client,
     fetch_job_description,
+    location_to_save,
     is_unsafe_linkedin_posting_redirect,
 )
 from src.enrichment.host_pauses import RateLimitGuard, WorkDeadline, guard_of, host_of
@@ -227,6 +228,12 @@ def validate_description_update(job, update, official_resolution, identity_valid
     if readable_copies.is_copy(update):
         if reason := readable_copies.rejection(job, update):
             raise ValueError(f"The copy is not this job: {reason}")
+        return False
+    from src.enrichment import named_website
+    if named_website.covers(official_resolution, update):
+        # The matched posting's own text, by the same checks as its link (J-22). Never trusted.
+        if reason := named_website.rejection(job, update, official_resolution.named_website):
+            raise ValueError("The description is not this job on the website that JobRight names: " + reason)
         return False
     if description_update_covered(update, official_resolution):
         return bool(requested_trusted
@@ -3263,6 +3270,15 @@ def _validate_matched_posting_for_save(
     url = fetched.final_url or ""
     if resolution.official_job_url:
         raise ValueError("A matched-but-unverified posting cannot carry an official URL")
+    from src.enrichment import named_website
+    if resolution.official_url_source == named_website.SOURCE or resolution.named_website:
+        # J-22: on the company website that JobRight names. Every check runs again on the page itself.
+        accepted = resolution.identity_validation
+        if resolution.employer_provenance or resolution.ownership_attestation or accepted is None or not accepted.accepted:
+            raise ValueError("A posting on the website that JobRight names is matched only, on its own accepted identity")
+        if reason := named_website.rejection(job, fetched, resolution.named_website):
+            raise ValueError("The posting is not this job on the website that JobRight names: " + reason)
+        return identity_validation or accepted
     if (not is_ats_hosted_posting(url) or not supported_specific_posting_key(url)
             or not fetched_posting_scope_valid(url, fetched, None)):
         raise ValueError("A matched posting requires a specific ATS-hosted posting URL")
@@ -3462,14 +3478,14 @@ def save_enrichment_attempt(
         getattr(official_resolution, field) if official_resolution else None
         for field in ("official_job_url", "status", "official_url_source", "official_url_resolved_at",
                       "official_url_confidence", "official_url_validation_reason", "resolved_title",
-                      "resolved_company", "resolved_location")
-    ]
+                      "resolved_company")
+    ] + [location_to_save(official_resolution) if official_resolution else None]
     key_values = [verified_posting_key, verified_posting_key_source, verified_posting_key_verified_at,
                   verified_posting_key_confidence, verified_posting_key_trust]
     # Attempt columns that carry the matched posting's evidence (the matched URL
     # lives in final_url; the UI reads it as resolved_candidate_url).
     attempt_evidence = [
-        result.final_url, result.resolved_title, result.resolved_company, result.resolved_location,
+        result.final_url, result.resolved_title, result.resolved_company, location_to_save(result),
         identity_validation.confidence if identity_validation else None,
         identity_validation.title_similarity if identity_validation else None,
         identity_validation.company_similarity if identity_validation else None,
@@ -3971,6 +3987,7 @@ def _source_redirect_match(job, source_result, identity_validation, reason):
         resolved_title=source_result.resolved_title,
         resolved_company=source_result.resolved_company,
         resolved_location=source_result.resolved_location,
+        stated_location=source_result.stated_location,
         description_result=source_result,
         identity_validation=identity_validation,
     )
@@ -4095,6 +4112,7 @@ def fetch_verified_official_description(
         resolved_title=result.resolved_title or job.get("official_resolved_title"),
         resolved_company=result.resolved_company or job.get("official_resolved_company"),
         resolved_location=result.resolved_location or job.get("official_resolved_location"),
+        stated_location=result.stated_location,
         description_result=result, identity_validation=validation,
     )
     return EnrichmentProcessingResult(result=result, stored_status=status,
@@ -4137,6 +4155,25 @@ def _official_resolution_stage(job, client, search_circuit, stages, deadline):
     return reconcile_resolution_with_registry(job, resolution)
 
 
+def _company_pauses(job, pauses, noted: set) -> tuple[str, ...]:
+    """The paused hosts this job waits for. A paused site that is shown not to be the job's company's
+    never puts the job off: it is noted once and the work goes on without it (J-14, user approval,
+    December 30, 2026). ``host_pauses.possibly_the_companys`` decides from what the run already holds."""
+    from src.enrichment.host_pauses import possibly_the_companys
+    others = [host for host in pauses.needed() if not possibly_the_companys(job, host, pauses.asked(host))]
+    if others:
+        pauses.optional(others)
+        from src import run_journal
+        for host in others:
+            if host not in noted:
+                noted.add(host)
+                run_journal.guarded(run_journal.note, (
+                    f"Paused site {host} is not shown to be {job.get('company_name')}'s: its address does not carry "
+                    "the company's name and it held no posting with this job's title. Noted; the work goes on "
+                    "without it."), step=run_journal_steps.step_for_url(f"https://{host}/"), job=job)
+    return pauses.needed()
+
+
 def _deferred_for_hosts(job, pauses, trace_stage) -> EnrichmentProcessingResult:
     """Nothing was established and a paused host is still needed: nothing is saved, so
     the job keeps its stored state, attempt count and eligibility for a later run."""
@@ -4172,6 +4209,7 @@ def process_enrichment_job(
     job["employer_discovery_trace"] = []
     run_journal_steps.watch(job)   # the same lists, also written to the run's step files (J-07)
     job["untrusted_ats_leads"] = []
+    job["embedded_ats_leads"] = {}
     job["paid_search_redeferred"] = False
     job["paid_search_completed"] = False
     job["paid_search_stages_completed"] = frozenset()
@@ -4477,10 +4515,13 @@ def process_enrichment_job(
             if getattr(outcome, "status", None) in links | {OFFICIAL_AMBIGUOUS, OFFICIAL_SEARCH_DEFERRED}:
                 absorb(outcome)   # anything else is inconclusive: public search follows
 
+    other_company_pauses: set[str] = set()
+
     def waiting_for_hosts() -> tuple[str, ...]:
-        """Paused hosts that leave this job's open work unfinished, not unsuccessful."""
+        """Paused hosts that leave this job's open work unfinished, not unsuccessful. A paused site
+        shown not to be the company's is noted and never waited for (J-14)."""
         unfinished = (needs_description and not description_complete) or (lookup_wanted and not has_link())
-        return pauses.needed() if pauses is not None and unfinished else ()
+        return _company_pauses(job, pauses, other_company_pauses) if pauses is not None and unfinished else ()
 
     # A stage that could not ask a paused host is not finished: no later stage
     # (a paid search, the alert) stands in for it.
@@ -4531,10 +4572,36 @@ def process_enrichment_job(
     elif skipped_guesses and not has_link() and search_outcome is not None and official_resolution is not None and (
             public_search_concluded(job, search_outcome)):
         official_resolution = with_guessed_board_owed(official_resolution, skipped_guesses)
+
+    def use_text_only(page) -> bool:
+        """The page is never a link of this job: only its text, and where it came from, are kept."""
+        nonlocal result, identity_validation, stored_status, stored_error, updated
+        if page is None or not apply_or_stage(page):
+            return False
+        updated, stored_status, stored_error = True, "enriched", None
+        if not has_link():
+            result, identity_validation = replace(page, final_url=None), None
+        return True
+
+    def read_company_page() -> None:
+        from src.enrichment.company_pages import read_page
+        with run_journal_steps.step(run_journal_steps.COMPANY):
+            company_page = read_page(job)
+            if use_text_only(company_page):
+                trace_stage("company_page", "accepted")
+            else:
+                run_journal_steps.company_page_unused(job, company_page)
+
+    if paused_hosts and needs_description and not description_complete and not agency:
+        # A paused site that may be the company's leaves the link lookup owed, but a page of the
+        # company's own site that this job already read may still give the description, by the
+        # same rules as after a finished search (J-14). Nothing new is opened.
+        read_company_page()
     if paused_hosts:
         search_ready = False
         if not updated and (known_posting is not None or not has_link()):
-            job.pop("ambiguous_direct_candidates", None)
+            for kept in ("ambiguous_direct_candidates", "rejected_postings", "pages_read"):
+                job.pop(kept, None)
             job["employer_stages_ran"] = direct_ran
             return _deferred_for_hosts(job, pauses, trace_stage)
         # What this run did establish is saved below; the rest stays owed.
@@ -4548,27 +4615,11 @@ def process_enrichment_job(
                 official_url_validation_reason="rate-limited host paused: " + ", ".join(paused_hosts),
                 resolved_title=None, resolved_company=None, resolved_location=None)
 
-    def use_text_only(page) -> bool:
-        """The page is never a link of this job: only its text, and where it came from, are kept."""
-        nonlocal result, identity_validation, stored_status, stored_error, updated
-        if page is None or not apply_or_stage(page):
-            return False
-        updated, stored_status, stored_error = True, "enriched", None
-        if not has_link():
-            result, identity_validation = replace(page, final_url=None), None
-        return True
-
     # The company's own page that could not be proven official, for the description only.
     other_pages_allowed = bool(not agency and not paused_hosts and search_outcome is not None
                                and public_search_concluded(job, search_outcome))
     if needs_description and not description_complete and other_pages_allowed:
-        from src.enrichment.company_pages import read_page
-        with run_journal_steps.step(run_journal_steps.COMPANY):
-            company_page = read_page(job)
-            if use_text_only(company_page):
-                trace_stage("company_page", "accepted")
-            else:
-                run_journal_steps.company_page_unused(job, company_page)
+        read_company_page()
 
     # The original alert URL: the last page that is this job's own.
     if needs_description and not description_complete and not source_reused and not source_is_company_ats:
@@ -4613,6 +4664,27 @@ def process_enrichment_job(
 
     if known_candidate_verification is not None and known_candidate_verification.official_resolution is not None:
         absorb(known_candidate_verification.official_resolution)
+
+    # J-22: JobRight's page names the company's website, so the postings already read for this job
+    # are checked once more with it. Nothing is requested, and the posting is at most matched.
+    website = ""
+    if (source_fetched and lookup_wanted and not agency and not has_link()
+            and getattr(official_resolution, "status", None) != OFFICIAL_AMBIGUOUS
+            and source_result.status == "enriched" and identity_validation is not None and identity_validation.accepted
+            and reading(job, source_result).state != "CLOSED"):
+        from src.enrichment import named_website
+        website = named_website.company_website(source_result)
+        if website:
+            with run_journal_steps.step(run_journal_steps.COMPANY):
+                on_website = named_website.matched_posting(job, website, source_result, client)
+                trace_stage("named_website", getattr(on_website, "status", None) or "none")
+            absorb(on_website)
+            if not has_link():
+                # Its careers page, in place of guessed company addresses: a job site it uses is only a lead.
+                from src.enrichment import named_careers_page
+                on_job_site = named_careers_page.matched_posting(job, client, website, deadline=official_deadline)
+                trace_stage("named_careers_page", getattr(on_job_site, "status", None) or "none")
+                absorb(on_job_site)
 
     # Last, a readable copy on Built In, Dice or another public page, for the description only. It
     # shows the same company, title and place, which can still be another job of that company, so
@@ -4660,6 +4732,7 @@ def process_enrichment_job(
         job["paid_search_redeferred"] = bool(reused_stages) and not (source_fetched or direct_ran)
     job.pop("ambiguous_direct_candidates", None)
     job.pop("rejected_postings", None)
+    job.pop("pages_read", None)
 
     return EnrichmentProcessingResult(
         result=result,

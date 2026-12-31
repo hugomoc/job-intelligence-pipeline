@@ -331,15 +331,11 @@ class CountsAndFiltersTests(unittest.TestCase):
 
 class RefreshMetricTests(unittest.TestCase):
     def test_inconclusive_check_counts_as_needs_review_only_when_it_is(self):
-        class Offline:
-            def get(self, url):
-                raise httpx.ConnectError("offline test client", request=httpx.Request("GET", url))
-
         jobs = [dict(verified(), record_key="apply"),
                 dict(verified(recommendation="review", ai_score=78, official_job_url=OFFICIAL.replace("123", "456"),
                               verified_posting_key="greenhouse:456"), record_key="review")]
-        with duckdb.connect(":memory:") as connection:
-            metrics = refresh(jobs, connection, Offline(), CONFIG, NOW)
+        with duckdb.connect(":memory:") as connection, mock_client(error=httpx.ConnectError) as client:
+            metrics = refresh(jobs, connection, client, CONFIG, NOW)
             stored = connection.execute("SELECT count(*) FROM job_actionability").fetchone()[0]
         self.assertEqual((metrics["checks"], metrics["UNKNOWN"], metrics["moved_to_needs_review"]), (2, 2, 1))
         self.assertEqual(stored, 2)
