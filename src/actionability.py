@@ -5,6 +5,8 @@ Only exact, trusted posting evidence is checked. No discovery or AI calls.
 from __future__ import annotations
 import json
 import re
+import time
+from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit, urljoin
@@ -20,14 +22,18 @@ from src.verified_posting_identity import (verified_posting_key_from_url, verifi
     normalize_official_url, route_fragment, url_requisition_ids)
 
 STATUSES = ('ACTIVE', 'INACTIVE', 'LOCATION_MISMATCH', 'UNKNOWN')
+# The posting check (J-24; user approval, December 30, 2026).
+STEP_SECONDS = 600          # after this no new check starts; the jobs left out come first in the next run
+LINKS_PER_JOB = 3           # links asked for one job without a verified employer page
+BLOCKED_ANSWERS = 2         # after this many blocked answers a host is not asked again in the run
 @dataclass(frozen=True)
 class Settings:
     country: str = 'United States'
     ttl_hours: float = 24
-    batch_size: int = 25
+    batch_size: int | None = None       # None: no limit on the number of checks
     residency: str = ""
     def __post_init__(self):
-        if self.ttl_hours <= 0 or self.batch_size < 1:
+        if self.ttl_hours <= 0 or self.batch_size is not None and self.batch_size < 1:
             raise ValueError('Actionability TTL and batch size must be positive')
     @property
     def context(self):
@@ -41,7 +47,7 @@ def settings():
     config=defaults.get('actionability',{})
     return Settings(country=config.get('candidate_country', ''),
                     ttl_hours=float(config.get('ttl_hours', 24)),
-                    batch_size=int(config.get('batch_size', 25)),
+                    batch_size=int(config['batch_size']) if config.get('batch_size') is not None else None,
                     residency=config.get('candidate_residency', ''))
 
 def now_utc(): return datetime.now(timezone.utc)
@@ -170,7 +176,7 @@ def check_job(job, client, config=None, now=None):
     except httpx.RequestError: return result('UNKNOWN','Temporary network/timeout failure',error_category='network')
     final=str(response.url);code=response.status_code
     if code in (401,403,429) or code>=500:
-        return result('UNKNOWN','Blocked or temporary HTTP failure',http_status=code,error_category='blocked' if code in (401,403,429) else 'network')
+        return result('UNKNOWN','Blocked or temporary HTTP failure',http_status=code,final_url=final,error_category='blocked' if code in (401,403,429) else 'network')
     from src.posting_association import association_scope
     from src.enrichment.closed_notice import CLOSED, POSSIBLY_CLOSED, page_state, redirected_away
     page = page_state(response.text, requested_url=url, final_url=final, http_status=code, job_title=job.get('title'), now=now)
@@ -189,7 +195,7 @@ def check_job(job, client, config=None, now=None):
     visible=BeautifulSoup(response.text,'html.parser')
     for tag in visible(['script','style','nav','footer']): tag.decompose()
     text=visible.get_text(' ',strip=True).casefold()
-    if any(p in text for p in BLOCK_PAGE_PHRASES): return result('UNKNOWN','Bot challenge',http_status=code,error_category='blocked')
+    if any(p in text for p in BLOCK_PAGE_PHRASES): return result('UNKNOWN','Bot challenge',http_status=code,final_url=final,error_category='blocked')
     parsed=extract_job_description_from_html(requested_url=url,final_url=final,http_status=code,html_text=response.text)
     from src.verified_posting_identity import fetched_posting_scope_valid
     from src.enrichment.employer_careers import remember_verified_careers
@@ -395,138 +401,320 @@ def _page_result(value):
     return PageState(state, value.evidence.get('closed_notice') or (value.reason if state == CLOSED else ''))
 
 
-def _check_site_pages(job, connection, client, config, now, metrics):
-    """Recheck a job that has no verified employer page: one of its own job-site links.
+def ask_board(job, value, board, config, now):
+    """The verified posting's own job board, when its page proved nothing (UNKNOWN).
 
-    A link that says closed is followed by the job's next link. Counted in ``job_site_checks``:
-    ``checks`` stays the number of verified employer pages, and both share one batch limit.
+    CLOSED makes it INACTIVE. OPEN is about the posting only: it never makes a job ACTIVE, but a
+    residency restriction in the board's data still counts when the page gave none to read.
+    """
+    from src.ats_search.boards import plain
+    from src.enrichment.closed_notice import CLOSED, OPEN
+    evidence = value.evidence
+    if (value.status != 'UNKNOWN' or evidence.get('error_category') in ('protected_application', 'policy')
+            or evidence.get('http_status') == 429):         # the pause is for the site, its board included
+        return value
+    shown = bool(evidence.get('resolved_title')) and (evidence.get('http_status') or 500) < 400
+    answer = board.ask(value.official_url, job, page_company=evidence.get('resolved_company'), page_shows_it=shown)
+    if answer is None:
+        return value
+    evidence = dict(evidence, job_board=answer.site, job_board_answer=answer.reason, job_board_asked=answer.asked)
+    if answer.state == CLOSED:
+        return replace(value, status='INACTIVE', reason=answer.reason, evidence=dict(
+            evidence, evidence_source='job_board_closed', page_state=CLOSED, closed_notice=answer.reason))
+    if answer.state == OPEN:
+        evidence['page_state'] = OPEN
+        candidate = parse_residency(config.residency or config.country)
+        if candidate.country and 'residency_status' not in evidence:
+            residency = evaluate_residency(plain(answer.posting.description), answer.posting.location, candidate)
+            evidence.update(residency_status=residency.status, residency_evidence=residency.evidence)
+            if residency.status == INELIGIBLE:
+                return replace(value, status='LOCATION_MISMATCH', evidence=dict(evidence, evidence_source='job_board_posting'),
+                               reason='Explicit fetched residency restriction: ' + residency.evidence)
+    return replace(value, reason=f'{value.reason}; {answer.reason}', evidence=evidence)
+
+
+class _BlockedHosts:
+    """Hosts that answered ``BLOCKED_ANSWERS`` times with a block are not asked again in this run.
+
+    HTTP 429 is not counted: it has its own pause (``host_pauses``)."""
+
+    def __init__(self, client):
+        self.answers = Counter()
+        hooks = getattr(client, 'event_hooks', None)
+        self._hooks = hooks.setdefault('request', []) if isinstance(hooks, dict) else []
+        self._hooks.insert(0, self.check)           # before the hook that waits and counts requests
+
+    def remove(self):
+        self._hooks.remove(self.check)
+
+    def check(self, request):
+        from src.enrichment.host_pauses import BlockedHostSkip, host_of
+        host = host_of(request.url)
+        if self.answers[host] >= BLOCKED_ANSWERS:
+            raise BlockedHostSkip(host)
+
+    def add(self, url, http_status):
+        from src.enrichment.host_pauses import host_of
+        if http_status != 429:
+            self.answers[host_of(url)] += 1
+
+
+class _Run:
+    """One run of the check: its limits, its boards, and one outcome for every job."""
+
+    def __init__(self, client, config, now, clock, metrics):
+        from src.board_state import BoardCheck
+        self.client, self.config, self.now, self.metrics = client, config, now, metrics
+        self._clock, self._started = clock, clock()
+        self.board, self.blocked = BoardCheck(client), _BlockedHosts(client)
+        self.not_asked = Counter()
+        self.left_out = set()
+
+    def no_new_check(self, job):
+        """Whether the time or the optional number of checks is over; then this job is left out."""
+        if self._clock() - self._started >= STEP_SECONDS:
+            self.metrics['left_out_for_time'] += 1
+            self.left_out.add(job['record_key'])
+            self.skip(job, f'left out, the {STEP_SECONDS // 60} minutes of this step were over; it comes first in the next run',
+                      'left out for time')
+            return True
+        if self.at_limit():
+            self.skip(job, f'the limit of {self.config.batch_size} checks in one run was reached', 'the limit of checks')
+            return True
+        return False
+
+    def at_limit(self):
+        limit = self.config.batch_size
+        return limit is not None and self.metrics['checks'] + self.metrics['job_site_checks'] >= limit
+
+    def skip(self, job, text, reason, *, deferred=True):
+        self.metrics['deferred'] += deferred
+        self.not_asked[reason] += 1
+        self.finish(job, 'not_asked', text)
+
+    def finish(self, job, outcome, text):
+        from src import run_journal_steps          # readable run logs (J-07), reporting only
+        self.metrics[outcome] += 1
+        run_journal_steps.posting_check(job, outcome, text)
+
+
+def _not_sent(host, url=None):
+    """(line, reason) for a request that a pause, LinkedIn's cooldown or an earlier block held back."""
+    from src.enrichment.host_pauses import host_of
+    if host:
+        return (f'{host} blocked us earlier in this run',) * 2
+    return (f'{host_of(url)} limited us',) * 2
+
+
+def _check_site_pages(job, connection, run):
+    """Recheck a job that has no verified employer page: its own job-site links, at most three.
+
+    A link that is blocked or inconclusive is followed by the job's next link, until one shows the
+    posting open or the job is closed. A link that says closed closes its copy; the job is closed when
+    the rules for copies say so (``closed_jobs``), else the next link is asked. Counted in
+    ``job_site_checks``: ``checks`` stays the number of verified employer pages.
     """
     from src import closed_jobs
-    from src.enrichment.closed_notice import CLOSED, POSSIBLY_CLOSED
+    from src.board_state import careerplug_posting, exact_posting
+    from src.enrichment.closed_notice import CLOSED, OPEN, POSSIBLY_CLOSED, UNKNOWN, PageState
     from src.enrichment.job_description import fetch_job_description
     from src.enrichment.rate_limit_cooldown import RATE_LIMIT_DEFERRED
+    from src.run_journal_steps import link
+    metrics, now = run.metrics, run.now
     metrics['missing_key'] += 1             # no verified employer page
     links = {}
     for copy in sorted((job, *job.get('job_copies', ())), reverse=True, key=lambda copy: (     # the newest alert first
             str(copy.get('sent_at') or copy.get('discovered_at') or ''), str(copy.get('record_key')))):
         for key, (url, _) in closed_jobs.checkable_links(copy).items():
             links.setdefault(key, (copy, url))
-    from src import run_journal_steps          # readable run logs (J-07), reporting only
     if not links:
         metrics['not_checked'] += closed_jobs.not_checked(job)
-        run_journal_steps.posting_check(job, None, "not checked: it has no link that may be opened")
+        run.skip(job, 'it has no link that may be opened', 'no link that may be opened', deferred=False)
         return
     last = job.get('job_page_checked_at')
-    if not job.get('closed_check_due') and last is not None and now - last < timedelta(hours=config.ttl_hours):
+    if not job.get('closed_check_due') and last is not None and now - last < timedelta(hours=run.config.ttl_hours):
         metrics['cache_hits'] += 1
-        run_journal_steps.posting_check(job, None, f"not checked again: checked {last:%Y-%m-%d %H:%M}")
+        run.skip(job, f'checked {last:%Y-%m-%d %H:%M}, less than {run.config.ttl_hours:g} hours ago', 'checked recently',
+                 deferred=False)
         return
+    if run.no_new_check(job):
+        return
+    said, held_back, found, blocked, job_closed = [], None, [], 0, False
     for copy, url in links.values():
-        if metrics['checks'] + metrics['job_site_checks'] >= config.batch_size:
-            metrics['deferred'] += 1
-            run_journal_steps.posting_check(job, None, f"not checked: the limit of {config.batch_size} checks "
-                                                       "in one run was reached")
-            return
-        result = fetch_job_description(url, client)
-        if result.status == RATE_LIMIT_DEFERRED:
-            metrics['deferred'] += 1        # nothing was requested; the next run tries again
-            run_journal_steps.posting_check(job, None, f"not checked: {run_journal_steps.link(url)} limited us")
-            continue
-        state = closed_jobs.reading(copy, result)
-        run_journal_steps.posting_check(job, state.state, f"its job-site link {run_journal_steps.link(url)} "
-                                                          f"answered {result.status}", url=url)
-        closed_jobs.record_page(connection, copy['record_key'], url, state, final_url=result.final_url, now=now)
+        if len(found) == LINKS_PER_JOB or found and run.at_limit():
+            break
+        result, state, words = None, PageState(UNKNOWN), []
+        if not careerplug_posting(url):
+            result = fetch_job_description(url, run.client)
+            if result.status == RATE_LIMIT_DEFERRED:        # nothing was requested
+                signal = str(result.access_signal or '').removeprefix('paused:')
+                blocked_us = run.blocked.answers[signal] >= BLOCKED_ANSWERS
+                held_back, result = held_back or _not_sent(signal if blocked_us else '', url), None
+                if not blocked_us:
+                    continue                                # HTTP 429: the pause is for the site, its board included
+            else:
+                state = closed_jobs.reading(copy, result)
+                words.append(f'answered {result.status}' + (f' (HTTP {result.http_status})' if result.http_status else ''))
+        if state.state not in (OPEN, CLOSED) and not (result and result.http_status == 429):
+            here, posting = exact_posting(result.final_url) if result else None, exact_posting(url)
+            on_page = bool(result and result.resolved_title and here and posting and here.key == posting.key)
+            answer = run.board.ask(url, copy, page_company=result.resolved_company if on_page else None, page_shows_it=on_page)
+            if answer is not None and answer.asked:
+                words.append(answer.reason)
+                if answer.state != UNKNOWN:
+                    state = PageState(answer.state, answer.reason if answer.state == CLOSED else '')
+        if not words:
+            continue                                        # not asked at all: the next run tries it again
+        found.append(state.state)
+        said.append(f"its job-site link {link(url)}{' ' if result else ': '}{'; '.join(words)}")
+        closed_jobs.record_page(connection, copy['record_key'], url, state, final_url=result.final_url if result else None,
+                                now=now)
         metrics['job_site_checks'] += 1
-        metrics['blocked'] += result.status == 'blocked'
-        metrics['network'] += result.status == 'fetch_error' and result.http_status is None
-        metrics['closed'] += state.state == CLOSED
-        metrics['possibly_closed'] += state.state == POSSIBLY_CLOSED
-        if state.state != CLOSED:
-            return
+        if result is not None and result.status == 'blocked':
+            run.blocked.add(result.final_url or url, result.http_status)
+            blocked += state.state == UNKNOWN
+        metrics['network'] += bool(result and result.status == 'fetch_error' and result.http_status is None)
+        if state.state == OPEN:
+            break
+        if state.state == CLOSED:
+            job_closed = closed_jobs.states(connection, [job['record_key']], now).get(job['record_key'], {}).get(
+                'job_closed', len(found) == len(links) and set(found) == {CLOSED})
+            if job_closed:
+                break
+    if not found:
+        run.skip(job, *held_back)
+        return
+    if found[-1] == OPEN:
+        outcome = 'open'
+    elif job_closed:
+        outcome = 'closed'
+    elif {CLOSED, POSSIBLY_CLOSED} & set(found):
+        outcome = 'possibly_closed'
+    else:
+        outcome = 'blocked' if blocked == len(found) else 'no_answer'
+    run.finish(job, outcome, '; then '.join(said))
 
 
-def refresh(jobs,connection,client,config=None,now=None):
-    """Recheck recommended New jobs, each at most once per TTL, and closed jobs with a newer alert."""
+def refresh(jobs,connection,client,config=None,now=None,*,clock=time.monotonic):
+    """Recheck every recommended New job, each at most once per TTL, and closed jobs with a newer alert.
+
+    There is no limit on the number of checks unless ``batch_size`` is set; the step stops after
+    ``STEP_SECONDS``. ``clock`` returns seconds.
+    """
     from src import closed_jobs
-    from src.enrichment.host_pauses import HostPausedSkip
+    from src.run_journal_steps import POSTING_OUTCOMES, posting_totals
     config=config or settings();now=now or now_utc()
     closed_jobs.attach(connection, [copy for job in jobs for copy in (job, *job.get('job_copies', ()))])
-    metrics={s:0 for s in STATUSES};metrics.update(candidates=0,checks=0,cache_hits=0,blocked=0,network=0,moved_to_needs_review=0,removed_from_recommended=0,exclusion_preserved=0,deferred=0,missing_key=0,
-                                             job_site_checks=0,closed=0,possibly_closed=0,not_checked=0)
+    metrics={s:0 for s in STATUSES};metrics.update(candidates=0,checks=0,cache_hits=0,network=0,moved_to_needs_review=0,removed_from_recommended=0,exclusion_preserved=0,deferred=0,missing_key=0,
+                                             job_site_checks=0,not_checked=0,left_out_for_time=0)
+    metrics.update(dict.fromkeys(POSTING_OUTCOMES, 0))      # each posting to check is counted in exactly one of these
     targets=[j for j in jobs if is_fit_recommended(j) or closed_jobs.is_closed(j) and j.get('closed_check_due')
              or j.get('saved_check_due') and str(j.get('application_status') or 'new') == 'new']
+    records = lambda job: {copy['record_key'] for copy in (job, *job.get('job_copies', ()))}       # noqa: E731
+    waiting = closed_jobs.left_out_for_time(connection)
     def priority(job):
         try: score=float(job.get('ai_score') or 0)
         except (TypeError,ValueError): score=0
-        # Longest unchecked first, so a full batch never starves the same jobs every day.
+        # Jobs the last run had no time for, then the longest unchecked: a full step never starves the same jobs.
         checked=max((str(value) for value in (job.get('job_page_checked_at'),job.get('actionability_checked_at')) if value),default='')
-        return (not job.get('closed_check_due'), checked[:10], not trusted_key(job), str(job.get('recommendation') or '').lower()!='apply', -score, str(job.get('record_key') or ''))
+        return (not records(job) & waiting, not job.get('closed_check_due'), checked[:10], not trusted_key(job), str(job.get('recommendation') or '').lower()!='apply', -score, str(job.get('record_key') or ''))
     attach_cached(jobs,connection)
     targets.sort(key=priority)
     metrics['candidates']=len(targets)
-    from src.posting_association import association_scope
-    from src import run_journal, run_journal_steps     # readable run logs (J-07), reporting only
+    from src import run_journal     # readable run logs (J-07), reporting only
+    limit = 'no limit on the number of checks' if config.batch_size is None else f'at most {config.batch_size} checks in one run'
     run_journal.step_note(f"Postings to check: {len(targets)} (recommended New jobs, closed jobs with a newer alert, "
-                          f"saved jobs due); at most {config.batch_size} checks in one run.", step="13-closed-jobs")
-    checked_keys = set()
-    for job in targets:
-        # Discovery must precede employer-page checks. Without a verified page, the
-        # job's own job-site link is read; a protected link is never opened.
-        if not trusted_key(job):
-            _check_site_pages(job, connection, client, config, now, metrics)
-            continue
-        if not job.get('closed_check_due') and not activity_check_due(job, config, now):
-            metrics['cache_hits'] += 1
-            run_journal_steps.posting_check(job, None, "not checked again: its last check is recent")
-            continue
-        scope = association_scope(job) or 'record:' + job['record_key']
-        if scope in checked_keys:
-            metrics['deferred'] += 1
-            run_journal_steps.posting_check(job, None, "not checked again: a copy of the same posting was checked")
-            continue
-        if metrics['checks']+metrics['job_site_checks']>=config.batch_size:
-            metrics['deferred']+=1
-            run_journal_steps.posting_check(job, None, f"not checked: the limit of {config.batch_size} checks in one "
-                                                       "run was reached")
-            continue
-        try: value=check_job(job,client,config,now)
-        except HostPausedSkip:
-            metrics['deferred']+=1          # nothing was requested; the next run tries again
-            run_journal_steps.posting_check(job, None, "not checked: its site limited us earlier in this run")
-            continue
-        metrics['checks']+=1;metrics[value.status]+=1
-        # An inconclusive check (network, 429, bot page, unconfirmed identity)
-        # is not evidence that a closed or geographically excluded posting has
-        # changed: keep the applicable exclusion with the new check's evidence.
-        prior = _exclusion_record(job, config) if value.status == 'UNKNOWN' else None
-        if prior:
-            value = replace(value, reason=f"{value.reason}; earlier {prior['status']} result still applies",
-                            evidence=dict(value.evidence, **{PRESERVED_EXCLUSION: prior}))
-            metrics['exclusion_preserved'] += 1
-        checked_keys.add(scope)
-        metrics['blocked']+=value.evidence.get('error_category')=='blocked';metrics['network']+=value.evidence.get('error_category')=='network'
-        metrics['removed_from_recommended']+=value.status in ('INACTIVE','LOCATION_MISMATCH')
-        fields=(job['record_key'],value.status,value.checked_at,value.reason,value.posting_key,value.official_url,value.candidate_context,json.dumps(value.evidence))
-        connection.execute(SCHEMA)
-        connection.execute('INSERT OR REPLACE INTO job_actionability VALUES (?, ?, ?, ?, ?, ?, ?, ?)',fields)
-        page = _page_result(value)
-        closed_jobs.record_page(connection, job['record_key'], value.official_url, page,
-                                final_url=value.evidence.get('final_url'), now=now)
-        metrics['closed'] += page.state == 'CLOSED'
-        metrics['possibly_closed'] += page.state == 'POSSIBLY_CLOSED'
-        run_journal_steps.posting_check(job, page.state, f"its verified page answered: {value.status} ({value.reason})",
-                                        url=value.official_url)
-        names=('record_key','actionability_status','actionability_checked_at','actionability_reason','actionability_posting_key','actionability_official_url','actionability_candidate_context','actionability_evidence')
-        job.update(dict(zip(names,fields)))
-        # An inconclusive check no longer demotes an APPLY job with an accepted description.
-        from src.ui.job_visibility import is_link_independent_recommendation
-        metrics['moved_to_needs_review']+=value.status=='UNKNOWN' and not is_link_independent_recommendation(job,config)
+                          f"saved jobs due); {limit}; no check starts after {STEP_SECONDS // 60} minutes.", step="13-closed-jobs")
+    run = _Run(client, config, now, clock, metrics)
+    try:
+        checked_keys = set()
+        for job in targets:
+            # Discovery must precede employer-page checks. Without a verified page, the
+            # job's own job-site links are read; a protected link is never opened.
+            if trusted_key(job):
+                _check_verified_page(job, connection, run, checked_keys)
+            else:
+                _check_site_pages(job, connection, run)
+    finally:
+        run.blocked.remove()
+    closed_jobs.save_left_out_for_time(connection, run.left_out, {key for job in targets for key in records(job)}, now)
+    posting_totals(metrics, run.not_asked)
     closed_jobs.attach(connection, [copy for job in jobs for copy in (job, *job.get('job_copies', ()))])
     return metrics
+
+
+def _check_verified_page(job, connection, run, checked_keys):
+    """Recheck the verified employer page of a job, and its job board when the page proves nothing."""
+    from src import closed_jobs
+    from src.enrichment.host_pauses import BlockedHostSkip, HostPausedSkip
+    from src.posting_association import association_scope
+    from src.run_journal_steps import link
+    metrics, config, now = run.metrics, run.config, run.now
+    if not job.get('closed_check_due') and not activity_check_due(job, config, now):
+        metrics['cache_hits'] += 1
+        run.skip(job, 'its last check is recent', 'checked recently', deferred=False)
+        return
+    scope = association_scope(job) or 'record:' + job['record_key']
+    if scope in checked_keys:
+        run.skip(job, 'a copy of the same posting was checked', 'a copy of the same posting was checked')
+        return
+    if run.no_new_check(job):
+        return
+    try:
+        value = check_job(job, run.client, config, now)
+    except BlockedHostSkip as skip:
+        # Its page was not requested. Its job board may answer from another address; if it does not,
+        # nothing is stored and the next run tries again.
+        held_back = _not_sent(skip.host)
+        value = ask_board(job, Result('UNKNOWN', 'Its page was not requested: ' + held_back[0], now.isoformat(), trusted_key(job),
+                                      job.get('official_job_url') or '', config.context, {}), run.board, config, now)
+        if not value.evidence.get('page_state'):
+            run.skip(job, *held_back)
+            return
+    except HostPausedSkip:                  # HTTP 429: the pause is for the site, its board included
+        run.skip(job, *_not_sent('', job.get('official_job_url')))
+        return
+    else:
+        if value.evidence.get('error_category') == 'blocked':
+            run.blocked.add(value.evidence.get('final_url') or value.official_url, value.evidence.get('http_status'))
+        value = ask_board(job, value, run.board, config, now)
+    metrics['checks']+=1;metrics[value.status]+=1
+    page = _page_result(value)
+    # An inconclusive check (network, 429, bot page, unconfirmed identity)
+    # is not evidence that a closed or geographically excluded posting has
+    # changed: keep the applicable exclusion with the new check's evidence.
+    prior = _exclusion_record(job, config) if value.status == 'UNKNOWN' else None
+    if prior and prior['status'] == 'INACTIVE' and value.evidence.get('job_board') and page.state == 'OPEN':
+        prior = None                # the job board shows the posting open again
+    if prior:
+        value = replace(value, reason=f"{value.reason}; earlier {prior['status']} result still applies",
+                        evidence=dict(value.evidence, **{PRESERVED_EXCLUSION: prior}))
+        metrics['exclusion_preserved'] += 1
+    checked_keys.add(scope)
+    metrics['network']+=value.evidence.get('error_category')=='network'
+    metrics['removed_from_recommended']+=value.status in ('INACTIVE','LOCATION_MISMATCH')
+    fields=(job['record_key'],value.status,value.checked_at,value.reason,value.posting_key,value.official_url,value.candidate_context,json.dumps(value.evidence))
+    connection.execute(SCHEMA)
+    connection.execute('INSERT OR REPLACE INTO job_actionability VALUES (?, ?, ?, ?, ?, ?, ?, ?)',fields)
+    closed_jobs.record_page(connection, job['record_key'], value.official_url, page,
+                            final_url=value.evidence.get('final_url'), now=now)
+    outcome = {'OPEN': 'open', 'CLOSED': 'closed', 'POSSIBLY_CLOSED': 'possibly_closed'}.get(
+        page.state, 'blocked' if value.evidence.get('error_category') == 'blocked' else 'no_answer')
+    code = value.evidence.get('http_status')
+    run.finish(job, outcome, f"its verified page {link(value.official_url)} answered{f' HTTP {code}' if code else ''}: "
+                             f"{value.status} ({value.reason})")
+    names=('record_key','actionability_status','actionability_checked_at','actionability_reason','actionability_posting_key','actionability_official_url','actionability_candidate_context','actionability_evidence')
+    job.update(dict(zip(names,fields)))
+    # An inconclusive check no longer demotes an APPLY job with an accepted description.
+    from src.ui.job_visibility import is_link_independent_recommendation
+    metrics['moved_to_needs_review']+=value.status=='UNKNOWN' and not is_link_independent_recommendation(job,config)
+
 
 def refresh_daily(jobs, guard=None):
     """``guard`` carries the hosts that this run's enrichment paused (host_pauses)."""
     from src.database import get_connection
+    from src.enrichment.host_pauses import RateLimitGuard
     with get_connection() as connection, create_http_client(timeout_seconds=12) as client:
-        if guard is not None: guard.install(client)
+        # A check that runs alone needs the same pauses and the same spacing of requests.
+        (guard or RateLimitGuard()).install(client)
         return refresh(jobs,connection,client)

@@ -56,7 +56,7 @@ def drain_scores(resume_hash, *, batch_size=25, delay=0.5, report_path=None,
     def persist():
         report['elapsed_seconds'] = round(time.monotonic()-started, 2)
         report['remaining_eligible_unscored'] = len(queue)
-        report['far_from_home'] = skipped.get('far_from_home', 0)      # not scored: the user will not relocate
+        report['far_from_home'] = skipped.get('far_from_home', 0)      # not scored: too far to move for
         if report_path: write_report(Path(report_path), report)
     persist()
     while queue and not report['stop_reason']:

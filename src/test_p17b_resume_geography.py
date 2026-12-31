@@ -39,7 +39,7 @@ def test_san_diego_candidate_prioritizes_san_diego_area_jobs():
     assert classify("La Mesa, CA (Hybrid)", area) == "hybrid_local"
     assert classify("Encinitas, CA (On-site)", area) == "onsite_local"
     assert classify("In-office - Greater San Diego Area", area) == "onsite_local"
-    assert classify("Los Angeles, CA (On-site)", area) == "elsewhere"
+    assert classify("Los Angeles, CA (On-site)", area) == "accepted_state"
     assert classify("Seattle, WA (Hybrid)", area) == "elsewhere"
 
 
@@ -224,7 +224,7 @@ def test_bare_city_names_count_only_when_they_name_one_metro():
     assert classify("Hybrid, Washington", home(resume("Washington, DC"))) == "unclear"   # a state name
     # Neighborhoods that are not Census places come from the USGS populated places (December 24, 2026).
     assert classify("La Jolla, CA (On-site)", san_diego) == "onsite_local"
-    assert classify("Sorrento Valley, CA (On-site)", san_diego) == "unclear"
+    assert classify("Sorrento Valley, CA (On-site)", san_diego) == "accepted_state"
     assert classify("Rancho Santa Fe, CA (On-site)", san_diego) == "onsite_local"
 
 
@@ -295,7 +295,7 @@ def test_r2_ambiguity_guards_keep_unique_names():
     assert classify("In-office - Greater San Diego Area", san_diego) == "onsite_local"
     assert classify("Hybrid - Greater Seattle Area", seattle) == "hybrid_local"
     assert classify("In office, Tacoma", seattle) == "onsite_local"
-    assert classify("In office, Chula Vista", san_diego) == "unclear"           # also in Texas metros
+    assert classify("In office, Chula Vista", san_diego) == "accepted_state"    # also in Texas metros, but a California title city
 
 
 def test_r2_cbsa_title_guards():

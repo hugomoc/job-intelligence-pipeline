@@ -4209,6 +4209,7 @@ def process_enrichment_job(
     job["employer_discovery_trace"] = []
     run_journal_steps.watch(job)   # the same lists, also written to the run's step files (J-07)
     job["untrusted_ats_leads"] = []
+    job["embedded_ats_leads"] = {}
     job["paid_search_redeferred"] = False
     job["paid_search_completed"] = False
     job["paid_search_stages_completed"] = frozenset()

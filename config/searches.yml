@@ -2,8 +2,11 @@ defaults:
   actionability:
     candidate_country: United States
     candidate_residency: "CA, US"
+    # States where a candidate who lives there may move for a job (user decision, December 30, 2026).
+    # A New job with a place in one of them is never "far from home". Two-letter codes.
+    candidate_accepted_states: ["CA"]
     ttl_hours: 24
-    batch_size: 25
+    # Optional: batch_size limits the number of posting checks in one run. Not set: every posting that is due.
   recommendation_threshold: 50
 
   employment_types:

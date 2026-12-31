@@ -32,6 +32,7 @@ class Reader:
         self.client, self.guard = client, guard
         self.refused: dict[str, set[str]] = defaultdict(set)     # site -> hosts
         self.lists: dict[tuple, tuple] = {}                      # boards read in this run
+        self.unlisted: set[str] = set()                          # postings a feed holds but does not list
 
     def stopped(self, site: str) -> bool:
         return self.guard.stopped or len(self.refused[site]) >= REFUSALS_PER_SITE

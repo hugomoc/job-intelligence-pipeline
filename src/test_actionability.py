@@ -155,7 +155,7 @@ class SafetyReview(unittest.TestCase):
    self.assertTrue(is_user_reviewable_job(job(source='builtin',application_status=status,official_url_status=None)))
  def test_batches_converge_with_unknowns_and_priority(self):
   db=duckdb.connect(':memory:');jobs=[job(record_key=str(i),ai_score=70+i,official_job_url=URL+str(i),verified_posting_key='greenhouse:123'+str(i)) for i in range(55)]
-  with client(code=403) as c:
+  with client(code=404) as c:    # a host that blocks is not asked 25 times (J-24)
    first=refresh(jobs,db,c,Settings(batch_size=25),NOW)
    self.assertEqual(first['checks'],25)
    checked={r[0] for r in db.execute('select record_key from job_actionability').fetchall()}

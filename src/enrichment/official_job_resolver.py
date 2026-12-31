@@ -2109,7 +2109,28 @@ def _resolve_search_stage_work(job, client, search_circuit, deadline, timing):
         source="search",
         deadline=deadline,
     )
-    return _search_board_lists(job, client, deadline, candidates, search_trace, found)
+    found = _search_board_lists(job, client, deadline, candidates, search_trace, found)
+    return _embedded_board_leads(job, client, deadline, seen_urls, found)
+
+
+def _embedded_board_leads(job, client, deadline, seen_urls, found):
+    """J-09: boards inside the company's own careers page, last and only for a job still not found.
+
+    Today's leads, their order and their result are untouched: a new lead can add a posting, never
+    take the place of one.
+    """
+    from src.enrichment import embedded_boards
+    settled = {OFFICIAL_FOUND_VERIFIED, OFFICIAL_MATCHED_UNVERIFIED, OFFICIAL_AMBIGUOUS, OFFICIAL_SEARCH_DEFERRED}
+    if found.status in settled:
+        embedded_boards.not_needed(job)
+        return found
+    tried = seen_urls | {entry.get("url") for entry in job.get("candidate_validation_trace") or ()}
+    listed = [candidate for candidate in embedded_boards.candidates(job, client, deadline=deadline)
+              if candidate.url not in tried]
+    if not listed or time.monotonic() >= deadline:
+        return found
+    from_board = resolve_from_candidates(job=job, client=client, candidates=listed, source="search", deadline=deadline)
+    return from_board if from_board.status in settled else found
 
 
 def mark_unpublished_board(job, candidate):

@@ -29,6 +29,7 @@ WITHDRAWN = "WITHDRAWN"         # my mark was undone
 SAVED_NOTICE = "SAVED_NOTICE"   # a saved description has a notice, but an alert came later: check once
 SAVED_READ = "SAVED_DESCRIPTIONS_READ"      # the one row without a record: the saved descriptions were read
 RECHECK_AFTER = timedelta(hours=24)
+LEFT_OUT = "posting check: left out for time"   # page_url of the row that gives a job the first place in the next check
 
 _SCHEMA = f"""CREATE TABLE IF NOT EXISTS {TABLE} (
     record_key VARCHAR NOT NULL,
@@ -128,8 +129,8 @@ def not_checked(job) -> bool:
 def _rows(connection, record_keys=None):
     if not _exists(connection, TABLE):
         return []
-    where, values = (" WHERE record_key <> ''", []) if record_keys is None else (
-        " WHERE record_key IN (SELECT unnest(?::VARCHAR[]))", [list(record_keys)])
+    where, values = (f" WHERE record_key <> '' AND page_url <> '{LEFT_OUT}'", []) if record_keys is None else (
+        f" WHERE page_url <> '{LEFT_OUT}' AND record_key IN (SELECT unnest(?::VARCHAR[]))", [list(record_keys)])
     return [dict(zip(_ROW, row)) for row in connection.execute(f"SELECT {', '.join(_ROW)} FROM {TABLE}{where}",
                                                                values).fetchall()]
 
@@ -322,6 +323,29 @@ def record_page(connection, record_key, url, state: PageState, *, final_url=None
         _write(connection, record_key, key, before["final_url"], before["state"], before["notice"], before["state_at"], now)
     else:
         _write(connection, record_key, key, link_key(final_url) or None, state.state, state.notice, now, now)
+
+
+def left_out_for_time(connection) -> set[str]:
+    """The records whose job the last posting check left out because its time was over."""
+    if not _exists(connection, TABLE):
+        return set()
+    return {key for key, in connection.execute(f"SELECT record_key FROM {TABLE} WHERE page_url = ? AND state = ?",
+                                               [LEFT_OUT, LEFT_OUT]).fetchall()}
+
+
+def save_left_out_for_time(connection, left_out, considered, now=None) -> None:
+    """``left_out`` come first in the next check; the other ``considered`` records lose that place.
+
+    It says nothing about a page: ``states`` never reads it."""
+    before = left_out_for_time(connection)
+    if not left_out and not before & set(considered):
+        return
+    initialize(connection)
+    now = now or _now()
+    for key in sorted(left_out):
+        _write(connection, key, LEFT_OUT, None, LEFT_OUT, "", now, now)
+    for key in sorted(before & set(considered) - set(left_out)):
+        _write(connection, key, LEFT_OUT, None, WITHDRAWN, "", now, now)
 
 
 def record_enrichment_pages(job, official_resolution=None) -> None:

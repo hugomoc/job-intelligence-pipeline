@@ -60,7 +60,14 @@ def step_for_url(url) -> str:
 
 
 def link(url) -> str:
-    return rj.safe_link(url) if url else "(no link)"
+    """The address without its private parts; a link that had some is counted in "Private values removed"."""
+    if not url:
+        return "(no link)"
+    cleaned, journal = rj.safe_link(url), rj.current()
+    if journal is not None and cleaned != str(url).strip():
+        with journal.lock:
+            journal.removed += 1
+    return cleaned
 
 
 # --- Real-time lines -----------------------------------------------------------------------------
@@ -946,26 +953,36 @@ def scoring_skip(job, reason) -> None:
     not_scored(job, words, assessment=rj.HAD_SCORE if already else rj.NOT_SCORED)
 
 
+# What the posting check learned about one job, in the order of its totals (J-24).
+POSTING_OUTCOMES = {"open": "confirmed open", "closed": "confirmed closed", "possibly_closed": "possibly closed",
+                    "no_answer": "asked without an answer", "blocked": "blocked", "not_asked": "not asked"}
 
-def posting_check(job, state, text, url=None) -> None:
-    """One check of a posting (13-closed-jobs): open, closed or not checked."""
+
+def posting_check(job, outcome, text) -> None:
+    """The one line of a job in 13-closed-jobs. Only a confirmed open or closed posting succeeded."""
     def write():
         journal = rj.current()
         if journal is None:
             return
-        if state is None:
-            journal.result("13-closed-jobs", job, rj.SKIPPED, text[:1].upper() + text[1:] + ".")
+        if outcome == "not_asked":
+            journal.result("13-closed-jobs", job, rj.SKIPPED, f"Not checked: {text}.")
             return
-        posting = {"CLOSED": "closed", "POSSIBLY_CLOSED": rj.NOT_CHECKED, "OPEN": "open", "ACTIVE": "open"}.get(
-            str(state), "open" if str(state) not in ("UNKNOWN", "") else rj.NOT_CHECKED)
-        journal.result("13-closed-jobs", job, rj.SUCCEEDED,
-                       f"Checked: {text}. Posting: {posting}" + (" (it may be closed)" if state == "POSSIBLY_CLOSED"
-                                                                  else "") + ".")
+        posting = outcome if outcome in ("open", "closed") else rj.NOT_CHECKED
+        shown = {"possibly_closed": "it may be closed", "no_answer": "no answer", "blocked": "the site blocked us"}.get(outcome)
+        journal.result("13-closed-jobs", job, rj.SUCCEEDED if posting == outcome else rj.FAILED,
+                       f"Checked: {text}. Posting: {posting}" + (f" ({shown})" if shown else "") + ".")
         journal.set_results(job, posting=posting, worked=True,
                             reasons=[rj.Reason(rj.CLOSED, "found by the posting check", "any")] if posting == "closed"
                             else ())
     rj.guarded(write)
 
+
+def posting_totals(metrics, not_asked) -> None:
+    """The totals of the posting check: every posting is counted once. ``not_asked``: {reason: jobs}."""
+    reasons = "; ".join(f"{why}: {count}" for why, count in sorted(not_asked.items(), key=lambda item: (-item[1], item[0])))
+    rj.step_note(f"Totals of the {metrics['candidates']} postings to check: "
+                 + "; ".join(f"{words}: {metrics[name]}" for name, words in POSTING_OUTCOMES.items())
+                 + (f" ({reasons})" if reasons else "") + ".", step="13-closed-jobs")
 
 
 # --- Far from home (J-11): what each step would otherwise have taken ---------------------------------

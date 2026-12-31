@@ -59,6 +59,14 @@ class HostPausedSkip(httpx.RequestError):
         super().__init__(f"Request not sent: {host} is rate-limited and paused until {_iso(until)} ({basis})")
 
 
+class BlockedHostSkip(HostPausedSkip):
+    """The posting check did not send the request: the host blocked us before in this run (J-24)."""
+
+    def __init__(self, host: str):
+        self.host, self.until = host, 0.0
+        httpx.RequestError.__init__(self, f"Request not sent: {host} blocked us earlier in this run")
+
+
 def _iso(until: float) -> str:
     return datetime.fromtimestamp(until, tz=timezone.utc).isoformat(timespec="seconds")
 

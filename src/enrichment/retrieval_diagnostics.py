@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 # Failure categories (distinct by design).
 ACCESS_DENIED = "access_denied"            # HTTP 401/403
@@ -33,11 +33,35 @@ PROTECTED_MEMBERSHIP = "protected_membership_page"  # not sent, or answered with
 _POSTING_ID_PARAMETERS = {"id", "jobid", "job_id", "reqid", "req_id", "requisitionid", "postingid", "posting_id"}
 
 
+def tracked_address(value: Any) -> str | None:
+    """The address an awstrack.me email link opens, which the link itself names; "" when it names none.
+
+    None for any other link. The rest of such a link is the reader's own: preference IDs and tokens."""
+    parsed = urlsplit(str(value))
+    host = (parsed.hostname or "").casefold()
+    if host != "awstrack.me" and not host.endswith(".awstrack.me"):
+        return None
+    named = re.match(r"/[A-Z]{1,3}0/(https?:(?:%2F|/){2}[^/]+)", parsed.path, re.IGNORECASE)
+    address = unquote(named[1]) if named else ""
+    return address if tracked_host(address) else ""
+
+
+def tracked_host(address: str) -> bool:
+    host = (urlsplit(address).hostname or "").casefold()
+    return bool(host) and host != "awstrack.me" and not host.endswith(".awstrack.me")
+
+
 def sanitize_url(value: Any) -> str | None:
-    """Host + path, plus only job-identity query parameters. No credentials."""
+    """Host + path, plus only job-identity query parameters. No credentials.
+
+    An awstrack.me link is written as the address it opens."""
     if not value:
         return None
     try:
+        tracked = tracked_address(value)
+        if tracked is not None:
+            return sanitize_url(tracked) if tracked else (
+                f"https://{urlsplit(str(value)).hostname}/[tracking link removed]")
         from src.enrichment.retrieval_policy import protected_alert_url
         from src.verified_posting_identity import JOB_ID_QUERY_PARAMETERS
         if protected := protected_alert_url(value):
