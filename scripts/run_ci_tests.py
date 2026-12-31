@@ -177,6 +177,7 @@ PYTEST_ONLY = {
     "src/test_consolidated_workflow.py",
     "src/test_combined_work_mode.py",
     "src/test_california_jobs.py",
+    "src/test_california_city_names.py",
     "src/test_far_jobs_hidden.py",
     "src/test_far_jobs_not_searched.py",
     "src/test_title_gap_jobs_not_scored.py",
