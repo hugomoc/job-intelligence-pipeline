@@ -207,6 +207,74 @@ POSSIBLE_TITLE_PATTERNS: tuple[TitlePattern, ...] = (
     TitlePattern(r"\b(staff|principal)\s+(data|analytics)\s+engineer\b", "staff/principal data engineer", "Very senior data role may be relevant after description review", 75),
 )
 
+# Target titles that the patterns above miss because of word order, punctuation, an abbreviation or
+# one extra data word (J-39). Tools are not checked against the resume here: ``critical_skill_gaps``
+# (src/job_admission.py) leaves out a title that asks for a tool the resume does not show.
+#
+# A family is its subject, then only the words in _DATA_WORDS, then the role.
+_DATA_WORDS = (
+    r"(?:and|data|sql|pl|plsql|t-sql|etl|elt|server|database|warehouse|warehousing|informatica|snowflake|dbt"
+    r"|looker|lookml|business intelligence|analytics|reporting|reports?|dashboards?|visualization|modeling"
+    r"|integration|solutions?|cloud|platform|senior|lead|staff|principal)"
+)
+
+
+def _family(subject: str, roles: str) -> str:
+    return rf"\b(?:{subject})\s+(?:{_DATA_WORDS}\s+){{0,4}}(?:{roles})\b"
+
+
+_LOOKER_ROLES = "developer|engineer|architect|architecture|analyst|consultant|specialist|modeler|sme"
+_LOOKER_TITLE = TitlePattern(
+    _family("looker|lookml", _LOOKER_ROLES)
+    + rf"|^(?:{_DATA_WORDS}\s+)*(?:{_LOOKER_ROLES})\b.*\b(?:looker|lookml)\b"
+    + r"|^(?:(?:senior|lead|and)\s+)*(?:looker|lookml)(?:\s+(?:and\s+)?(?:looker|lookml))*$",
+    "looker", "Looker role is a primary target job family", 88,
+)
+_STRONG_FAMILY_PATTERNS: tuple[TitlePattern, ...] = (
+    _LOOKER_TITLE,
+    TitlePattern(_family("business intelligence", "engineer"), "business intelligence engineer", "BI Engineer is a primary target job family", 92),
+    TitlePattern(_family("business intelligence", "developer"), "business intelligence developer", "BI Developer is a primary target job family", 90),
+    TitlePattern(_family("etl|elt", "developer|engineer|architect"), "etl developer", "ETL/ELT development is a primary target job family", 88),
+    TitlePattern(_family("snowflake", "architect"), "snowflake architect", "Snowflake architecture is a target job family", 84),
+)
+_POSSIBLE_FAMILY_PATTERNS: tuple[TitlePattern, ...] = (
+    TitlePattern(_family("business intelligence", "analyst"), "data analyst", "Analyst title may be relevant after description review", 65),
+    TitlePattern(_family("informatica", "developer|engineer|architect"), "informatica developer", "Data integration role may be relevant after description review", 65),
+    TitlePattern(r"(?<!simulation )\bdata\s+modell?er\b", "data modeler", "Data modeling role may be relevant after description review", 70),
+    TitlePattern(_family("sql|plsql|t-sql", "developer|engineer"), "sql developer", "SQL development may be relevant after description review", 62),
+    TitlePattern(_family("database", "developer"), "database developer", "Database development may be relevant after description review", 60),
+    # The same families with another role: "Data Engineering Lead", "BI Consultant", "Data Warehouse Developer".
+    TitlePattern(_family("business intelligence", "consultant|specialist|architect|lead|programmer analyst|analysts"),
+                 "business intelligence", "BI role may be relevant after description review", 65),
+    TitlePattern(r"\bdata engineers\b|" + _family("data engineering|analytics engineering", "(?:team |tech |technical )?lead|architect|consultant|specialist|analyst|engineer")
+                 + r"|^(?:senior\s+)?(?:technical|tech|team) lead (?:cloud )?data engineering\b|^(?:senior\s+)?(?:specialist|consultant) data engineering\b",
+                 "data engineering", "Data Engineering role may be relevant after description review", 70),
+    TitlePattern(_family("data warehouse|data warehousing", "developer|architect|consultant|specialist|analyst"),
+                 "data warehouse", "Data Warehouse role may be relevant after description review", 70),
+    TitlePattern(r"\bbig\s?data (?:engineer|developer|architect)\b", "big data", "Big data role may be relevant after description review", 64),
+    TitlePattern(r"\bdata\s+(?:integration|platform)\s+(?:(?:and|integration|operations|senior|lead)\s+){0,2}(?:engineer|architect|specialist)\b",
+                 "data platform", "Data platform role may be relevant after description review", 66),
+    TitlePattern(_family("etl|elt|sql|plsql", "analyst|specialist|consultant|lead"), "sql or etl analyst", "SQL or ETL role may be relevant after description review", 62),
+    TitlePattern(r"\binformatica\b(?:\s+\S+){0,3}\s+(?:developer|engineer|specialist|consultant)\b|\bintegration engineer informatica\b",
+                 "informatica developer", "Data integration role may be relevant after description review", 65),
+    TitlePattern(r"\bsnowflake\s+(?:data\s+)?(?:analytics\s+)?(?:and\s+)?(?:engineering\s+)?(?:consultant|specialist)\b",
+                 "snowflake", "Snowflake data role may be relevant after description review", 70),
+)
+# Words that make the title another job, whatever data words it has. Only for the titles above.
+_NOT_A_TARGET_ROLE = re.compile(
+    r"\b(?:manager|director|head|vp|vice president|president|chief|supervisor|advocate|recruiter|trainer|instructor|tutor)\b"
+    r"|(?:\b(?:sales|presales|customer|account|support|qa|test|java|oracle|salesforce|cobol|mainframe|software|application"
+    r"|full[ -]?stack|front[ -]?end|back[ -]?end)|(?<!\S)c(?:#|\+\+))"
+    rf"\s+(?:{_DATA_WORDS}\s+)*(?:developer|engineer|architect|analyst|consultant|specialist|modeler)\b"
+)
+# "Engineer, Hyperscale Analytics" is an engineer of something else; "Engineer, Data Analytics" is not.
+_OTHER_ANALYTICS = re.compile(rf"(?<!\S)(?!(?:{_DATA_WORDS}|advanced|business|enterprise)\s)\S+\s+analytics$")
+# "Engineer, Data" is "Data Engineer": level, role and subject, when nothing else comes before the role.
+_ROLE_FIRST = re.compile(
+    r"^(?P<level>(?:(?:senior|lead|staff|principal)\s+)*)(?P<role>developer|engineer|analyst|architect|modell?er|consultant)\b"
+    r"(?:[\s|]+(?:senior|lead|staff|principal|i{1,3}|iv|v|\d+))*[\s|]+(?:(?:with|of|for|in)\s+)?(?P<subject>[^|]+)(?P<rest>.*)$"
+)
+
 EXCLUDED_TITLE_SQL_REGEX = "|".join(
     f"({pattern.regex})"
     for pattern in (
@@ -250,6 +318,50 @@ def _match_first(
         if re.search(pattern.regex, normalized_title):
             return pattern
 
+    return None
+
+
+def _title_readings(title: str | None, normalized_title: str) -> list[str]:
+    """The title as a target pattern may read it: abbreviations written out, and the subject before the role.
+
+    For the decision only. ``normalize_job_title`` stays as it is, because duplicate detection and job
+    identity use it.
+    """
+    readings = [re.sub(r"\beng\b", "engineer", normalized_title)]
+    # normalize_job_title drops the punctuation; here it still says where the subject ends.
+    marked = re.sub(r"[()\[\]{}|,:;]+|\s[-–—]+\s|[–—]", " | ", (title or "").casefold())
+    parts = [re.sub(r"\beng\b", "engineer", normalize_job_title(part.replace("/", " and "))) for part in marked.split("|")]
+    found = _ROLE_FIRST.match(" | ".join(part for part in parts if part))
+    if found:
+        role, rest = found["role"], found["rest"].replace("|", " ")
+        subject = found["subject"].strip()
+        if role == "engineer":
+            subject = re.sub(r"\s+engineering$", "", subject)
+        first, _, others = subject.partition(" and ")
+        ways = [(subject, ""), (first, others)]
+        if subject.startswith("business intelligence "):            # clear also with more text after it
+            ways.append(("business intelligence", subject.removeprefix("business intelligence ")))
+        for before, after in ways:
+            if role == "engineer" and _OTHER_ANALYTICS.search(before):
+                continue
+            readings.append(" ".join(f"{found['level']} {before} {role} {after} {rest}".split()))
+    return list(dict.fromkeys(readings))
+
+
+def _another_reading(title: str | None, normalized_title: str) -> tuple[TitleCategory, TitlePattern] | None:
+    """The target family of a title that no pattern recognised as written. Every exclusion is asked first."""
+    readings = _title_readings(title, normalized_title)
+    excluded = JUNIOR_TITLE_PATTERNS + MANAGEMENT_TITLE_PATTERNS + EXCLUDED_TITLE_PATTERNS
+    for reading in readings:
+        if _NOT_A_TARGET_ROLE.search(reading) or _match_first(reading, excluded) or _scoring_exclusion(title, reading):
+            return None
+    for category, patterns in (
+        (STRONG_MATCH, STRONG_TITLE_PATTERNS + _STRONG_FAMILY_PATTERNS),
+        (POSSIBLE_MATCH, POSSIBLE_TITLE_PATTERNS + _POSSIBLE_FAMILY_PATTERNS),
+    ):
+        for reading in readings:
+            if found := _match_first(reading, patterns):
+                return category, found
     return None
 
 
@@ -366,6 +478,10 @@ def classify_job_title(title: str | None) -> TitleClassification:
             normalized_title=normalized_title,
         )
 
+    if another := _another_reading(title, normalized_title):
+        category, pattern = another
+        return TitleClassification(category, pattern.score, pattern.reason, pattern.matched_pattern, normalized_title)
+
     return TitleClassification(
         category=POSSIBLE_MATCH,
         score=50,
@@ -388,19 +504,23 @@ def is_excluded_job_title(title: str | None) -> bool:
     return classify_job_title(title).category == FILTERED_OUT
 
 
-def classify_scoring_title(title: str | None) -> TitleClassification:
-    """Apply the existing title policy and narrow fallback exclusions for scoring."""
-    classification = classify_job_title(title)
-    if classification.matched_pattern:
-        return classification
-    normalized_title = classification.normalized_title
+def _scoring_exclusion(title: str | None, normalized_title: str) -> TitlePattern | None:
+    """The fallback exclusions, for a title that no pattern recognises."""
     match = _match_first(normalized_title, _SCORING_EXCLUSIONS)
     if not match and not re.search(_DATA_ROLE_GUARD, normalized_title):
         if _DOTNET_RAW.search(title or ""):
             match = _match_first(normalized_title, (_DOTNET_DEVELOPER,))
         if not match:
             match = _match_first(normalized_title, _REFINED_SCORING_EXCLUSIONS)
-    if match:
+    return match
+
+
+def classify_scoring_title(title: str | None) -> TitleClassification:
+    """Apply the existing title policy and narrow fallback exclusions for scoring."""
+    classification = classify_job_title(title)
+    if classification.matched_pattern:
+        return classification
+    if match := _scoring_exclusion(title, classification.normalized_title):
         return TitleClassification(FILTERED_OUT, match.score, match.reason,
-                                   match.matched_pattern, normalized_title)
+                                   match.matched_pattern, classification.normalized_title)
     return classification
