@@ -226,8 +226,8 @@ def matched_posting(job, website, alert=None, client=None):
             job, stage="named_website", url=result.final_url, result=result, method="already_read",
             identity="rejected: " + reason if reason else f"accepted: same job, on {site}, the website that JobRight names")
         if not reason:
-            accepted.setdefault(company_pages._posting_key(result.final_url), result)
-    if len(accepted) != 1:
+            accepted.setdefault(company_pages.posting_identity(result), result)
+    if len(company_pages.different_postings(accepted)) != 1:
         return None
     result = next(iter(accepted.values()))
     reason = (f"same company, title and place on {site}, the company website that JobRight names; "

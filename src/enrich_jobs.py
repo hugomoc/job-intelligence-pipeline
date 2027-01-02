@@ -2749,6 +2749,11 @@ def process_enrichment_batch(
                 job=job,
                 error=error,
             )
+            try:
+                from src.enrichment.company_pages import settle
+                settle(job)          # a page read before the failure keeps its link (J-40)
+            except Exception as page_error:
+                log(f"Employer page not decided [record_key={job.get('record_key')}]: {type(page_error).__name__}")
 
         # Per-provider events survive failures, fallbacks and cache hits. Log one
         # sanitized URL per line so the existing line limit cannot hide a result.
@@ -3328,10 +3333,11 @@ def save_enrichment_attempt(
 ) -> EnrichmentSaveOutcome | None:
     from src import closed_jobs
     closed_jobs.record_enrichment_pages(job, official_resolution)
-    from src.enrichment import company_pages, other_copies, readable_copies
+    from src.enrichment import company_pages, readable_copies
     if job.get("paid_search_completed"):
         # Before anything can end this save early: an answered search is never paid for again.
         readable_copies.record_search(job["record_key"])
+    company_pages.record_employer_page(job)     # J-40: also when the rest of this save ends early or fails
     final_status = status or result.status
     alert_withheld = bool(job.get("original_alert_withheld"))
     if official_resolution is None and (
@@ -3602,10 +3608,9 @@ def save_enrichment_attempt(
                 attempt_evidence = list(previous_official[14:22])
                 description_source = previous_official[22]
                 ownership_link = previous_official[23]
+            source_page = company_pages.source_address(description_update) if description_update is not None else None
             if readable_copies.is_copy(description_update):
-                description_source = description_update.extraction_method   # whatever link is kept
-                if description_source in (company_pages.COMPANY_SITE, other_copies.OTHER_SITE):
-                    company_pages.save_link(connection, job["record_key"], description_update.final_url)
+                description_source, source_page = company_pages.description_origin(job, description_update)   # whatever link is kept
             if ownership_entry_id is not None:
                 # Re-check registry authority INSIDE the write transaction: an
                 # entry that expired, was contradicted or quarantined since
@@ -3713,6 +3718,7 @@ def save_enrichment_attempt(
                      bool(description_update_trusted)],
                 ).fetchone()
                 if saved_description is not None:
+                    company_pages.save_link(connection, job["record_key"], source_page)     # J-40: every source
                     description_updated = previous_description[0] != saved_description[0]
                     saved_complete = assess_description_quality(saved_description[0]).full_jd
                     newly_recovered_complete = (
@@ -3839,6 +3845,9 @@ def update_job_description(
                     bool(trusted_official),
                 ],
             ).fetchall()
+            if changed:
+                from src.enrichment.company_pages import save_link, source_address
+                save_link(connection, job["record_key"], source_address(result))
             if changed and trusted_official:
                 supersede_attachment(connection, job["record_key"])
             connection.execute("COMMIT")
@@ -4205,6 +4214,7 @@ def process_enrichment_job(
     defer_description_write: bool = False,
 ) -> EnrichmentProcessingResult:
     """Fetch/validate a description, falling back to official pages if needed."""
+    from src.enrichment.company_pages import settle
     # Run-local only: diagnostics never become identity evidence or AI input.
     job["enrichment_timing"] = {}
     job["public_search_diagnostics"] = []
@@ -4215,6 +4225,8 @@ def process_enrichment_job(
     job["embedded_ats_leads"] = {}
     job["paid_search_redeferred"] = False
     job["paid_search_completed"] = False
+    job["employer_pages"] = []                     # the company's own pages that are this job (company_pages.settle)
+    job["description_page_unknown"] = False
     job["paid_search_stages_completed"] = frozenset()
     job["public_search_owed"] = job["original_alert_withheld"] = job["official_outcome_unchanged"] = False
     job["employer_stages_ran"] = False
@@ -4603,8 +4615,8 @@ def process_enrichment_job(
     if paused_hosts:
         search_ready = False
         if not updated and (known_posting is not None or not has_link()):
-            for kept in ("ambiguous_direct_candidates", "rejected_postings", "pages_read"):
-                job.pop(kept, None)
+            job.pop("ambiguous_direct_candidates", None)
+            settle(job, pending_description, wanted=not agency and not has_link())
             job["employer_stages_ran"] = direct_ran
             return _deferred_for_hosts(job, pauses, trace_stage)
         # What this run did establish is saved below; the rest stays owed.
@@ -4734,8 +4746,8 @@ def process_enrichment_job(
         # Nothing was retrieved this time: the earlier deferral stands as written.
         job["paid_search_redeferred"] = bool(reused_stages) and not (source_fetched or direct_ran)
     job.pop("ambiguous_direct_candidates", None)
-    job.pop("rejected_postings", None)
-    job.pop("pages_read", None)
+    settle(job, pending_description, wanted=not agency and not has_link()
+           and not (source_fetched and reading(job, source_result).state == "CLOSED"))
 
     return EnrichmentProcessingResult(
         result=result,

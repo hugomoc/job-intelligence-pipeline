@@ -2363,8 +2363,9 @@ def load_all_jobs(
         from src.enrichment import company_pages, jsearch_copies
         company_pages.attach_links(connection, jobs)
         for job in jobs:        # R-01: the gates above were worked out before these addresses were known
-            if kind := gated_alerts and job.get("company_page_url") and gated_alerts.get(gated_url_key(job["company_page_url"])):
-                job["recovered_link_gates"]["company_page_url"] = kind
+            for field in ("company_page_url", "description_page_url", "employer_page_url"):
+                if kind := gated_alerts and job.get(field) and gated_alerts.get(gated_url_key(job[field])):
+                    job["recovered_link_gates"][field] = kind
         jsearch_copies.attach_publishers(connection, jobs)
 
     for job in jobs:

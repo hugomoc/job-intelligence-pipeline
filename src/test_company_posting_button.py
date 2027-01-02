@@ -128,6 +128,7 @@ REFUSED = [
     PAGE + "/apply", PAGE + "/Apply/", PAGE + "/apply/step-1", PAGE + "/application", PAGE + "/application-form",
     PAGE + "/apply-now", PAGE + "/login", PAGE + "/sign_in", PAGE + "/register", PAGE + "/registration/1",
     PAGE + "/sign-up", PAGE + "/%61pply", PAGE + "?mode=apply", SITE + "/jobs/data-engineer/apply",
+    PAGE + "/apply%2Fstep-1", PAGE + "/applications/step-1", SITE + "/jobs/data-engineer-boston/apply/12345",
     SITE + "/apply?gh_jid=4567",
 ]
 
