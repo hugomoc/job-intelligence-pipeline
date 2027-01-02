@@ -187,21 +187,21 @@ def test_scoring_queues_filter_titles_and_keep_rule_zero_and_residency() -> None
 PRESERVED_SCORING_BASELINE = {
     "BI Developer": ("STRONG_MATCH", "business intelligence developer"),
     "BI Engineer": ("STRONG_MATCH", "business intelligence engineer"),
-    "SQL Developer": ("POSSIBLE_MATCH", None),
+    "SQL Developer": ("POSSIBLE_MATCH", "sql developer"),  # a target since J-39
     "SQL Programmer": ("POSSIBLE_MATCH", None),
-    "SQL Server Developer": ("POSSIBLE_MATCH", None),
-    "ETL Developer": ("POSSIBLE_MATCH", None),
+    "SQL Server Developer": ("POSSIBLE_MATCH", "sql developer"),  # a target since J-39
+    "ETL Developer": ("STRONG_MATCH", "etl developer"),  # a target since J-39
     "Looker Developer": ("STRONG_MATCH", "looker"),
     "PySpark Developer": ("POSSIBLE_MATCH", None),
     "Data Engineer": ("STRONG_MATCH", "data engineer"),
     "Senior Data Engineer": ("STRONG_MATCH", "data engineer"),
     "Data Platform Engineer": ("POSSIBLE_MATCH", "data platform"),
     "Data Warehouse Engineer": ("STRONG_MATCH", "data warehouse engineer"),
-    "Data Warehouse Developer": ("POSSIBLE_MATCH", None),
+    "Data Warehouse Developer": ("POSSIBLE_MATCH", "data warehouse"),
     "Snowflake Developer": ("STRONG_MATCH", "snowflake engineer"),
     "Analytics Engineer": ("STRONG_MATCH", "analytics engineer"),
     "Senior Analytics Engineer": ("STRONG_MATCH", "analytics engineer"),
-    "Database Developer": ("POSSIBLE_MATCH", None),
+    "Database Developer": ("POSSIBLE_MATCH", "database developer"),  # a target since J-39
     "Data Strategist": ("POSSIBLE_MATCH", None),
     "Analytics Strategist": ("POSSIBLE_MATCH", None),
 }
@@ -269,9 +269,9 @@ NET_LOOKALIKE_SCORING_BASELINE = {
     ".Network Developer": ("POSSIBLE_MATCH", None),
     ".NetSuite Developer": ("POSSIBLE_MATCH", None),
     "SQL Programmer": ("POSSIBLE_MATCH", None),
-    "SQL Server Developer": ("POSSIBLE_MATCH", None),
-    ".NET ETL Developer": ("POSSIBLE_MATCH", None),
-    "Data Warehouse Developer – .NET": ("POSSIBLE_MATCH", None),
+    "SQL Server Developer": ("POSSIBLE_MATCH", "sql developer"),  # a target since J-39
+    ".NET ETL Developer": ("STRONG_MATCH", "etl developer"),  # a target since J-39
+    "Data Warehouse Developer – .NET": ("POSSIBLE_MATCH", "data warehouse"),
 }
 
 
