@@ -8,7 +8,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 
 from src.enrichment.ats.greenhouse import greenhouse_posting_scope
-from src.enrichment.company_pages import alert_opens_posting, posting_for_button
+from src.enrichment.company_pages import alert_opens_posting, description_page, posting_for_button
 from src.enrichment.official_job_resolver import is_aggregator_job
 from src.enrichment.retrieval_policy import unsafe_alert_link, unsafe_recovered_link
 from src.residency_eligibility import residency_restriction
@@ -172,7 +172,7 @@ def missing_link_state(job: dict[str, Any], now=None) -> tuple[str, str]:
 
 def select_job_open_target(job: dict[str, Any]) -> JobOpenTarget:
     """Verified careers/ATS posting, then a matched posting, then the company's own saved page,
-    then a permitted alert link.
+    then a permitted alert link, and last the page the description was read from.
 
     Every tier passes the same destination policy, whatever the alert's source.
     """
@@ -181,6 +181,10 @@ def select_job_open_target(job: dict[str, Any]) -> JobOpenTarget:
     unsafe["apply_url"] = unsafe_alert_link(job)   # its shape, or the page it was seen to open
     company_page = posting_for_button(job)         # before a blocked alert link, maybe this very page, is removed
     target = _select_job_open_target(dict(job, **{field: None for field, reason in unsafe.items() if reason}), company_page)
+    if not target.url and (source_page := description_page(job)):
+        # J-40: a job whose description was read from a page that may be opened is never without a link.
+        target = JobOpenTarget("Open description source", source_page,
+                               "The page this description was read from; not an employer link.")
     if not target.url:
         # The fit recommendation stands; only the destination is missing.
         if unsafe["official_job_url"] and job.get("official_url_status") == "FOUND_VERIFIED":

@@ -1033,6 +1033,11 @@ def test_r2_observed_gate_survives_later_runs(monkeypatch, retry):
             with database.get_connection() as connection:
                 connection.execute("UPDATE job_enrichment_attempts SET official_job_url = NULL,"
                                    " official_url_status = 'OFFICIAL_NOT_FOUND', final_url = NULL")
+            # J-40: the page its description was read from is still known. The gated alert is never offered.
+            target = select_job_open_target(snapshot_card("job1"))
+            assert (target.label, target.url) == ("Open description source", CAREERS_POST)
+            with database.get_connection() as connection:
+                connection.execute("DELETE FROM company_page_links")
             assert select_job_open_target(snapshot_card("job1")).url is None
         else:
             assert_no_link_is_shown("job1")

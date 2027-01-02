@@ -94,6 +94,8 @@ def test_a_listing_gives_the_text_only_and_the_card_names_the_publisher(ask):
     assert attempt("job1")["official_url_status"] == "OFFICIAL_NOT_FOUND"
     assert "ziprecruiter" not in str(select_job_open_target(row).url)
     with database.get_connection() as connection:
+        # J-40: the address of an application is not the page that the text came from, and is saved nowhere.
+        assert not connection.execute("SELECT url FROM company_page_links").fetchall()
         jsearch.attach_publishers(connection, [row])
     card = compact_card_app(description_source="copy_jsearch", jsearch_publisher=row["jsearch_publisher"])
     assert any("Description from Google job listings (via ZipRecruiter)" in item.value for item in card.caption)

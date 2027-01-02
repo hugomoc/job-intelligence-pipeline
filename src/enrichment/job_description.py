@@ -13,7 +13,7 @@ import json
 import re
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qsl, unquote, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
@@ -130,6 +130,9 @@ class JobDescriptionResult:
     # The page's own <h1> and <title>, only for the description of a company's site
     # (company_pages). Never evidence for a link.
     page_headings: tuple[str, ...] = ()
+    # Different jobs in the page's JobPosting data when none of them is known to be this page
+    # (page_opening): with two or more, no text, title or number of the page is used (J-40).
+    postings_listed: int = 0
     # Ashby only: the places with the work type its page states. Saved and shown instead of
     # ``resolved_location``, which still decides which alerts the posting matches (J-21).
     stated_location: str | None = None
@@ -496,12 +499,33 @@ def job_countries(node: dict) -> list[str]:
     return list(dict.fromkeys(filter(None, found)))
 
 
+def _own_parameters(address) -> set:
+    """The parameters of an address that can say which page it is: no tracking ones."""
+    from src.verified_posting_identity import TRACKING_QUERY_PARAMETERS
+    return {(name.casefold(), value) for name, value in parse_qsl(urlparse(address).query)
+            if name.casefold() not in TRACKING_QUERY_PARAMETERS and not name.casefold().startswith("utm_")}
+
+
+_JOB_PARAMETER = re.compile(r"id|.*(?:job|req|opportunit|posting|position|vacanc|opening|jid).*")
+_MARKETING_PARAMETER = re.compile(r"campaign|source|src|track|click|medium|promo|refer|utm|mkt")
+
+
+def _job_parameters(address) -> set:
+    """The parameters that can name one job: never a marketing or tracking one, whatever its value."""
+    from src.verified_posting_identity import JOB_ID_QUERY_PARAMETERS
+    return {(name, value) for name, value in _own_parameters(address)
+            if name in JOB_ID_QUERY_PARAMETERS or _JOB_PARAMETER.fullmatch(name) and not _MARKETING_PARAMETER.search(name)}
+
+
 def _same_page(left: Any, right: str | None) -> bool:
     if not isinstance(left, str) or not left.strip() or not right:
         return False
-    a, b = urlparse(left.strip()), urlparse(right)
-    return ((a.hostname or "").casefold() == (b.hostname or "").casefold()
-            and a.path.rstrip("/") == b.path.rstrip("/"))
+    left = left.strip()
+    a, b = urlparse(left), urlparse(right)
+    # What the node's own address asks for must be in the page's, and a job number in the page's must be in
+    # the node's: ?opportunity=1 is neither ?opportunity=2 nor the address without a number.
+    return ((a.hostname or "").casefold() == (b.hostname or "").casefold() and a.path.rstrip("/") == b.path.rstrip("/")
+            and _own_parameters(left) <= _own_parameters(right) and _job_parameters(right) <= _own_parameters(left))
 
 
 def _company_key(value: str | None) -> str:
@@ -539,25 +563,123 @@ def job_posting_nodes(soup: BeautifulSoup) -> list[dict]:
     return nodes
 
 
+def _posting_number(node) -> str:
+    identifier = node.get("identifier")
+    value = identifier.get("value") if isinstance(identifier, dict) else identifier
+    return str(value).strip().casefold() if isinstance(value, (str, int)) else ""
+
+
+def _posting_address(node) -> str:
+    return str(node.get("url") or "").strip().rstrip("/")
+
+
+def _posting_title(node) -> str:
+    return " ".join(html_fragment_to_text(node.get("title")).casefold().split())
+
+
+def _names_number(address, number) -> bool:
+    """The job number stands in the address: in its path or in a parameter that names a job."""
+    text = unquote(" ".join([urlparse(address).path, *(value for _, value in _job_parameters(address))])).casefold()
+    return bool(len(number) >= 4 and re.search(r"\d", number)
+                and re.search(rf"(?<![a-z0-9]){re.escape(number)}(?![a-z0-9])", text))
+
+
+def _posting_company(node) -> str:
+    return organization_name(node.get("hiringOrganization")) or ""
+
+
+def _other_employer(left, right) -> bool:
+    """Both nodes state an employer and the names are not equivalent. A missing name contradicts nothing."""
+    from src.enrichment.readable_copies import same_company
+    companies = _posting_company(left), _posting_company(right)
+    return all(companies) and not same_company(*companies)
+
+
+def _same_opening(left, right) -> bool:
+    """Two JobPosting nodes of one page are one opening, for example repeated for each of its places.
+
+    Another title or another employer is another opening. One number with two titles is the company's
+    number, not the job's. Without a number on both, the addresses decide, every parameter included.
+    Without any of these, the title needs the same stated employer or the same text: a missing employer
+    is no proof that two openings are one.
+    """
+    if _posting_title(left) != _posting_title(right) or _other_employer(left, right):
+        return False
+    numbers, addresses = (_posting_number(left), _posting_number(right)), (_posting_address(left), _posting_address(right))
+    if all(numbers):
+        return numbers[0] == numbers[1]
+    if all(addresses):
+        return addresses[0] == addresses[1]
+    if any(numbers) and any(addresses) and not (any(map(all, zip(numbers, addresses)))):
+        return _names_number("".join(addresses), "".join(numbers))
+    texts = [" ".join(build_structured_description(node).casefold().split()) for node in (left, right)]
+    return bool(_posting_company(left) and _posting_company(right)) or bool(texts[0]) and texts[0] == texts[1]
+
+
+def _openings(nodes) -> list[list[dict]]:
+    """The page's different openings, each with its nodes in document order.
+
+    The best identified nodes lead. A node joins the one opening that it fits and contradicts nowhere; one
+    that fits several stays alone, so the order of the page never decides whose text it is.
+    """
+    groups: list[list[int]] = []
+    for index in sorted(range(len(nodes)), key=lambda i: (
+            not _posting_number(nodes[i]), not _posting_address(nodes[i]), not _posting_company(nodes[i]), i)):
+        fits = [group for group in groups if any(_same_opening(nodes[other], nodes[index]) for other in group)
+                and not any(_other_employer(nodes[other], nodes[index]) for other in group)]
+        if len(fits) == 1:
+            fits[0].append(index)
+        else:
+            groups.append([index])
+    return [[nodes[index] for index in sorted(group)] for group in sorted(groups, key=min)]
+
+
+def page_opening(nodes, page_url) -> tuple[list[dict], int]:
+    """(nodes of the one opening that the page is, how many it lists when that is not known, else 0).
+
+    The opening is known by its own address, else by a job number in the page's address. When two fit, only
+    the exact address decides. An only opening is the page's, and is counted once when nothing proves it.
+    Several openings of which none is proven give no nodes: nothing of any of them is used.
+    """
+    openings = _openings(nodes)
+    for fits in (lambda node: _same_page(node.get("url"), page_url),
+                 lambda node: _names_number(page_url or "", _posting_number(node))):
+        bound = [(group, own) for group in openings if (own := [node for node in group if fits(node)])]
+        if len(bound) > 1:
+            bound = [(group, own) for group, own in bound if any(_posting_address(node) == str(page_url).rstrip("/") for node in own)]
+            if len(bound) != 1:
+                break
+        if bound:
+            group, own = bound[0]
+            return own[:1] + [node for node in group if node is not own[0]], 0
+    return (openings[0] if len(openings) == 1 else []), len(openings)
+
+
 def extract_json_ld_job_metadata(
     soup: BeautifulSoup,
     page_url: str | None = None,
 ) -> dict[str, str | None]:
     """Metadata of the exact posting's JobPosting node.
 
-    A node whose ``url`` is this page is the posting's own node. Without such a
-    node the first JobPosting is used as before, but when several JobPosting
-    nodes report different hiring organizations the company is ambiguous and
-    is flagged as conflicting rather than taken from an arbitrary node.
+    ``page_opening`` says which opening the page is. When it lists several and none is known to be it,
+    only what all of them state alike is used: never one opening's title, place or number (J-40). Several
+    hiring organizations make the company ambiguous, which is flagged as a conflict.
     """
     nodes = job_posting_nodes(soup)
     if not nodes:
         return {}
-    bound = [node for node in nodes if _same_page(node.get("url"), page_url)]
+    own, listed = page_opening(nodes, page_url)
     companies = {_company_key(organization_name(node.get("hiringOrganization"))) for node in nodes}
     companies.discard("")
-    conflict = not bound and len(companies) > 1
-    for node in (bound or nodes)[:1]:
+    conflict = bool(listed) and len(companies) > 1
+    if not own:
+        stated = {"title": {html_fragment_to_text(node.get("title")) for node in nodes},
+                  "company": {organization_name(node.get("hiringOrganization")) for node in nodes},
+                  "location": {location_text(node.get("jobLocation")) for node in nodes}}
+        metadata = {key: (next(iter(values)) or None) if len(values) == 1 else None for key, values in stated.items()}
+        metadata.update({key + "_source": "jobposting_json_ld" if metadata[key] else None for key in stated})
+        return {**metadata, "job_id": None, "job_id_source": None, **({"company_conflict": True} if conflict else {})}
+    for node in own[:1]:
         identifier = node.get("identifier")
         metadata = {
             "title": html_fragment_to_text(node.get("title")) or None,
@@ -699,7 +821,7 @@ def extract_ats_metadata(soup: BeautifulSoup, url: str) -> dict:
     if (host.endswith(".myworkdayjobs.com") or host.endswith(".myworkdaysite.com")) and "/job/" in parsed.path:
         # An explicit employer statement in the posting is independent evidence.
         # Do not infer an employer name from a tenant slug or expected company.
-        description = extract_json_ld_description(soup)
+        description = extract_json_ld_description(soup, url)
         match = re.search(r"(?:^|[.\n])\s*([A-Z][A-Za-z0-9&' -]{1,70}?) is an Equal Opportunity Employer\b", description)
         if match and not metadata.get("company"):
             metadata["company"] = match.group(1).strip()
@@ -709,58 +831,12 @@ def extract_ats_metadata(soup: BeautifulSoup, url: str) -> dict:
 
 def extract_json_ld_description(
     soup: BeautifulSoup,
+    page_url: str | None = None,
 ) -> str:
-    candidates: list[str] = []
-
-    scripts = soup.find_all(
-        "script",
-        attrs={
-            "type": (
-                "application/ld+json"
-            )
-        },
-    )
-
-    for script in scripts:
-        raw_json = script.string
-
-        if not raw_json:
-            raw_json = script.get_text(
-                strip=True
-            )
-
-        if not raw_json:
-            continue
-
-        try:
-            payload = json.loads(raw_json)
-        except json.JSONDecodeError:
-            continue
-
-        for node in walk_json(payload):
-            if not is_job_posting_type(
-                node.get("@type")
-            ):
-                continue
-
-            description = (
-                build_structured_description(
-                    node
-                )
-            )
-
-            if description:
-                candidates.append(
-                    description
-                )
-
-    if not candidates:
-        return ""
-
-    return max(
-        candidates,
-        key=count_words,
-    )
+    """The longest JobPosting text of the page's own opening, never of another one listed there (J-40)."""
+    own, _ = page_opening(job_posting_nodes(soup), page_url)
+    texts = [build_structured_description(node) for node in own]
+    return max(texts, key=count_words, default="")
 
 
 def extract_selector_description(
@@ -933,7 +1009,7 @@ def _extract_job_description(requested_url, final_url, http_status, html_text, e
         )
 
     description = (
-        extract_json_ld_description(soup)
+        extract_json_ld_description(soup, final_url or requested_url)
     )
     from src.enrichment.official_job_resolver import ats_type_for_url
     if count_words(description) < MINIMUM_USEFUL_DESCRIPTION_WORDS and not ats_type_for_url(page_url):
@@ -947,6 +1023,7 @@ def _extract_job_description(requested_url, final_url, http_status, html_text, e
             return policy_skipped_result(requested_url, f"https://{parts.hostname or ''}{parts.path}", gate)
 
     extraction_method = "json_ld"
+    listed = 0 if breezy else page_opening(job_posting_nodes(soup), page_url)[1]
     if breezy:
         description = normalize_description_text(BeautifulSoup(
             breezy['description'], 'html.parser').get_text('\n', strip=True))
@@ -959,6 +1036,8 @@ def _extract_job_description(requested_url, final_url, http_status, html_text, e
         host = urlparse(page_url).hostname or ""
         if host == "linkedin.com" or host.endswith(".linkedin.com"):
             selector_description = extract_linkedin_selector_description(soup, page_url, canonical_url)
+        elif not breezy and len(_openings(job_posting_nodes(soup))) > 1:
+            selector_description = ""       # J-40: the visible text of several openings is not one job's
         else:
             selector_description = extract_selector_description(soup)
 
@@ -1000,9 +1079,12 @@ def _extract_job_description(requested_url, final_url, http_status, html_text, e
             description=description,
             word_count=word_count,
             error_message=(
+                f"The page lists {listed} openings and none of them is known to be this page."
+                if listed > 1 and not description else
                 "No sufficiently complete job "
                 "description was found."
             ),
+            postings_listed=listed,
             resolved_title=metadata.get("title"),
             resolved_company=metadata.get("company"),
             resolved_location=metadata.get("location"),
@@ -1039,6 +1121,7 @@ def _extract_job_description(requested_url, final_url, http_status, html_text, e
         company_evidence_conflict=bool(metadata.get("company_conflict")),
         page_headings=tuple(text for tag in (*soup.find_all("h1")[:2], soup.title) if tag is not None
                             and (text := " ".join(tag.get_text(" ", strip=True).split()))),
+        postings_listed=listed,
         stated_location=metadata.get("stated_location"),
         resolved_employer_website=breezy.get('employer_public_url') or hosted_employer_website(
             soup, final_url or requested_url),

@@ -406,6 +406,9 @@ def test_known_boards_are_read_whole_once_a_day_with_older_jobs(world):
     world.web.boards["acme"] = [old, posting(2, title="Account Manager")]
     world.run()
     assert ("Senior Data Engineer", "Acme Analytics", "greenhouse") in world.jobs()
+    # J-40: a new job keeps the page of its description.
+    assert world.rows("""SELECT count(*) FROM company_page_links JOIN raw_jobs USING (record_key)
+                         WHERE url = apply_url AND source = 'greenhouse' AND company_name = 'Acme Analytics'""")[0][0] >= 1
     world.run(again=True)
     assert not world.web.hosts["boards-api.greenhouse.io"]
     world.today += DAY

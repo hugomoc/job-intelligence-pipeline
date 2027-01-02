@@ -17,6 +17,7 @@ from src.ats_search import boards as sites
 from src.ats_search import filters, page_text
 from src.ats_search.boards import Board, Listing
 from src.ats_search.settings import Settings, normalized
+from src.enrichment.company_pages import save_link as save_page
 
 JOBS, BOARDS, DATES = "ats_jobs", "ats_boards", "ats_search_dates"
 FOLDER = "Job board search"
@@ -406,6 +407,8 @@ def _update_job(connection, record_key, copies, row, linked, now) -> bool:
         if pasted and record_key in linked and text != description:
             supersede_attachment(connection, record_key)
         _save_link(connection, record_key, dict(row, description=text), now, own_text=own_text)
+        if text and text != description and text == row["description"]:
+            save_page(connection, record_key, row["url"])       # J-40: the page this description came from
         if changed:
             _retire_score(connection, copies)
         connection.execute("COMMIT")
@@ -430,6 +433,7 @@ def _insert_job(connection, row, now) -> str:
                            [*fields.values(), *_title_fields(row["title"], True)])
         if row["description"]:
             _save_link(connection, record_key, row, now)
+            save_page(connection, record_key, row["url"])
         connection.execute("COMMIT")
     except Exception:
         connection.execute("ROLLBACK")
