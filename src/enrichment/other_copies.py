@@ -4,7 +4,7 @@ The search often returns a readable page of the job on a site that is neither th
 nor a job board the app knows: 47 failed jobs of the December 24 run had one that was never
 opened. Up to three are read, after the alert's own page, Built In and Dice, for the description
 only. The page must show the same job by itself: the full title, the company, the place, a full
-description and no closed notice. It never becomes a job link.
+description and no closed notice. It is never stored as a job link.
 
 Sites that refuse automatic reading or need an account are never opened, and one refusal ends
 the reading of that site for the whole run.

@@ -36,7 +36,7 @@ def used(row):
     return row["state"] == "FULL_JD" and row["description_source"] == "copy_company"
 
 
-def test_costar_page_gives_the_description_and_no_job_link(monkeypatch):
+def test_costar_page_gives_the_description_and_no_stored_job_link(monkeypatch):
     world = World({COSTAR: costar(), COPY: copy_page(), ALERT: page()}, hits=[COPY, COSTAR])
     with recovery(monkeypatch, [job(**COSTAR_JOB)]):
         run(world)
@@ -44,7 +44,8 @@ def test_costar_page_gives_the_description_and_no_job_link(monkeypatch):
         assert stored() == "FULL_JD" and row["description_source"] == "copy_company"
         assert saved["official_url_status"] == "OFFICIAL_NOT_FOUND" and not saved["official_job_url"]
         assert not row["resolved_candidate_url"] and not row["verified_posting_key"]
-        assert select_job_open_target(card).url != COSTAR
+        target = select_job_open_target(card)       # J-35: the card opens it, marked as not verified
+        assert (target.label, target.url) == ("Open company posting (not verified)", COSTAR)
         assert card_note(card) == f"Description from the company site: [open page]({COSTAR}) (not verified)"
     assert world.urls("search_result").count(COSTAR) == 1       # read once, checked again from memory
     assert world.urls("alert") == [] and COPY not in {url for _, _, url in world.trace}
